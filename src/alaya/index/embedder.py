@@ -116,6 +116,26 @@ def embed_query(text: str) -> np.ndarray:
 
 
 _EMBED_BATCH = 16
+# Attention memory grows with batch x longest-text^2, and a batch pads to its longest
+# text: one 5k-token chunk in a batch of 16 needed ~20 GB and killed 16 GB CI runners.
+# Batches are filled shortest-first under this budget (16 typical ~2400-char chunks),
+# so an outlier is embedded alone.
+_EMBED_BUDGET = _EMBED_BATCH * 2400**2
+
+
+def _length_batches(texts: list[str]) -> list[list[int]]:
+    """Indices of *texts* grouped shortest-first so len(batch) * longest^2 <= the budget."""
+    batches: list[list[int]] = []
+    batch: list[int] = []
+    for i in sorted(range(len(texts)), key=lambda i: len(texts[i])):
+        n = len(texts[i])  # the longest so far, since sorted
+        if batch and (len(batch) >= _EMBED_BATCH or (len(batch) + 1) * n * n > _EMBED_BUDGET):
+            batches.append(batch)
+            batch = []
+        batch.append(i)
+    if batch:
+        batches.append(batch)
+    return batches
 
 
 def embed_chunks(chunks: list[Chunk], full_text: str | None = None) -> list[np.ndarray]:
@@ -137,8 +157,10 @@ def embed_chunks(chunks: list[Chunk], full_text: str | None = None) -> list[np.n
     model, cfg = get_model()
     texts = [f"{cfg.document_prefix}{c.text}" for c in chunks]
     # fastembed's default batch of 256 pads every text to the batch's longest: 200 chunks
-    # of one big note peaked at 36 GB. 16 peaks at ~4 GB, and per-note speed is unchanged (#212).
-    raw = np.array(list(model.embed(texts, batch_size=_EMBED_BATCH)))
+    # of one big note peaked at 36 GB (#212). Length-bounded batches cap that.
+    raw = np.empty((len(texts), cfg.dimensions), dtype=np.float32)
+    for idx in _length_batches(texts):
+        raw[idx] = np.array(list(model.embed([texts[i] for i in idx], batch_size=len(idx))))
     norms = np.linalg.norm(raw, axis=1, keepdims=True)
     normalized = (raw / np.where(norms == 0, 1, norms)).astype(np.float32)
     return [normalized[i] for i in range(len(chunks))]

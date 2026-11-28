@@ -150,12 +150,21 @@ class TestGetModelThreadSafety:
             assert mock_cls.call_count == 2
 
 
-def test_embed_chunks_uses_small_batches(vault: Path) -> None:
-    # #212: the fastembed default (256) padded a big note's chunks together and peaked at 36 GB.
+def test_embed_chunks_bounds_batches_by_length() -> None:
+    # #212 / CI OOM: batches pad to their longest text, so an outlier must not share a batch.
+    from alaya.index.embedder import Chunk
     from alaya.index.models import DEFAULT_MODEL_KEY, MODELS
-    chunks = chunk_note("projects/second-brain.md", (vault / "projects/second-brain.md").read_text())
+    texts = ["short " * 60] * 20 + ["huge " * 4000] + ["mid " * 120]
+    chunks = [Chunk("p.md", "t", [], "", "", i, t) for i, t in enumerate(texts)]
     model = MagicMock()
-    model.embed.return_value = iter(np.random.rand(len(chunks), 768))
-    with patch("alaya.index.embedder.get_model", return_value=(model, MODELS[DEFAULT_MODEL_KEY])):
-        embed_chunks(chunks)
-    assert model.embed.call_args.kwargs["batch_size"] == 16
+    # embed each text to a vector whose first value is its length, to check output order
+    model.embed.side_effect = lambda batch, batch_size: iter(
+        [np.r_[len(t), np.ones(767)] for t in batch])
+    cfg = MODELS[DEFAULT_MODEL_KEY]
+    with patch("alaya.index.embedder.get_model", return_value=(model, cfg)):
+        out = embed_chunks(chunks)
+    sizes = [len(c.args[0]) for c in model.embed.call_args_list]
+    assert max(sizes) <= 16 and sum(sizes) == len(texts)
+    assert [len(c.args[0][-1]) for c in model.embed.call_args_list if len(c.args[0]) == 1][-1] > 15000
+    lengths = [len(cfg.document_prefix + t) for t in texts]
+    assert np.allclose([v[0] / v[1] for v in out], lengths)  # normalizing keeps the ratio
