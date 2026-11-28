@@ -32,7 +32,8 @@ Embedder `nomic-v1.5`, the default.
 - **Money:** retrieval runs locally. No API key, no LLM calls, $0 per query.
 - **Speed:** median query 113 ms, p95 167 ms, on a 4-vCPU GitHub runner.
 - **Better embedder:** with EmbeddingGemma-300m (one env var, below), recall_all
-  at 4k is **0.966**.
+  at 4k is **0.966**. With that strong embedder, plain dense retrieval scores
+  0.979, so alaya's fusion doesn't add recall there yet. See below.
 
 ## Compared with standard retrieval
 
@@ -51,7 +52,8 @@ budget packing as alaya. Only the ranking differs.
 
 ### Which differences are real
 
-Every comparison is paired over the same questions. We count the questions one side
+Every comparison is paired over the same questions, from the per-question
+`rows` in the result files. We count the questions one side
 gets right and the other misses, then run an exact sign test on those
 disagreements. With 470 questions, gaps under about 3 points are usually noise.
 
@@ -91,8 +93,10 @@ haystack.
 - **Potion matches nomic** (4k: 9/10, p = 1) and indexes **180× faster**.
   - Potion is a static, model2vec-style embedding with no transformer at query
     or index time.
-  - It is the right choice for large vaults, laptops on battery, or a fast first
+  - It is a candidate for large vaults, laptops on battery, or a fast first
     pass.
+  - It leans on fusion: its dense-only score is the weakest row, and at 1k
+    alaya-with-potion only ties BM25.
 - **Fusion helps weak embedders and doesn't help strong ones.**
   - With potion, fusion lifts dense 0.911 to 0.943.
   - With EmbeddingGemma, plain dense is 0.979 against alaya's 0.966 at 4k
@@ -119,22 +123,29 @@ they are 0.488 and 0.575.
 
 ## What changed to get here
 
-The first full run exposed three bugs, and #224 and #225 fixed them:
+The first full run exposed four bugs, and #224 and #225 fixed them. Before the
+fixes, alaya's own pipeline trailed plain dense search over its own index
+(ranked recall_any@5 0.929 vs 0.962).
 
 - **Hybrid search never ran.** LanceDB rejected the query text when it was passed
   to `search()` alongside `.vector()` and `.text()`. The error was logged at debug
   level, and every query silently fell back to vector-only search.
-- **Corrective retrieval and the temporal filter discarded good hits.**
-  - The "is this result good enough" thresholds were tuned for cosine scores and
-    then applied to RRF scores.
-  - A relative-date filter ("last month") could empty the result set.
+- **Corrective retrieval replaced good queries.**
+  - Its 0.3 top-score bar sat above real scores, so it fired on every query.
+  - It then swapped in a reformulation whenever that scored higher. Scores from
+    different queries aren't comparable, so "Which airline ... in March and
+    April?" could become "March and April?".
+  - It now retries only when the original query finds nothing.
+- **The temporal filter could return nothing.** A relative date window ("last
+  month") with no hits now falls back to an unfiltered search.
 - **Long chunks crashed embedding.** Batches pad to their longest text, so one
   5k-token chunk pushed peak memory past 30 GB and killed CI runners. Batches are
   now bounded by length: 413 s and 33.8 GB before, 25 s and 6.7 GB after, on the
   same input.
 
 The before/after comparison below uses the same 423 questions; the pre-fix run, at
-`bc9e61a`, lost 47 questions to the crashes.
+`bc9e61a` (`tests/eval/results/2026-11-26-bc9e61a-prefix.{json,md}`), lost 47
+questions to the crashes.
 
 | recall_all | before | after | wins / losses | p |
 |---|---|---|---|---|
@@ -145,8 +156,8 @@ The before/after comparison below uses the same 423 questions; the pre-fix run, 
 
 **Disclosure:** these bugs were found by studying this benchmark's failures.
 
-- The first two are generic bugs: the code didn't do what it said. Most queries
-  run through them.
+- Hybrid search and corrective retrieval were generic bugs: the code didn't do
+  what it said, and most queries run through them.
 - The temporal fallback (retry without the date window when it returns nothing)
   probably helps LongMemEval more than typical use. Its sessions are dated years
   before "today", so relative dates miss.
@@ -172,9 +183,10 @@ it keeps nothing relevant. The idea still has headroom:
   questions.
 - A perfect chooser would reach recall_all ≈ 0.98 at ~710 tokens.
 
-What failed is this narrow setup: an absolute score cutoff on a cross-encoder
-trained on web search, applied to conversational memory. The same model improves
-*ordering* (the rerank row above). Next to try:
+What failed is this narrow setup: an absolute score cutoff on the
+`ms-marco-MiniLM-L-6-v2` cross-encoder. Why it failed is undiagnosed. The same
+model improves *ordering* (the rerank row above), so the scores rank well but
+don't threshold well here. Next to try:
 
 - relative cutoffs (keep hits within *x* of the top score);
 - a cross-encoder tuned for conversations;

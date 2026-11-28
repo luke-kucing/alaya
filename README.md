@@ -122,9 +122,11 @@ beside them; only the summary is printed.
 **Results** (`main` @ `908a2db`, all 470 questions; full write-up in
 [docs/benchmarks/longmemeval.md](docs/benchmarks/longmemeval.md)): a 4000-token
 recall returns every gold session for 94.5% of questions (`recall_all`) at 1/27 of
-the 107k-token haystack, beating BM25 (0.909) and dense-only (0.906) retrieval on
-the same index. Median query is 113 ms with no LLM calls. With
-`ALAYA_EMBEDDING_MODEL=embeddinggemma-300m` it reaches 0.966.
+the 107k-token haystack, with the default `nomic-v1.5` embedder. That beats BM25
+(0.909) and dense-only (0.906) retrieval on the same index at 4k; at 1k and 2k
+they tie. Median query is 113 ms with no LLM calls. With
+`ALAYA_EMBEDDING_MODEL=embeddinggemma-300m` it reaches 0.966, though plain dense
+search with that embedder scores 0.979.
 
 ## Philosophy
 
