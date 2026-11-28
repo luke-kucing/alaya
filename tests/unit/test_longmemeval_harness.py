@@ -1,5 +1,8 @@
 """Self-check for the LongMemEval eval harness's scoring (#173)."""
+from pathlib import Path
+
 from tests.eval.longmemeval.run import (
+    decided_context,
     note_name,
     recalled_sessions,
     sample,
@@ -81,3 +84,20 @@ def test_merge_combines_shards(tmp_path, monkeypatch) -> None:
     assert out["meta"]["questions"] == 2 and out["meta"]["shards"] == 2 and out["meta"]["minutes"] == 2.0
     assert out["summary"]["rows"][0]["recall_any"] == 0.5
     assert out["summary"]["ranked"][0]["recall_any@5"] == 0.5
+
+
+def test_decided_context_keeps_hits_the_chooser_accepts(monkeypatch):
+    from alaya.index import store
+    probs = {"gold": 0.9, "noise": 0.01}
+
+    def fake_rerank(query, results, limit):
+        for r in results:
+            r["score"] = probs[r["text"]]
+        return sorted(results, key=lambda r: r["score"], reverse=True)[:limit]
+
+    monkeypatch.setattr(store, "_cross_encoder_rerank", fake_rerank)
+    hits = [{"path": "a.md", "text": "noise", "score": 0.03}, {"path": "b.md", "text": "gold", "score": 0.02}]
+    out = decided_context(0.1, lambda q, v, **kw: hits, "q", Path("."), k=None)
+    assert [h["path"] for h in out] == ["b.md"]
+    assert hits[0]["score"] == 0.03  # caller's hits are not mutated
+    assert decided_context(0.1, lambda q, v, **kw: None, "q", Path(".")) is None

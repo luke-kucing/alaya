@@ -45,8 +45,11 @@ logger = logging.getLogger("longmemeval")
 # "baseline" swaps alaya's pipeline for a standard retriever over the same index, same
 # candidate count (20 notes) and same budget packing: plain BM25, or plain cosine on the
 # same embedder. They are the "standard RAG" reference points.
+# "decide" keeps base's hits but lets a calibrated chooser drop the ones it judges
+# irrelevant (cross-encoder probability < the value), so the budget isn't filled by rank.
 VARIANTS = {"base": {}, "hyde": {"hyde": True}, "rerank": {"rerank": True},
-            "bm25": {"baseline": "bm25"}, "dense": {"baseline": "dense"}}
+            "bm25": {"baseline": "bm25"}, "dense": {"baseline": "dense"},
+            "decide-0.5": {"decide": 0.5}, "decide-0.1": {"decide": 0.1}, "decide-0.02": {"decide": 0.02}}
 _BASELINE_NOTES = 20  # get_memory_context's candidate limit (max(20, k))
 
 _RECALLED_RE = re.compile(r"`sessions/([^`]+)\.md`")
@@ -172,6 +175,17 @@ def baseline_context(kind: str, query: str, vault: Path, **_ignored) -> list[dic
     return _vector_search(embed_query(query), store, None, _BASELINE_NOTES * 4, _BASELINE_NOTES)
 
 
+def decided_context(threshold: float, fetch, query: str, vault: Path, **kw) -> list[dict] | None:
+    """*fetch*'s hits, kept only where the cross-encoder's relevance probability >= *threshold*."""
+    from alaya.index.store import _cross_encoder_rerank
+
+    hits = fetch(query, vault, **kw)
+    if not hits:
+        return hits
+    scored = _cross_encoder_rerank(query, [dict(h) for h in hits], len(hits))
+    return [h for h in scored if h["score"] >= threshold]
+
+
 def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> tuple[list[dict], list[dict], dict]:
     """Rows per (variant, budget), ranked retrieval per variant, and per-question cost."""
     from alaya.index import corrective as corrective_mod
@@ -202,8 +216,11 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
             opts = dict(opts)
             threshold = opts.pop("threshold", None)
             baseline = opts.pop("baseline", None)
+            decide = opts.pop("decide", None)
             filt = relevant if threshold is None else partial(relevant, threshold=threshold)
             fetch = memory.get_memory_context if baseline is None else partial(baseline_context, baseline)
+            if decide is not None:
+                fetch = partial(decided_context, decide, fetch)
             # Budgets only change how the same hits are trimmed: search once per variant.
             cached = lru_cache(maxsize=None)(fetch)
             seen: dict = {}
@@ -253,10 +270,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     budgets = [int(b) for b in args.budgets.split(",")]
     variants = {v: VARIANTS[v] for v in args.variants.split(",")}
-    if "rerank" in variants and importlib.util.find_spec("sentence_transformers") is None:
-        # Without the extra, rerank silently falls back to base and measures nothing.
-        print("Skipping rerank: install the `rerank` extra (uv sync --extra rerank).", file=sys.stderr)
-        del variants["rerank"]
+    needs_ce = [v for v, o in variants.items() if o.get("rerank") or "decide" in o]
+    if needs_ce and importlib.util.find_spec("sentence_transformers") is None:
+        # Without the extra, the cross-encoder silently falls back and measures nothing.
+        print(f"Skipping {','.join(needs_ce)}: install the `rerank` extra (uv sync --extra rerank).", file=sys.stderr)
+        for v in needs_ce:
+            del variants[v]
 
     sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=False).stdout.strip() or "nogit"
     stem = RESULTS / f"{date.today().isoformat()}-{sha}"
