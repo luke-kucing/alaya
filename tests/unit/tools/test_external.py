@@ -1,6 +1,4 @@
 """Tests for the generic external bridge (pull_external, push_external)."""
-import pytest
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 

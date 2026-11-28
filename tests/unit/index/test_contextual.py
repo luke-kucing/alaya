@@ -1,6 +1,6 @@
 """Tests for contextual retrieval: chunk context prepending."""
+from alaya.index.contextual import _build_context_prefix, add_chunk_context
 from alaya.index.embedder import Chunk
-from alaya.index.contextual import add_chunk_context, _build_context_prefix
 
 
 def _make_chunk(**kwargs) -> Chunk:
@@ -39,8 +39,21 @@ class TestBuildContextPrefix:
         prefix = _build_context_prefix(chunk)
         assert "Architecture" in prefix
 
+    def test_includes_date(self):
+        chunk = _make_chunk(modified_date="2026-03-01")
+        prefix = _build_context_prefix(chunk)
+        assert "Date: 2026-03-01" in prefix
+
+    def test_includes_section_from_section_chunker(self):
+        from alaya.index.embedder import chunk_note
+
+        content = "---\ntitle: Guide\ndate: 2026-03-01\n---\n\n## Architecture\nDetails here.\n"
+        chunks = chunk_note("notes/guide.md", content)
+        assert "Section: Architecture" in chunks[0].text
+        assert "Date: 2026-03-01" in chunks[0].text
+
     def test_no_metadata_returns_empty(self):
-        chunk = _make_chunk(title="", directory="", tags=[])
+        chunk = _make_chunk(title="", directory="", tags=[], modified_date="")
         prefix = _build_context_prefix(chunk)
         assert prefix == ""
 

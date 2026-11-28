@@ -5,7 +5,7 @@ the legacy fallback path runs instead of the backend path.
 """
 import shutil
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 import pytest
 
@@ -14,7 +14,7 @@ from alaya.backend.obsidian import ObsidianBackend
 from alaya.backend.zk import ZkBackend
 from alaya.tools.read import list_notes, get_backlinks, get_links, get_tags
 from alaya.tools.search import search_notes
-from alaya.tools.structure import rename_note, delete_note
+from alaya.tools.structure import delete_note
 from alaya.tools.edit import extract_section
 
 
@@ -211,7 +211,7 @@ class TestExtractSectionUsesBackend:
             "## Overview\nMain content.\n\n"
             "## Details\nDetailed content here.\n"
         )
-        new_path = extract_section(
+        extract_section(
             source_path, "Details", "Extracted Details", "Ideas", obs_vault, backend=backend,
         )
         # The original note should have a wikilink using the filename stem
@@ -225,7 +225,7 @@ class TestExtractSectionUsesBackend:
             "## Overview\nMain content.\n\n"
             "## Details\nDetailed content here.\n"
         )
-        new_path = extract_section(
+        extract_section(
             source_path, "Details", "Extracted Details", "ideas", zk_vault, backend=None,
         )
         updated = (zk_vault / source_path).read_text()

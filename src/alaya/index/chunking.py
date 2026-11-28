@@ -6,13 +6,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from alaya.vault import parse_note
 from alaya.index.embedder import Chunk
+from alaya.vault import parse_note
 
 
 @dataclass
 class ChunkConfig:
-    max_tokens: int = 512
+    # 384 estimated tokens (~430-480 WordPiece tokens after contextual prefix) fits cleanly
+    # inside 512-token embedders/cross-encoders without silent tail truncation.
+    max_tokens: int = 384
     overlap_tokens: int = 50
     min_chunk_tokens: int = 30
 
@@ -26,18 +28,24 @@ def _approx_tokens(text: str) -> int:
     return int(max(len(text.split()) * 1.3, len(text) / 6))
 
 
-# Embedder-safe ceiling. Below it a paragraph (or code block) stays whole even past
-# max_tokens; above it, it is split (#190: a 76k-char paragraph became one chunk and
-# fastembed used tens of GB of attention memory embedding it).
-_HARD_CAP_TOKENS = 2048
+# Embedder-safe ceiling for fenced code blocks, which stay atomic below this cap.
+# Prose paragraphs above max_tokens are always split so no chunk silently overflows
+# 512-token models or spikes attention memory (#190).
+_HARD_CAP_TOKENS = 1024
 
 
 def _bound_paragraphs(paragraphs: list[str], max_tokens: int) -> list[str]:
-    """Split any paragraph over the hard cap into max_tokens pieces: by line, then by width."""
-    cap = max(_HARD_CAP_TOKENS, max_tokens)
-    width = max_tokens * 4  # chars; within max_tokens by either estimate
+    """Split oversized paragraphs into max_tokens pieces: by line, then by width.
+
+    Fenced code blocks stay atomic up to _HARD_CAP_TOKENS; prose paragraphs are
+    bounded at max_tokens (or _HARD_CAP_TOKENS if smaller).
+    """
+    code_cap = max(_HARD_CAP_TOKENS, max_tokens)
+    width = max(16, max_tokens * 4)  # chars; within max_tokens by either estimate
     out: list[str] = []
     for para in paragraphs:
+        is_code = para.lstrip().startswith("```")
+        cap = code_cap if is_code else max_tokens
         if _approx_tokens(para) <= cap:
             out.append(para)
             continue
@@ -60,7 +68,7 @@ def _bound_paragraphs(paragraphs: list[str], max_tokens: int) -> list[str]:
 
 def _make_chunk(
     path: str, text: str, idx: int, title: str, tags: list[str], date: str,
-    note_type: str = "",
+    note_type: str = "", section: str = "",
 ) -> Chunk:
     directory = path.split("/")[0] if "/" in path else ""
     return Chunk(
@@ -72,6 +80,7 @@ def _make_chunk(
         chunk_index=idx,
         text=text.strip(),
         note_type=note_type,
+        section=section,
     )
 
 
@@ -118,10 +127,10 @@ class SectionChunker:
             if _approx_tokens(full_text) > config.max_tokens:
                 sub_chunks = _split_on_paragraphs(full_text, config)
                 for sub in sub_chunks:
-                    chunks.append(_make_chunk(path, sub, idx, title, note.tags, note.date, note.extra.get("type", "")))
+                    chunks.append(_make_chunk(path, sub, idx, title, note.tags, note.date, note.extra.get("type", ""), section=header))
                     idx += 1
             else:
-                chunks.append(_make_chunk(path, full_text, idx, title, note.tags, note.date, note.extra.get("type", "")))
+                chunks.append(_make_chunk(path, full_text, idx, title, note.tags, note.date, note.extra.get("type", ""), section=header))
                 idx += 1
 
         return chunks or [_make_chunk(path, content.strip(), 0, title, note.tags, note.date, note.extra.get("type", ""))]
@@ -222,12 +231,19 @@ class DailyNoteChunker:
             return [_make_chunk(path, content.strip(), 0, title, note.tags, note.date, note.extra.get("type", ""))]
 
         chunks = []
-        for idx, (header, section_lines) in enumerate(raw_sections):
+        idx = 0
+        for header, section_lines in raw_sections:
             text = "\n".join(section_lines).strip()
             if not text:
                 continue
             full_text = f"{header}\n{text}" if header else text
-            chunks.append(_make_chunk(path, full_text, idx, title, note.tags, note.date, note.extra.get("type", "")))
+            if _approx_tokens(full_text) > config.max_tokens:
+                for sub in _split_on_paragraphs(full_text, config):
+                    chunks.append(_make_chunk(path, sub, idx, title, note.tags, note.date, note.extra.get("type", ""), section=header))
+                    idx += 1
+            else:
+                chunks.append(_make_chunk(path, full_text, idx, title, note.tags, note.date, note.extra.get("type", ""), section=header))
+                idx += 1
 
         return chunks or [_make_chunk(path, content.strip(), 0, title, note.tags, note.date, note.extra.get("type", ""))]
 

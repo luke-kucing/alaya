@@ -7,10 +7,9 @@ The server stores the enrichments; the agent generates the content.
 import logging
 from pathlib import Path
 
-import numpy as np
-
 from fastmcp import FastMCP
-from alaya.errors import error, INVALID_ARGUMENT
+
+from alaya.errors import INVALID_ARGUMENT, error
 
 logger = logging.getLogger(__name__)
 
@@ -30,8 +29,8 @@ def enrich_chunk_context(
     This is the LLM-powered version of contextual retrieval (vs. the metadata-
     based version that runs automatically at index time).
     """
-    from alaya.index.store import get_store, _sq, _STORE_ERRORS
-    from alaya.index.embedder import embed_chunks, Chunk
+    from alaya.index.embedder import Chunk, embed_chunks
+    from alaya.index.store import _STORE_ERRORS, _sq, get_store
 
     store = get_store(vault)
     table = store._get_table()
@@ -91,8 +90,8 @@ def store_propositions(
     Propositions are stored with a special chunk_index range (1000+) to
     distinguish them from regular chunks.
     """
-    from alaya.index.store import get_store, upsert_note, _sq, _STORE_ERRORS
-    from alaya.index.embedder import embed_chunks, Chunk
+    from alaya.index.embedder import Chunk, embed_chunks
+    from alaya.index.store import _STORE_ERRORS, _sq, get_store
 
     if not propositions:
         return error(INVALID_ARGUMENT, "No propositions provided.")
@@ -111,6 +110,7 @@ def store_propositions(
     tags_str = existing[0].get("tags", "") if existing else ""
     tags = [t for t in tags_str.strip(",").split(",") if t]
     date = existing[0].get("modified_date", "") if existing else ""
+    note_type = existing[0].get("note_type", "") if existing else ""
 
     # Delete any existing propositions for this path
     try:
@@ -128,6 +128,7 @@ def store_propositions(
             modified_date=date,
             chunk_index=1000 + i,
             text=f"[Proposition from {title}] {prop}",
+            note_type=note_type,
         )
         for i, prop in enumerate(propositions)
     ]
@@ -137,7 +138,9 @@ def store_propositions(
     # Add to index (don't use upsert_note — that would delete regular chunks)
     from alaya.index.models import get_active_model
     active_model = get_active_model().key
-    has_model_col = "embedding_model" in {f.name for f in table.schema}
+    columns = {f.name for f in table.schema}
+    has_model_col = "embedding_model" in columns
+    has_type_col = "note_type" in columns
 
     rows = []
     for chunk, embedding in zip(chunks, embeddings):
@@ -153,6 +156,8 @@ def store_propositions(
         }
         if has_model_col:
             row["embedding_model"] = active_model
+        if has_type_col:
+            row["note_type"] = chunk.note_type or ""
         rows.append(row)
 
     try:
@@ -178,9 +183,9 @@ def store_summary(
 
     Summaries are stored under a synthetic path `_summaries/<title>.md`.
     """
-    from alaya.index.store import get_store, _sq, _STORE_ERRORS
-    from alaya.index.embedder import embed_chunks, Chunk
+    from alaya.index.embedder import Chunk, embed_chunks
     from alaya.index.models import get_active_model
+    from alaya.index.store import _STORE_ERRORS, _sq, get_store
 
     if not summary.strip():
         return error(INVALID_ARGUMENT, "Empty summary.")
@@ -213,7 +218,9 @@ def store_summary(
     embeddings = embed_chunks([chunk])
 
     active_model = get_active_model().key
-    has_model_col = "embedding_model" in {f.name for f in table.schema}
+    columns = {f.name for f in table.schema}
+    has_model_col = "embedding_model" in columns
+    has_type_col = "note_type" in columns
 
     row = {
         "path": synthetic_path,
@@ -227,6 +234,8 @@ def store_summary(
     }
     if has_model_col:
         row["embedding_model"] = active_model
+    if has_type_col:
+        row["note_type"] = ""
 
     try:
         table.add([row])

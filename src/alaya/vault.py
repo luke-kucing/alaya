@@ -29,7 +29,7 @@ def parse_note(content: str) -> NoteMeta:
                     raw_meta[key.strip()] = val.strip()
 
     title = _yaml_unquote(raw_meta.pop("title", ""))
-    date = raw_meta.pop("date", "")
+    date = _yaml_unquote(raw_meta.pop("date", ""))
     tags_raw = raw_meta.pop("tags", "")
 
     if tags_raw:

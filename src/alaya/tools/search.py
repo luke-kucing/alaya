@@ -12,23 +12,28 @@ AGENT_MEMORY_TYPE = "agent-memory"
 DEFAULT_EXCLUDE_TYPES = [AGENT_MEMORY_TYPE]
 
 
-_hybrid_available_cache: bool | None = None
+_hybrid_available_vaults: set[Path] = set()
+
+
+def _reset_hybrid_available_cache() -> None:
+    """Clear cached vault index availability (called on store reset)."""
+    _hybrid_available_vaults.clear()
 
 
 def _hybrid_search_available(vault: Path) -> bool:
-    """Return True if a LanceDB index exists and has rows.
+    """Return True if a LanceDB index exists and has rows for *vault*.
 
-    Result is cached after the first True to avoid repeated store lookups.
+    Cached per resolved vault path after the first True to avoid repeated store lookups.
     """
-    global _hybrid_available_cache
-    if _hybrid_available_cache:
+    resolved = vault.resolve()
+    if resolved in _hybrid_available_vaults:
         return True
     try:
         from alaya.index.store import get_store
         store = get_store(vault)
         result = store.count() > 0
         if result:
-            _hybrid_available_cache = True
+            _hybrid_available_vaults.add(resolved)
         return result
     except Exception:
         return False
@@ -45,10 +50,11 @@ def _run_routed_search(
     hyde: bool = False,
     include_types: list[str] | None = None,
     exclude_types: list[str] | None = None,
+    vector_weight: float | None = None,
 ) -> list[dict]:
     """Route the query to the best search strategy, then execute."""
-    from alaya.index.router import classify_query, QueryStrategy
     from alaya.index.embedder import embed_query
+    from alaya.index.router import QueryStrategy, classify_query
     from alaya.index.store import get_store, hybrid_search, keyword_search
 
     routed = classify_query(query)
@@ -80,6 +86,7 @@ def _run_routed_search(
             routed.query, query_embedding, store,
             directory=directory, tags=tags, since=window, limit=limit, rerank=rerank,
             include_types=include_types, exclude_types=exclude_types,
+            vector_weight=vector_weight,
         )
 
     results = run(effective_since)
@@ -101,6 +108,7 @@ def _run_corrective_search(
     hyde: bool = False,
     include_types: list[str] | None = None,
     exclude_types: list[str] | None = None,
+    vector_weight: float | None = None,
 ) -> list[dict]:
     """Routed search, retried with reformulated queries only when it finds nothing.
 
@@ -111,7 +119,7 @@ def _run_corrective_search(
 
     results = filter_relevant(_run_routed_search(
         query, vault, directory=directory, tags=tags, since=since, limit=limit, rerank=rerank, hyde=hyde,
-        include_types=include_types, exclude_types=exclude_types,
+        include_types=include_types, exclude_types=exclude_types, vector_weight=vector_weight,
     ))
     if results:
         return results
@@ -119,7 +127,7 @@ def _run_corrective_search(
         logger.debug("Corrective RAG retry with: %r", alt_query)
         alt_results = filter_relevant(_run_routed_search(
             alt_query, vault, directory=directory, tags=tags, since=since, limit=limit, rerank=rerank, hyde=hyde,
-            include_types=include_types, exclude_types=exclude_types,
+            include_types=include_types, exclude_types=exclude_types, vector_weight=vector_weight,
         ))
         if alt_results:
             return alt_results
@@ -199,7 +207,7 @@ def search_notes(
         return header + "\n" + "\n".join(rows)
 
     # Legacy zk CLI fallback
-    from alaya.zk import run_zk, ZKError, _reject_flag
+    from alaya.zk import ZKError, _reject_flag, run_zk
     args = [
         "list",
         "--match", query,

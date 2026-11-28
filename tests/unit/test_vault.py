@@ -1,7 +1,7 @@
 """Tests for vault.py shared utilities: parse_note, render_frontmatter."""
 import pytest
 
-from alaya.vault import parse_note, render_frontmatter, NoteMeta
+from alaya.vault import parse_note, render_frontmatter
 
 
 class TestParseNote:

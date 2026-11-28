@@ -1,6 +1,5 @@
 """Tests for graph RAG: wikilink-based search expansion."""
 from pathlib import Path
-from unittest.mock import patch
 
 from alaya.index.graph_rag import expand_with_graph, _build_link_index, _invert_links
 

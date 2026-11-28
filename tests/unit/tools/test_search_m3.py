@@ -2,8 +2,6 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import numpy as np
-import pytest
 
 from alaya.tools.search import search_notes
 from alaya.tools.read import reindex_vault

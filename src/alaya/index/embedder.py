@@ -36,13 +36,17 @@ def get_model():
                 _model = RemoteEmbedding(cfg.url, cfg.name)
             else:
                 from fastembed import TextEmbedding
-                kwargs = {}
-                if cfg.file_name:
-                    kwargs["model_file"] = cfg.file_name
-                _model = TextEmbedding(cfg.name, **kwargs)
+
+                _model = TextEmbedding(cfg.name)
             _loaded_model_key = cfg.key
             logger.info("Embedding model loaded")
     return _model, cfg
+
+
+def clear_query_cache() -> None:
+    """Clear only the query embedding LRU cache, keeping the loaded model in memory."""
+    if _embed_query_cached is not None:
+        _embed_query_cached.cache_clear()
 
 
 def reset_model() -> None:
@@ -65,6 +69,7 @@ class Chunk:
     chunk_index: int
     text: str
     note_type: str = ""
+    section: str = ""
 
 
 def chunk_note(path: str, content: str, contextual: bool = True) -> list[Chunk]:
@@ -73,7 +78,7 @@ def chunk_note(path: str, content: str, contextual: bool = True) -> list[Chunk]:
     When contextual=True (default), prepends metadata context to each chunk
     for improved retrieval accuracy (contextual retrieval technique).
     """
-    from alaya.index.chunking import select_strategy, ChunkConfig
+    from alaya.index.chunking import ChunkConfig, select_strategy
     strategy = select_strategy(path, content)
     chunks = strategy.chunk(path, content, ChunkConfig())
 
@@ -138,6 +143,12 @@ def _length_batches(texts: list[str]) -> list[list[int]]:
     return batches
 
 
+def _format_document(prefix: str, chunk: Chunk) -> str:
+    if "{title}" in prefix:
+        return f"{prefix.format(title=chunk.title or 'none')}{chunk.text}"
+    return f"{prefix}{chunk.text}"
+
+
 def embed_chunks(chunks: list[Chunk], full_text: str | None = None) -> list[np.ndarray]:
     """Embed a list of chunks. Returns one normalized float32 ndarray per chunk.
 
@@ -145,9 +156,12 @@ def embed_chunks(chunks: list[Chunk], full_text: str | None = None) -> list[np.n
     uses late chunking (full doc -> token embeddings -> per-chunk pooling)
     for better cross-chunk context preservation.
     """
+    if not chunks:
+        return []
+
     # Try late chunking if full document text is available
     if full_text is not None:
-        from alaya.index.late_chunking import supports_late_chunking, embed_chunks_late
+        from alaya.index.late_chunking import embed_chunks_late, supports_late_chunking
         if supports_late_chunking():
             result = embed_chunks_late(full_text, chunks)
             if result is not None:
@@ -155,7 +169,7 @@ def embed_chunks(chunks: list[Chunk], full_text: str | None = None) -> list[np.n
 
     # Standard chunk-then-embed approach
     model, cfg = get_model()
-    texts = [f"{cfg.document_prefix}{c.text}" for c in chunks]
+    texts = [_format_document(cfg.document_prefix, c) for c in chunks]
     # fastembed's default batch of 256 pads every text to the batch's longest: 200 chunks
     # of one big note peaked at 36 GB (#212). Length-bounded batches cap that.
     raw = np.empty((len(texts), cfg.dimensions), dtype=np.float32)

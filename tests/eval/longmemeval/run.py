@@ -6,15 +6,14 @@ on whether the gold evidence sessions are among the notes it returned:
 
 - recall_any: at least one evidence session returned
 - recall_all: every evidence session returned
+- evidence_hit: at least one gold ``has_answer`` turn appears in the recalled chunks
 
-No LLM or API key is needed. Abstention questions (``*_abs``) have no
-evidence sessions and are skipped. Full output goes to a log file; only the
-summary is printed.
+No LLM or API key is needed. Abstention questions (``*_abs``) have no evidence
+sessions and are skipped by default; pass ``--include-abstention`` to measure
+how often each variant returns empty context on them. Full output goes to a log
+file; only the summary is printed.
 
     uv run python -m tests.eval.longmemeval.run --per-type 5 --budgets 1000,2000,4000
-
-Each question needs a fresh vault and index, so indexing (CPU embedding, which
-already uses most cores) dominates: the full 470 questions take about 3.5 h.
 """
 from __future__ import annotations
 
@@ -22,6 +21,7 @@ import argparse
 import importlib.util
 import json
 import logging
+import os
 import random
 import re
 import statistics
@@ -39,28 +39,49 @@ HERE = Path(__file__).parent
 DATA = HERE / "data" / "longmemeval_s_cleaned.json"
 RESULTS = HERE.parent / "results"
 logger = logging.getLogger("longmemeval")
-# Pipeline stages memory_recall can toggle; each is keyless (template HyDE,
-# local cross-encoder). memory_recall has no graph expansion to toggle.
-# "threshold" overrides corrective.filter_relevant's cutoff (#190).
+
+# Pipeline stages memory_recall can toggle; each is keyless (local ONNX / cross-encoder).
 # "baseline" swaps alaya's pipeline for a standard retriever over the same index, same
 # candidate count (20 notes) and same budget packing: plain BM25, or plain cosine on the
 # same embedder. They are the "standard RAG" reference points.
-# "decide" keeps base's hits but lets a calibrated chooser drop the ones it judges
-# irrelevant (cross-encoder probability < the value), so the budget isn't filled by rank.
-VARIANTS = {"base": {}, "hyde": {"hyde": True}, "rerank": {"rerank": True},
-            "bm25": {"baseline": "bm25"}, "dense": {"baseline": "dense"},
-            "decide-0.5": {"decide": 0.5}, "decide-0.1": {"decide": 0.1}, "decide-0.02": {"decide": 0.02}}
+# "lcr-<w>" uses LanceDB's LinearCombinationReranker with vector weight <w> instead of 50/50 RRF.
+# "decide-<t>" keeps base's hits whose cross-encoder sigmoid probability >= <t>.
+# "decide-rel-<m>" keeps base's hits whose raw cross-encoder logit is within <m> of the top hit.
+VARIANTS: dict[str, dict] = {
+    "base": {},
+    "hyde": {"hyde": True},
+    "rerank": {"rerank": True},
+    "bm25": {"baseline": "bm25"},
+    "dense": {"baseline": "dense"},
+    "lcr-0.7": {"vector_weight": 0.7},
+    "lcr-0.8": {"vector_weight": 0.8},
+    "lcr-0.9": {"vector_weight": 0.9},
+    "decide-0.5": {"decide": 0.5},
+    "decide-0.1": {"decide": 0.1},
+    "decide-0.02": {"decide": 0.02},
+    "decide-rel-2": {"decide_rel": 2.0},
+    "decide-rel-4": {"decide_rel": 4.0},
+}
 _BASELINE_NOTES = 20  # get_memory_context's candidate limit (max(20, k))
 
-_RECALLED_RE = re.compile(r"`sessions/([^`]+)\.md`")
+# Anchor to recall headings so body text mentioning a path can't count as a recalled session.
+_RECALLED_RE = re.compile(r"^### .*?`sessions/([^`]+)\.md`", re.MULTILINE)
+_LME_DATE_RE = re.compile(r"(\d{4})[/-](\d{2})[/-](\d{2})")
 
 
 def note_name(session_id: str) -> str:
     return re.sub(r"[^\w-]", "_", session_id)
 
 
+def _iso_date(when: str) -> str:
+    """Extract YYYY-MM-DD from LongMemEval dates like '2023/05/20 (Sat) 02:21'."""
+    m = _LME_DATE_RE.search(when or "")
+    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else when
+
+
 def session_note(session_id: str, when: str, turns: list[dict]) -> str:
-    lines = ["---", f"title: Session {session_id}", f"date: {json.dumps(when)}", "---", "",
+    iso = _iso_date(when)
+    lines = ["---", f"title: Session {session_id}", f"date: {iso}", "---", "",
              f"# Session {session_id} ({when})", ""]
     for t in turns:
         lines += [f"**{t['role']}:** {t['content']}", ""]
@@ -77,17 +98,47 @@ def score(recalled: list[str], gold: list[str]) -> dict:
     return {"recall_any": bool(got), "recall_all": got == set(gold), "returned": len(set(recalled))}
 
 
-def sample(entries: list[dict], per_type: int | None, seed: int) -> list[dict]:
-    """Up to *per_type* questions of each type (all when None), abstention excluded."""
+def evidence_hit(output: str, answer_turns: list[str]) -> bool:
+    """True if at least one gold has_answer turn appears in the recalled chunk text."""
+    if not answer_turns or not output:
+        return False
+    norm_out = " ".join(output.split())
+    for turn in answer_turns:
+        needle = " ".join(turn.split())[:80]
+        if needle and needle in norm_out:
+            return True
+    return False
+
+
+def _answer_turns(entry: dict) -> list[str]:
+    """Text of turns marked has_answer=True in gold sessions."""
+    gold_ids = set(entry.get("answer_session_ids") or [])
+    turns: list[str] = []
+    for sid, session in zip(entry.get("haystack_session_ids") or [], entry.get("haystack_sessions") or []):
+        if sid in gold_ids:
+            for t in session:
+                if t.get("has_answer") and t.get("content"):
+                    turns.append(t["content"])
+    return turns
+
+
+def sample(entries: list[dict], per_type: int | None, seed: int, include_abstention: bool = False) -> list[dict]:
+    """Up to *per_type* questions of each type (all when None), abstention excluded unless opted in."""
     by_type: dict[str, list[dict]] = defaultdict(list)
+    abstentions: list[dict] = []
     for e in entries:
-        if not e["question_id"].endswith("_abs") and e["answer_session_ids"]:
+        if e["question_id"].endswith("_abs") or not e["answer_session_ids"]:
+            if include_abstention:
+                abstentions.append(e)
+        else:
             by_type[e["question_type"]].append(e)
     rng = random.Random(seed)
     out = []
     for qtype in sorted(by_type):
         group = by_type[qtype]
         out += group if per_type is None or per_type >= len(group) else rng.sample(group, per_type)
+    if include_abstention and abstentions:
+        out += abstentions if per_type is None or per_type >= len(abstentions) else rng.sample(abstentions, per_type)
     return out
 
 
@@ -97,25 +148,46 @@ def ranked_recall(ranked: list[str], gold: list[str], k: int) -> dict:
 
 
 def summarize(rows: list[dict], retrieval: list[dict] | None = None, questions: list[dict] | None = None) -> dict:
-    """Mean recall per (variant, budget), overall and per question type, plus cost and ranked recall."""
+    """Mean recall per (variant, budget), overall and per question type, plus cost, ranked recall, and abstention."""
+    answerable = [r for r in rows if not r.get("is_abstention")]
+    abstention_rows = [r for r in rows if r.get("is_abstention")]
+
     groups: dict[tuple, list[dict]] = defaultdict(list)
-    for r in rows:
+    for r in answerable:
         groups[(r["variant"], r["budget"], "all")].append(r)
         groups[(r["variant"], r["budget"], r["question_type"])].append(r)
     out = []
     for (variant, budget, qtype), rs in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] != "all", kv[0][2])):
         n = len(rs)
-        out.append({
+        row = {
             "variant": variant, "budget": budget, "question_type": qtype, "n": n,
             "recall_any": round(sum(r["recall_any"] for r in rs) / n, 3),
             "recall_all": round(sum(r["recall_all"] for r in rs) / n, 3),
             "avg_returned": round(sum(r["returned"] for r in rs) / n, 1),
             "avg_context_tokens": round(sum(r.get("context_tokens", 0) for r in rs) / n),
+        }
+        if any("evidence_hit" in r for r in rs):
+            row["evidence_hit"] = round(sum(bool(r.get("evidence_hit")) for r in rs) / n, 3)
+        out.append(row)
+
+    abstention_summary = []
+    abs_groups: dict[tuple, list[dict]] = defaultdict(list)
+    for r in abstention_rows:
+        abs_groups[(r["variant"], r["budget"])].append(r)
+    for (variant, budget), rs in sorted(abs_groups.items()):
+        n = len(rs)
+        abstention_summary.append({
+            "variant": variant, "budget": budget, "n": n,
+            "abstain_rate": round(sum(r["returned"] == 0 for r in rs) / n, 3),
+            "avg_returned": round(sum(r["returned"] for r in rs) / n, 1),
+            "avg_context_tokens": round(sum(r.get("context_tokens", 0) for r in rs) / n),
         })
+
     ranked_rows = []
     by_variant: dict[str, list[dict]] = defaultdict(list)
     for r in retrieval or []:
-        by_variant[r["variant"]].append(r)
+        if not r.get("is_abstention"):
+            by_variant[r["variant"]].append(r)
     for variant, rs in sorted(by_variant.items()):
         n = len(rs)
         row = {"variant": variant, "n": n,
@@ -125,21 +197,27 @@ def summarize(rows: list[dict], retrieval: list[dict] | None = None, questions: 
             for key in ("recall_any", "recall_all"):
                 row[f"{key}@{k}"] = round(sum(ranked_recall(r["ranked"], r["gold"], k)[key] for r in rs) / n, 3)
         ranked_rows.append(row)
+
     cost = {}
     if questions:
         nq = len(questions)
         cost = {"mean_haystack_tokens": round(sum(q["haystack_tokens"] for q in questions) / nq),
                 "mean_index_seconds": round(sum(q["index_seconds"] for q in questions) / nq, 1),
                 "mean_chunks": round(sum(q["chunks"] for q in questions) / nq)}
-    return {"rows": out, "ranked": ranked_rows, "cost": cost}
+    result = {"rows": out, "ranked": ranked_rows, "cost": cost}
+    if abstention_summary:
+        result["abstention"] = abstention_summary
+    return result
 
 
 def markdown(summary: dict, meta: dict) -> str:
+    reranker = meta.get("reranker")
+    reranker_note = f", reranker `{reranker}`" if reranker else ""
     lines = [
         f"# LongMemEval-S retrieval — {meta['date']} @ {meta['git_sha']}",
         "",
         (f"{meta['questions']} questions ({meta['per_type'] or 'all'} per type, seed {meta['seed']}), "
-         f"embedder `{meta['embedder']}`, {meta['minutes']} min."),
+         f"embedder `{meta['embedder']}`{reranker_note}, {meta['minutes']} min."),
         "",
     ]
     cost = summary.get("cost") or {}
@@ -153,14 +231,29 @@ def markdown(summary: dict, meta: dict) -> str:
             lines.append(f"| {r['variant']} | {r['recall_any@5']:.3f} | {r['recall_all@5']:.3f} | "
                          f"{r['recall_any@10']:.3f} | {r['recall_all@10']:.3f} | {r['median_query_ms']} | {r['p95_query_ms']} |")
         lines.append("")
-    lines += [
-        "| variant | budget | question type | n | recall_any | recall_all | sessions returned | context tokens |",
-        "|---|---|---|---|---|---|---|---|",
-    ]
+    if summary.get("abstention"):
+        lines += ["| variant | budget | abstention n | abstain_rate (0 returned) | avg returned | context tokens |",
+                  "|---|---|---|---|---|---|"]
+        for r in summary["abstention"]:
+            lines.append(f"| {r['variant']} | {r['budget']} | {r['n']} | {r['abstain_rate']:.3f} | "
+                         f"{r['avg_returned']} | {r['avg_context_tokens']} |")
+        lines.append("")
+    has_evidence = any("evidence_hit" in r for r in summary["rows"])
+    if has_evidence:
+        lines += [
+            "| variant | budget | question type | n | recall_any | recall_all | evidence_hit | sessions returned | context tokens |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ]
+    else:
+        lines += [
+            "| variant | budget | question type | n | recall_any | recall_all | sessions returned | context tokens |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
     for r in summary["rows"]:
+        ev = f" {r['evidence_hit']:.3f} |" if has_evidence else ""
         lines.append(
             f"| {r['variant']} | {r['budget']} | {r['question_type']} | {r['n']} | "
-            f"{r['recall_any']:.3f} | {r['recall_all']:.3f} | {r['avg_returned']} | {r.get('avg_context_tokens', '')} |"
+            f"{r['recall_any']:.3f} | {r['recall_all']:.3f} |{ev} {r['avg_returned']} | {r.get('avg_context_tokens', '')} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -169,33 +262,82 @@ def baseline_context(kind: str, query: str, vault: Path, **_ignored) -> list[dic
     """Ranked hits from a standard retriever, one chunk per note, in get_memory_context's shape."""
     from alaya.index.embedder import embed_query
     from alaya.index.store import _vector_search, get_store, keyword_search
+
     store = get_store(vault)
     if kind == "bm25":
         return keyword_search(query, store, limit=_BASELINE_NOTES)
     return _vector_search(embed_query(query), store, None, _BASELINE_NOTES * 4, _BASELINE_NOTES)
 
 
-def decided_context(threshold: float, fetch, query: str, vault: Path, **kw) -> list[dict] | None:
-    """*fetch*'s hits, kept only where the cross-encoder's relevance probability >= *threshold*."""
+def decided_context(
+    threshold: float,
+    fetch,
+    query: str,
+    vault: Path,
+    *,
+    relative_margin: float | None = None,
+    **kw,
+) -> list[dict] | None:
+    """*fetch*'s hits, kept only where the cross-encoder accepts them.
+
+    With *relative_margin* set, keeps hits whose raw logit is within *relative_margin*
+    of the top hit's logit (scale-invariant relative cutoff). Otherwise keeps hits
+    whose sigmoid probability >= *threshold*.
+    """
     from alaya.index.store import _cross_encoder_rerank
 
     hits = fetch(query, vault, **kw)
     if not hits:
         return hits
     scored = _cross_encoder_rerank(query, [dict(h) for h in hits], len(hits))
+    if not scored:
+        return []
+    if relative_margin is not None:
+        top_logit = scored[0].get("_logit")
+        if top_logit is None:
+            # Fallback if a mock/custom reranker did not attach raw logits
+            top_score = scored[0]["score"]
+            return [h for h in scored if top_score - h["score"] <= relative_margin]
+        return [h for h in scored if top_logit - h.get("_logit", top_logit) <= relative_margin]
     return [h for h in scored if h["score"] >= threshold]
+
+
+def _can_rerank() -> bool:
+    """Return True if the configured cross-encoder can be loaded (fastembed ONNX or sentence-transformers)."""
+    from alaya.index.store import DEFAULT_RERANKER_MODEL, _fastembed_reranker_models
+
+    model_name = os.environ.get("ALAYA_RERANKER_MODEL", DEFAULT_RERANKER_MODEL).strip() or DEFAULT_RERANKER_MODEL
+    if model_name in _fastembed_reranker_models():
+        return True
+    return importlib.util.find_spec("sentence_transformers") is not None
+
+
+def _warmup_models(variants: dict[str, dict]) -> None:
+    """Load embedder (and cross-encoder if used) once before timing any queries."""
+    from alaya.index.embedder import clear_query_cache, embed_query
+
+    embed_query("warmup")
+    clear_query_cache()
+    needs_ce = any(o.get("rerank") or "decide" in o or "decide_rel" in o for o in variants.values())
+    if needs_ce:
+        from alaya.index.store import _get_cross_encoder
+
+        _get_cross_encoder()
 
 
 def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> tuple[list[dict], list[dict], dict]:
     """Rows per (variant, budget), ranked retrieval per variant, and per-question cost."""
     from alaya.index import corrective as corrective_mod
+    from alaya.index.embedder import clear_query_cache
     from alaya.index.reindex import reindex_all
     from alaya.index.store import get_store, reset_store
     from alaya.tokens import count_tokens
     from alaya.tools import memory, search
     from alaya.tools.memory import memory_recall
 
-    gold = [note_name(s) for s in entry["answer_session_ids"]]
+    is_abs = entry["question_id"].endswith("_abs") or not entry.get("answer_session_ids")
+    gold = [note_name(s) for s in entry.get("answer_session_ids") or []]
+    ans_turns = _answer_turns(entry)
     rows, retrieval = [], []
     with tempfile.TemporaryDirectory(prefix="alaya-lme-") as tmp:
         vault = Path(tmp)
@@ -207,28 +349,62 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
             haystack_tokens += count_tokens(text)
             (vault / "sessions" / f"{note_name(sid)}.md").write_text(text)
         t0 = time.monotonic()
-        indexed = reindex_all(vault, get_store(vault))
+        store = get_store(vault)
+        indexed = reindex_all(vault, store)
+        # Ensure FTS index is built during indexing so variant 1 doesn't pay index-build time in query_ms.
+        store.ensure_fts_index()
         cost = {"question_id": entry["question_id"], "haystack_tokens": haystack_tokens,
                 "index_seconds": round(time.monotonic() - t0, 2), "chunks": indexed.chunks_created}
         corrective = search._run_corrective_search
         relevant = corrective_mod.filter_relevant
+
+        # Share one cross-encoder scoring pass across decide-* variants on the same question
+        # while still recording the true single-pass search+rerank latency.
+        decide_cache: dict = {}
+
         for variant, opts in variants.items():
+            # Clear query embedding LRU cache so every variant pays its real query embedding cost.
+            clear_query_cache()
             opts = dict(opts)
             threshold = opts.pop("threshold", None)
             baseline = opts.pop("baseline", None)
             decide = opts.pop("decide", None)
+            decide_rel = opts.pop("decide_rel", None)
             filt = relevant if threshold is None else partial(relevant, threshold=threshold)
             fetch = memory.get_memory_context if baseline is None else partial(baseline_context, baseline)
-            if decide is not None:
-                fetch = partial(decided_context, decide, fetch)
+
+            if decide is not None or decide_rel is not None:
+                def _decide_fetch(q, v, *, _decide=decide, _decide_rel=decide_rel, _fetch=fetch, **kw):
+                    if "scored" not in decide_cache:
+                        from alaya.index.store import _cross_encoder_rerank
+
+                        t_ce = time.perf_counter()
+                        hits = _fetch(q, v, **kw)
+                        scored = _cross_encoder_rerank(q, [dict(h) for h in hits], len(hits)) if hits else hits
+                        decide_cache["ms"] = (time.perf_counter() - t_ce) * 1000
+                        decide_cache["scored"] = scored
+                    scored = decide_cache["scored"]
+                    if not scored:
+                        return scored
+                    if _decide_rel is not None:
+                        top_logit = scored[0].get("_logit")
+                        if top_logit is None:
+                            top_score = scored[0]["score"]
+                            return [h for h in scored if top_score - h["score"] <= _decide_rel]
+                        return [h for h in scored if top_logit - h.get("_logit", top_logit) <= _decide_rel]
+                    return [h for h in scored if h["score"] >= _decide]
+
+                fetch = _decide_fetch
+
             # Budgets only change how the same hits are trimmed: search once per variant.
             cached = lru_cache(maxsize=None)(fetch)
             seen: dict = {}
 
-            def fetch_once(*a, cached=cached, seen=seen, **kw):
+            def fetch_once(*a, cached=cached, seen=seen, is_decide=(decide is not None or decide_rel is not None), **kw):
                 t = time.perf_counter()
                 hits = cached(*a, **kw)
-                seen.setdefault("ms", (time.perf_counter() - t) * 1000)  # first call is the real search
+                elapsed = decide_cache["ms"] if is_decide and "ms" in decide_cache else (time.perf_counter() - t) * 1000
+                seen.setdefault("ms", elapsed)  # first call is the real search
                 seen["hits"] = hits
                 return hits
 
@@ -237,17 +413,25 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
                  patch.object(memory, "get_memory_context", fetch_once):
                 for budget in budgets:
                     out = memory_recall(entry["question"], vault, budget_tokens=budget)
-                    rows.append({
+                    row = {
                         "question_id": entry["question_id"],
                         "question_type": entry["question_type"],
                         "variant": variant, "budget": budget,
                         **score(recalled_sessions(out), gold),
                         "context_tokens": count_tokens(out),
-                    })
+                    }
+                    if is_abs:
+                        row["is_abstention"] = True
+                    else:
+                        row["evidence_hit"] = evidence_hit(out, ans_turns)
+                    rows.append(row)
             ranked = list(dict.fromkeys(Path(h["path"]).stem for h in seen.get("hits") or []))[:20]
-            retrieval.append({"question_id": entry["question_id"], "question_type": entry["question_type"],
-                              "variant": variant, "gold": gold, "ranked": ranked,
-                              "query_ms": round(seen.get("ms", 0.0), 1)})
+            ret_entry = {"question_id": entry["question_id"], "question_type": entry["question_type"],
+                         "variant": variant, "gold": gold, "ranked": ranked,
+                         "query_ms": round(seen.get("ms", 0.0), 1)}
+            if is_abs:
+                ret_entry["is_abstention"] = True
+            retrieval.append(ret_entry)
         reset_store()  # drop this vault's LanceDB handle before the next
     return rows, retrieval, cost
 
@@ -259,6 +443,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--budgets", default="1000,2000,4000")
     p.add_argument("--variants", default=",".join(VARIANTS))
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--include-abstention", action="store_true", help="also evaluate *_abs abstention questions")
     p.add_argument("--shard", default=None, help="run only shard I of N, as I/N (0-based), for CI fan-out")
     p.add_argument("--merge", nargs="+", type=Path, default=None, help="merge shard JSON files and summarize")
     args = p.parse_args(argv)
@@ -270,9 +455,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     budgets = [int(b) for b in args.budgets.split(",")]
     variants = {v: VARIANTS[v] for v in args.variants.split(",")}
-    needs_ce = [v for v, o in variants.items() if o.get("rerank") or "decide" in o]
-    if needs_ce and importlib.util.find_spec("sentence_transformers") is None:
-        # Without the extra, the cross-encoder silently falls back and measures nothing.
+    needs_ce = [v for v, o in variants.items() if o.get("rerank") or "decide" in o or "decide_rel" in o]
+    if needs_ce and not _can_rerank():
         print(f"Skipping {','.join(needs_ce)}: install the `rerank` extra (uv sync --extra rerank).", file=sys.stderr)
         for v in needs_ce:
             del variants[v]
@@ -283,7 +467,8 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(filename=f"{stem}.log", level=logging.INFO, force=True,
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
-    questions = sample(json.loads(args.data.read_text()), args.per_type, args.seed)
+    questions = sample(json.loads(args.data.read_text()), args.per_type, args.seed,
+                       include_abstention=args.include_abstention)
     if args.shard:
         i, n = (int(x) for x in args.shard.split("/"))
         if not 0 <= i < n:
@@ -291,6 +476,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         questions = questions[i::n]
         stem = stem.with_name(f"{stem.name}-shard{i}of{n}")
+
+    _warmup_models(variants)
     start = time.monotonic()
     rows, retrieval, costs = [], [], []
     for i, entry in enumerate(questions, 1):
@@ -301,10 +488,14 @@ def main(argv: list[str] | None = None) -> int:
         costs.append(cost)
 
     from alaya.index.models import get_active_model
+    from alaya.index.store import DEFAULT_RERANKER_MODEL
+
     meta = {
         "date": date.today().isoformat(), "git_sha": sha, "questions": len(questions),
         "per_type": args.per_type, "seed": args.seed, "budgets": budgets,
         "variants": list(variants), "embedder": get_active_model().key,
+        "reranker": os.environ.get("ALAYA_RERANKER_MODEL", DEFAULT_RERANKER_MODEL) if needs_ce else None,
+        "include_abstention": args.include_abstention,
         "minutes": round((time.monotonic() - start) / 60, 1),
     }
     summary = summarize(rows, retrieval, costs)

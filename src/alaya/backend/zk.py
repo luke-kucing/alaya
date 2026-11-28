@@ -1,13 +1,11 @@
 """ZkBackend: wraps the zk CLI into the VaultBackend protocol."""
 from __future__ import annotations
 
-import re
 import subprocess
 from pathlib import Path
 
 from alaya.backend.protocol import (
     LinkEntry,
-    LinkResolution,
     NoteEntry,
     TagEntry,
     VaultConfig,

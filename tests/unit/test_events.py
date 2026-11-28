@@ -1,5 +1,4 @@
 """Tests for the event system used by write-through index updates."""
-import pytest
 
 from alaya.events import NoteEvent, EventType, on_note_change, emit, clear_listeners
 

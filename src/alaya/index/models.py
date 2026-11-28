@@ -34,8 +34,9 @@ MODELS: dict[str, EmbeddingModelConfig] = {
     ),
     "nomic-v1.5-q4": EmbeddingModelConfig(
         key="nomic-v1.5-q4",
-        name="nomic-ai/nomic-embed-text-v1.5",
-        file_name="onnx/model_q4.onnx",
+        # fastembed ignores model_file kwargs; its quantized nomic model is registered under -Q
+        name="nomic-ai/nomic-embed-text-v1.5-Q",
+        file_name=None,
         dimensions=768,
         search_prefix="search_query: ",
         document_prefix="search_document: ",
@@ -56,7 +57,7 @@ MODELS: dict[str, EmbeddingModelConfig] = {
         file_name=None,
         dimensions=768,
         search_prefix="task: search result | query: ",
-        document_prefix="title: none | text: ",
+        document_prefix="title: {title} | text: ",
     ),
     "granite-small-r2": EmbeddingModelConfig(
         key="granite-small-r2",
@@ -97,12 +98,13 @@ def get_active_model() -> EmbeddingModelConfig:
     return _resolve_remote(cfg, url.rstrip("/"), os.environ.get("ALAYA_EMBEDDING_REMOTE_MODEL", cfg.name))
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _resolve_remote(cfg: EmbeddingModelConfig, url: str, model: str) -> EmbeddingModelConfig:
     """Probe the endpoint once per process; fall back to local *cfg* if it is down or mismatched."""
     from alaya.index.remote_embedder import RemoteEmbedding
     try:
-        dims = len(next(RemoteEmbedding(url, model).embed([f"{cfg.document_prefix}ping"])))
+        prefix = cfg.document_prefix.format(title="none") if "{title}" in cfg.document_prefix else cfg.document_prefix
+        dims = len(next(RemoteEmbedding(url, model).embed([f"{prefix}ping"])))
     except Exception as e:  # any failure: keep serving on the local model
         logger.warning("Embedding endpoint %s unavailable (%s); using local %s", url, e, cfg.key)
         return cfg

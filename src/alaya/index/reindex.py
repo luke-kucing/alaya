@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from alaya.index.embedder import chunk_note, embed_chunks
-from alaya.index.store import upsert_note, delete_note_from_index, get_store
+from alaya.index.store import delete_note_from_index, get_store, upsert_note
 from alaya.tools._locks import atomic_write
 from alaya.vault import iter_vault_md as _iter_vault_md
 
@@ -55,18 +55,24 @@ def reindex_all(vault_root: Path, store=None) -> ReindexResult:
         notes_indexed += 1
         chunks_created += len(chunks)
 
-    # Remove stale entries for files no longer in the vault
+    # Remove stale entries for files no longer in the vault (keep synthetic _summaries/)
     notes_deleted = 0
     cleanup_ok = True
     try:
         table = store._get_table()
         all_paths = {r["path"] for r in table.search().select(["path"]).limit(100000).to_list()}
         for stale_path in all_paths - seen_paths:
+            if stale_path.startswith("_summaries/"):
+                continue
             delete_note_from_index(stale_path, store)
             notes_deleted += 1
     except Exception as e:
         logger.warning("Failed to clean up stale index entries: %s", e)
         cleanup_ok = False
+
+    # Build FTS index up front so the first search query doesn't pay index build latency.
+    if chunks_created > 0:
+        store.ensure_fts_index()
 
     # Per-note errors propagate (never reach here); only the swallowed cleanup failure is left to check.
     if cleanup_ok:
@@ -183,6 +189,7 @@ def reembed_background(vault_root: Path, from_model: str, to_model: str, store=N
     knows everything is current.
     """
     import logging
+
     from alaya.index import health
 
     logger = logging.getLogger(__name__)

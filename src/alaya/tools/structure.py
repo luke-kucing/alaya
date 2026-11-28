@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 from fastmcp import FastMCP
 from alaya.errors import error, NOT_FOUND, OUTSIDE_VAULT, INVALID_ARGUMENT, ALREADY_EXISTS
 from alaya.events import emit, NoteEvent, EventType
-from alaya.vault import _yaml_quote, _yaml_unquote, resolve_note_path, iter_vault_md as _iter_vault_md, parse_note
+from alaya.vault import _yaml_quote, _yaml_unquote, resolve_note_path, iter_vault_md as _iter_vault_md
 from alaya.tools.write import _validate_directory, _slugify
 from alaya.tools._locks import get_path_lock, atomic_write
 from alaya.confirm import ConfirmError, guard
@@ -50,7 +50,7 @@ def find_and_replace_wikilinks(old_key: str, new_key: str, vault: Path) -> list[
             with get_path_lock(md_file):
                 content = md_file.read_text()
                 replacement = f"[[{new_key}]]"
-                new_content, count = pattern.subn(lambda m: replacement, content)
+                new_content, count = pattern.subn(lambda _m, r=replacement: r, content)
                 if count:
                     atomic_write(md_file, new_content)
                     updated.append(str(md_file.relative_to(vault)))

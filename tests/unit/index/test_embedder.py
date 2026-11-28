@@ -3,7 +3,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-import pytest
 
 from alaya.index.embedder import chunk_note, embed_chunks, Chunk, reset_model
 
@@ -114,7 +113,6 @@ class TestGetModelThreadSafety:
         from alaya.index import embedder as embedder_mod
 
         load_count = []
-        original_embedding_cls = None
 
         mock_model = MagicMock()
         mock_model.embed.return_value = iter([])

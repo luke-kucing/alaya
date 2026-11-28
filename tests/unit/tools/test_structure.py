@@ -1,6 +1,5 @@
 """Unit tests for structure tools: move_note, rename_note, delete_note, find_references."""
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 

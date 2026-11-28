@@ -53,7 +53,7 @@ def _validate_url(url: str) -> None:
         # hostname is a DNS name — resolve it and check the IP
         try:
             resolved = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
-            for family, _, _, _, sockaddr in resolved:
+            for _family, _, _, _, sockaddr in resolved:
                 addr = ipaddress.ip_address(sockaddr[0])
                 if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
                     raise ValueError(f"Blocked private/internal IP address: {hostname} resolves to {addr}")

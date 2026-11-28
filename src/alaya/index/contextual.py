@@ -42,13 +42,20 @@ def _build_context_prefix(chunk: Chunk) -> str:
     if chunk.directory:
         parts.append(f"Directory: {chunk.directory}")
 
+    if chunk.modified_date:
+        parts.append(f"Date: {chunk.modified_date}")
+
     if chunk.tags:
         parts.append(f"Tags: {', '.join(chunk.tags)}")
 
-    # Extract section header if present at the start of the chunk
-    lines = chunk.text.split("\n", 1)
-    if lines and lines[0].startswith(("## ", "### ")):
-        section = lines[0].lstrip("#").strip()
+    # Use explicit section metadata from SectionChunker/DailyNoteChunker, or fall back
+    # to parsing a leading markdown heading when chunks were built directly.
+    section = getattr(chunk, "section", "") or ""
+    if not section:
+        lines = chunk.text.split("\n", 1)
+        if lines and lines[0].startswith(("## ", "### ")):
+            section = lines[0].lstrip("#").strip()
+    if section:
         parts.append(f"Section: {section}")
 
     if not parts:
@@ -57,7 +64,7 @@ def _build_context_prefix(chunk: Chunk) -> str:
     return " | ".join(parts) + "\n\n"
 
 
-_PREFIX_LABELS = ("From note: ", "Directory: ", "Tags: ", "Section: ")
+_PREFIX_LABELS = ("From note: ", "Directory: ", "Date: ", "Tags: ", "Section: ")
 
 
 def strip_context_prefix(text: str) -> str:

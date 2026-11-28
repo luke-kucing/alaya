@@ -65,12 +65,6 @@ class ObsidianBackend:
             if until and date_str > until:
                 continue
 
-            mtime = ""
-            try:
-                mtime = md_file.stat().st_mtime
-            except OSError:
-                pass
-
             entries.append(NoteEntry(path=rel, title=title, date=date_str, tags=tags_str))
 
         # Sort

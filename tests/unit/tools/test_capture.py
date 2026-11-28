@@ -2,7 +2,6 @@
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
 
 from alaya.tools.capture import (
     smart_capture,
@@ -65,9 +64,6 @@ class TestDailyNoteCreation:
         assert today in path
 
     def test_returns_existing(self, vault: Path) -> None:
-        # 2026-02-25 exists in fixture
-        from datetime import date
-        today = date.today().isoformat()
         # create today's note first
         path1 = _ensure_daily_note(vault)
         path2 = _ensure_daily_note(vault)

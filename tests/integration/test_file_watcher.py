@@ -11,7 +11,7 @@ import pytest
 from pathlib import Path
 
 from alaya.index.store import get_store, reset_store
-from alaya.watcher import VaultEventHandler, start_watcher
+from alaya.watcher import VaultEventHandler
 
 
 pytestmark = pytest.mark.integration
@@ -28,7 +28,6 @@ def watch_vault(large_vault: Path, tmp_path: Path):
     reset_store()
     store = get_store(vault)
     handler = VaultEventHandler(vault=vault, store=store, debounce_seconds=_DEBOUNCE)
-    observer = start_watcher.__wrapped__(vault, store) if hasattr(start_watcher, "__wrapped__") else None
 
     # Use the handler directly rather than a real Observer to keep tests fast
     yield vault, store, handler
@@ -56,7 +55,6 @@ class TestWatcherUpsert:
 
         # index the note once
         handler._do_upsert(str(note_path))
-        count_after_first = store.count()
 
         # modify content and re-upsert
         original = note_path.read_text()
@@ -125,14 +123,12 @@ class TestDebounceIntegration:
         vault, store, handler = watch_vault
         note_path = vault / "resources" / "redis-caching.md"
 
-        before = store.count()
         # rapid-fire 5 debounced upserts — should settle to 1 actual upsert
         for _ in range(5):
             handler._debounced_upsert(str(note_path))
 
         time.sleep(_SETTLE)
         # count should have increased by note's chunk count, not 5x
-        after = store.count()
         from alaya.index.store import hybrid_search
         import numpy as np
         q = np.random.rand(768).astype(np.float32)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -166,10 +167,12 @@ class VaultStore:
         if self._fts_ready:
             return True
         try:
+            from lancedb.index import FTS
+
             table = self._get_table()
             if table.count_rows() == 0:
                 return False
-            table.create_fts_index("text", replace=True)
+            table.create_index("text", config=FTS(), replace=True)
             self._fts_ready = True
             return True
         except _STORE_ERRORS as e:
@@ -318,17 +321,25 @@ def _build_filter(
 
 
 def _dedup_by_path(results: list[dict], limit: int) -> list[dict]:
-    """Keep the highest-scoring chunk per note path."""
+    """Keep the highest-scoring chunk per note path.
+
+    Hybrid search returns ``_relevance_score`` while FTS returns ``_score``.
+    Full floating-point precision is preserved through deduplication and sorting
+    so tiny RRF score deltas aren't collapsed into ties or overwritten by worse chunks.
+    """
     seen: dict[str, dict] = {}
     for row in results:
-        score = float(row.get("_relevance_score", 0.0))
+        raw_score = row.get("_relevance_score")
+        if raw_score is None:
+            raw_score = row.get("_score", 0.0)
+        score = float(raw_score)
         path = row["path"]
         if path not in seen or score > seen[path]["score"]:
             seen[path] = {
                 "path": path,
                 "title": row["title"],
                 "directory": row["directory"],
-                "score": round(score, 3),
+                "score": score,
                 "text": row["text"],
             }
     output = sorted(seen.values(), key=lambda r: r["score"], reverse=True)
@@ -336,7 +347,7 @@ def _dedup_by_path(results: list[dict], limit: int) -> list[dict]:
 
 
 def _dedup_by_path_vector(results: list[dict], limit: int) -> list[dict]:
-    """Keep the highest-scoring chunk per note path (vector-only results use _distance)."""
+    """Keep the highest-scoring chunk per note path (cosine similarity = 1 - cosine distance)."""
     seen: dict[str, dict] = {}
     for row in results:
         distance = float(row.get("_distance", 1.0))
@@ -347,11 +358,28 @@ def _dedup_by_path_vector(results: list[dict], limit: int) -> list[dict]:
                 "path": path,
                 "title": row["title"],
                 "directory": row["directory"],
-                "score": round(score, 3),
+                "score": score,
                 "text": row["text"],
             }
     output = sorted(seen.values(), key=lambda r: r["score"], reverse=True)
     return output[:limit]
+
+
+def _resolve_hybrid_weight(vector_weight: float | None) -> float | None:
+    """Resolve optional LinearCombinationReranker vector weight from arg or ALAYA_HYBRID_WEIGHT."""
+    if vector_weight is not None:
+        return vector_weight
+    raw = os.environ.get("ALAYA_HYBRID_WEIGHT", "").strip()
+    if not raw:
+        return None
+    try:
+        w = float(raw)
+        if 0.0 <= w <= 1.0:
+            return w
+    except ValueError:
+        pass
+    logger.warning("Ignoring invalid ALAYA_HYBRID_WEIGHT=%r (expected float in 0..1)", raw)
+    return None
 
 
 def hybrid_search(
@@ -365,12 +393,14 @@ def hybrid_search(
     rerank: bool = False,
     include_types: list[str] | None = None,
     exclude_types: list[str] | None = None,
+    vector_weight: float | None = None,
 ) -> list[dict]:
-    """Search using LanceDB native hybrid search (vector + BM25 FTS) with RRF.
+    """Search using LanceDB native hybrid search (vector + BM25 FTS).
 
-    Falls back to vector-only search if the FTS index is not available.
-    When rerank=True, applies a cross-encoder reranker on the top candidates
-    for higher precision (adds latency).
+    Uses RRF by default, or LinearCombinationReranker when *vector_weight* (or
+    ``ALAYA_HYBRID_WEIGHT``) is provided. Falls back to vector-only search if
+    the FTS index is not available. When rerank=True, applies a cross-encoder
+    reranker on the top candidates for higher precision (adds latency).
     Returns list of {path, title, directory, score, text}.
     """
     if store.count() == 0:
@@ -380,11 +410,14 @@ def hybrid_search(
     # When reranking, fetch more candidates so the cross-encoder has a larger pool
     candidate_limit = limit * 8 if rerank else limit * 4
 
-    # Try native hybrid search (vector + FTS with RRF reranking)
+    # Try native hybrid search (vector + FTS)
     results: list[dict] = []
     if store.ensure_fts_index():
         try:
-            raw = _hybrid_search_native(query, query_embedding, store, where, candidate_limit)
+            raw = _hybrid_search_native(
+                query, query_embedding, store, where, candidate_limit,
+                vector_weight=_resolve_hybrid_weight(vector_weight),
+            )
             results = _dedup_by_path(raw, candidate_limit)
         except _STORE_ERRORS as e:
             logger.debug("Native hybrid search failed, falling back to vector-only: %s", e)
@@ -412,17 +445,24 @@ def _hybrid_search_native(
     store: VaultStore,
     where: str | None,
     fetch_limit: int,
+    vector_weight: float | None = None,
 ) -> list[dict]:
-    """Run LanceDB native hybrid search: vector + FTS combined via RRF."""
-    from lancedb.rerankers import RRFReranker
+    """Run LanceDB native hybrid search: vector + FTS combined via RRF or linear combination."""
+    from lancedb.rerankers import LinearCombinationReranker, RRFReranker
 
+    reranker = (
+        LinearCombinationReranker(weight=vector_weight)
+        if vector_weight is not None
+        else RRFReranker()
+    )
     table = store._get_table()
     q = (
         # query text goes through .text(): lancedb rejects it in search() alongside .vector()/.text()
         table.search(query_type="hybrid", vector_column_name="vector")
         .vector(query_embedding.tolist())
         .text(query)
-        .rerank(RRFReranker())
+        .distance_type("cosine")
+        .rerank(reranker)
         .limit(fetch_limit)
     )
     if where:
@@ -437,9 +477,13 @@ def _vector_search(
     fetch_limit: int,
     limit: int,
 ) -> list[dict]:
-    """Fallback: vector-only ANN search."""
+    """Vector-only ANN search using cosine distance so 1 - distance == cosine similarity."""
     table = store._get_table()
-    q = table.search(query_embedding.tolist(), vector_column_name="vector").limit(fetch_limit)
+    q = (
+        table.search(query_embedding.tolist(), vector_column_name="vector")
+        .metric("cosine")
+        .limit(fetch_limit)
+    )
     if where:
         q = q.where(where)
     results = q.to_list()
@@ -484,19 +528,65 @@ def keyword_search(
         return []
 
 
+DEFAULT_RERANKER_MODEL = "jinaai/jina-reranker-v1-turbo-en"
+
 _reranker_lock = threading.Lock()
 _reranker_instance: Any = None
+_reranker_model_name: str | None = None
+
+
+class _FastembedCrossEncoder:
+    """Adapter giving fastembed's ONNX TextCrossEncoder the same .predict(pairs) API."""
+
+    def __init__(self, model_name: str) -> None:
+        from fastembed.rerank.cross_encoder import TextCrossEncoder
+
+        self._model = TextCrossEncoder(model_name)
+
+    def predict(self, pairs: list[list[str]]) -> list[float]:
+        return list(self._model.rerank_pairs([(q, d) for q, d in pairs]))
+
+
+def _fastembed_reranker_models() -> set[str]:
+    try:
+        from fastembed.rerank.cross_encoder import TextCrossEncoder
+
+        return {m["model"] for m in TextCrossEncoder.list_supported_models()}
+    except Exception:
+        return set()
 
 
 def _get_cross_encoder() -> Any:
-    """Lazy-load the cross-encoder model (singleton)."""
-    global _reranker_instance
-    if _reranker_instance is None:
-        with _reranker_lock:
-            if _reranker_instance is None:
+    """Lazy-load the cross-encoder model (singleton, keyed by ALAYA_RERANKER_MODEL).
+
+    Uses fastembed ONNX cross-encoders (default: jina-reranker-v1-turbo-en, 8K
+    context, no PyTorch required) when supported, and falls back to
+    sentence_transformers.CrossEncoder for HuggingFace models outside fastembed.
+    """
+    global _reranker_instance, _reranker_model_name
+    model_name = os.environ.get("ALAYA_RERANKER_MODEL", DEFAULT_RERANKER_MODEL).strip() or DEFAULT_RERANKER_MODEL
+    if _reranker_instance is not None and _reranker_model_name == model_name:
+        return _reranker_instance
+    with _reranker_lock:
+        if _reranker_instance is None or _reranker_model_name != model_name:
+            if model_name in _fastembed_reranker_models():
+                logger.info("Loading ONNX cross-encoder via fastembed: %s", model_name)
+                _reranker_instance = _FastembedCrossEncoder(model_name)
+            else:
                 from sentence_transformers import CrossEncoder
-                _reranker_instance = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+
+                logger.info("Loading cross-encoder via sentence-transformers: %s", model_name)
+                _reranker_instance = CrossEncoder(model_name)
+            _reranker_model_name = model_name
     return _reranker_instance
+
+
+def reset_reranker() -> None:
+    """Clear the cached cross-encoder. Intended for use in tests only."""
+    global _reranker_instance, _reranker_model_name
+    with _reranker_lock:
+        _reranker_instance = None
+        _reranker_model_name = None
 
 
 def _cross_encoder_rerank(query: str, results: list[dict], limit: int) -> list[dict]:
@@ -504,13 +594,18 @@ def _cross_encoder_rerank(query: str, results: list[dict], limit: int) -> list[d
     try:
         model = _get_cross_encoder()
         pairs = [[query, r["text"]] for r in results]
-        # ms-marco returns raw logits (mostly negative); sigmoid puts them in 0..1 so the
-        # corrective cutoffs apply (#190: raw logits emptied 209 of 470 eval queries).
-        scores = 1 / (1 + np.exp(-np.asarray(model.predict(pairs), dtype=float)))
-        for r, score in zip(results, scores):
-            r["score"] = round(float(score), 3)
-        results.sort(key=lambda r: r["score"], reverse=True)
-        return results[:limit]
+        # Cross-encoders return raw logits; sort by raw logit BEFORE applying sigmoid /
+        # rounding so deeply negative logits (< -7.6) keep their exact relative order.
+        logits = np.asarray(model.predict(pairs), dtype=float)
+        probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -500.0, 500.0)))
+        order = np.argsort(-logits, kind="stable")
+        ranked = []
+        for idx in order[:limit]:
+            item = dict(results[int(idx)])
+            item["score"] = round(float(probs[int(idx)]), 3)
+            item["_logit"] = float(logits[int(idx)])
+            ranked.append(item)
+        return ranked
     except Exception as e:
         logger.warning("Cross-encoder reranking failed, returning RRF results: %s", e)
         return results[:limit]
@@ -540,6 +635,12 @@ def get_store(vault: Path, data_dir: Path | None = None) -> VaultStore:
 
 
 def reset_store() -> None:
-    """Clear the store cache. Intended for use in tests only."""
+    """Clear the store cache (and search availability cache). Intended for use in tests only."""
     with _store_lock:
         _store_cache.clear()
+    try:
+        from alaya.tools.search import _reset_hybrid_available_cache
+
+        _reset_hybrid_available_cache()
+    except Exception:
+        pass

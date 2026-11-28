@@ -1,12 +1,9 @@
 """Protocol conformance tests: verify both backends satisfy VaultBackend."""
 from pathlib import Path
-from typing import runtime_checkable
 
-import pytest
 
 from alaya.backend.protocol import (
     LinkResolution,
-    VaultBackend,
     VaultConfig,
 )
 from alaya.backend.zk import ZkBackend

@@ -1,7 +1,6 @@
 """Unit tests for response shaping: token counts and output caps."""
 import pytest
 
-from alaya import responses
 from alaya.responses import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     annotate,
