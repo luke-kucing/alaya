@@ -144,7 +144,7 @@ def memory_recall(
     used = 0
 
     for r in results:
-        header = f"### [[{r['title']}]] — `{r['path']}` (score {r['score']:.2f})"
+        header = f"### [[{r['title']}]] — `{r['path']}` (score {r['score']:.3f})"
         if r.get("superseded_by"):
             header += f" — superseded by {r['superseded_by']}"
         header_cost = count_tokens(header) + 2
