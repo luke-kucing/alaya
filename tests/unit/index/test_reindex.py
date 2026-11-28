@@ -4,9 +4,8 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 import numpy as np
-import pytest
 
-from alaya.index.reindex import reindex_incremental, reindex_all, reembed_background, ReindexResult
+from alaya.index.reindex import reindex_incremental, reembed_background
 
 
 def _make_note(path: Path, text: str = "Body text.") -> None:

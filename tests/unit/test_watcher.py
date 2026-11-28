@@ -1,10 +1,9 @@
 """Unit tests for the file watcher — filesystem events are simulated."""
 from pathlib import Path
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import MagicMock, patch
 
-import pytest
 
-from alaya.watcher import VaultEventHandler, start_watcher
+from alaya.watcher import VaultEventHandler
 
 
 class TestVaultEventHandler:

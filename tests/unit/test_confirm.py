@@ -1,10 +1,7 @@
 """Unit tests for server-side two-phase confirmation."""
-import time
-from pathlib import Path
 
 import pytest
 
-from alaya import confirm
 from alaya.confirm import (
     ConfirmError,
     ConfirmMode,

@@ -5,7 +5,6 @@ import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pytest
 
 from alaya.watcher import VaultEventHandler
 

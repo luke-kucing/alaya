@@ -1,6 +1,6 @@
 """Unit tests for the ingest tool — HTTP and file I/O are mocked."""
 from pathlib import Path
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -332,6 +332,7 @@ class TestIngestDate:
         with patch("alaya.index.embedder.chunk_note", side_effect=capture_chunk):
             _index_content("test/path.md", "Test Title", [], "some text", vault)
 
+        assert today in captured.get("content", ""), "Date must use today's date"
         assert "2026-01-01" not in captured.get("content", ""), "Date must not be hardcoded"
 
 

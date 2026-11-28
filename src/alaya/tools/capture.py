@@ -7,7 +7,7 @@ from pathlib import Path
 from fastmcp import FastMCP
 from alaya.errors import error, INVALID_ARGUMENT
 from alaya.vault import parse_note
-from alaya.tools.write import create_note, append_to_note, _slugify
+from alaya.tools.write import create_note, append_to_note
 from alaya.tools.inbox import capture_to_inbox
 
 _MATCH_THRESHOLD = 0.55

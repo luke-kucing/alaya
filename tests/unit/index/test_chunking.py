@@ -3,15 +3,13 @@ import pytest
 
 from alaya.index.chunking import (
     ChunkConfig,
-    SectionChunker,
-    SlidingWindowChunker,
-    SemanticChunker,
     DailyNoteChunker,
-    select_strategy,
+    SectionChunker,
+    SemanticChunker,
+    SlidingWindowChunker,
     _approx_tokens,
+    select_strategy,
 )
-from alaya.index.embedder import Chunk
-
 
 FRONTMATTER = "---\ntitle: Test Note\ndate: 2026-01-01\n---\n"
 
@@ -148,6 +146,14 @@ class TestDailyNoteChunker:
         content = FRONTMATTER + "### 2026-01-01\nNotes for the day."
         chunks = DailyNoteChunker().chunk("daily/2026.md", content, ChunkConfig())
         assert "2026-01-01" in chunks[0].text
+        assert chunks[0].section == "2026-01-01"
+
+    def test_long_daily_entry_is_subchunked(self):
+        long_para = "word " * 200
+        content = FRONTMATTER + f"### 2026-01-01\n{long_para}\n\n{long_para}"
+        chunks = DailyNoteChunker().chunk("daily/2026.md", content, ChunkConfig(max_tokens=50))
+        assert len(chunks) > 1
+        assert all(c.section == "2026-01-01" for c in chunks)
 
 
 class TestSelectStrategy:

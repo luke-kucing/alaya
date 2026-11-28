@@ -61,7 +61,6 @@ def _load_late_model(cfg: Any) -> tuple[Any, Any]:
     if _late_model is not None:
         return _late_model, _late_tokenizer
 
-    import torch
     from transformers import AutoModel, AutoTokenizer
 
     logger.info("Loading late chunking model: %s", cfg.name)
@@ -89,16 +88,24 @@ def _late_chunk_embed(
         outputs = model(**inputs)
     token_embeddings = outputs.last_hidden_state[0]  # [seq_len, dim]
 
+    from alaya.index.contextual import strip_context_prefix
+
     # Find token spans for each chunk in the full text
     chunk_embeddings = []
+    search_from = 0
     for chunk in chunks:
-        # Find where this chunk's text appears in the full text
-        start_char = full_text.find(chunk.text[:50])  # match first 50 chars
+        # Strip the metadata prefix prepended by contextual.py before locating the chunk span
+        raw_text = strip_context_prefix(chunk.text)
+        needle = raw_text[:50]
+        start_char = full_text.find(needle, search_from) if needle else -1
+        if start_char == -1 and needle:
+            start_char = full_text.find(needle)
         if start_char == -1:
             # Fallback: use mean of all tokens
             emb = token_embeddings.mean(dim=0).numpy().astype(np.float32)
         else:
-            end_char = start_char + len(chunk.text)
+            search_from = start_char + 1
+            end_char = start_char + len(raw_text)
             # Map character offsets to token offsets
             start_token = _char_to_token(inputs, start_char)
             end_token = _char_to_token(inputs, end_char)

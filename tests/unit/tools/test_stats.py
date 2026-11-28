@@ -1,7 +1,6 @@
 """Unit tests for vault_stats tool."""
 from pathlib import Path
 
-import pytest
 
 from alaya.tools.stats import vault_stats
 

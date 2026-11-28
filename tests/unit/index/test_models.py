@@ -1,15 +1,16 @@
 """Tests for the embedding model registry."""
-import pytest
 from unittest.mock import patch
+
+import pytest
 
 
 class TestModelRegistry:
     def test_default_model_key_exists(self):
-        from alaya.index.models import MODELS, DEFAULT_MODEL_KEY
+        from alaya.index.models import DEFAULT_MODEL_KEY, MODELS
         assert DEFAULT_MODEL_KEY in MODELS
 
     def test_default_model_has_required_fields(self):
-        from alaya.index.models import MODELS, DEFAULT_MODEL_KEY
+        from alaya.index.models import DEFAULT_MODEL_KEY, MODELS
         cfg = MODELS[DEFAULT_MODEL_KEY]
         assert cfg.name
         assert cfg.dimensions > 0
@@ -18,10 +19,22 @@ class TestModelRegistry:
 
     def test_q4_variant_exists(self):
         from alaya.index.models import MODELS
-        assert "nomic-v1.5-q4" in MODELS
+        cfg = MODELS["nomic-v1.5-q4"]
+        assert cfg.name == "nomic-ai/nomic-embed-text-v1.5-Q"
+        assert cfg.file_name is None
+
+    def test_embeddinggemma_formats_note_title(self):
+        from alaya.index.embedder import Chunk, _format_document
+        from alaya.index.models import MODELS
+
+        cfg = MODELS["embeddinggemma-300m"]
+        c = Chunk("p.md", "My Title", [], "p", "", 0, "body")
+        assert _format_document(cfg.document_prefix, c) == "title: My Title | text: body"
+        c_untitled = Chunk("p.md", "", [], "p", "", 0, "body")
+        assert _format_document(cfg.document_prefix, c_untitled) == "title: none | text: body"
 
     def test_get_active_model_returns_default_when_no_env(self):
-        from alaya.index.models import get_active_model, DEFAULT_MODEL_KEY, MODELS
+        from alaya.index.models import DEFAULT_MODEL_KEY, MODELS, get_active_model
         with patch.dict("os.environ", {}, clear=False):
             # remove env var if set
             import os
@@ -30,7 +43,7 @@ class TestModelRegistry:
         assert cfg == MODELS[DEFAULT_MODEL_KEY]
 
     def test_get_active_model_respects_env_var(self):
-        from alaya.index.models import get_active_model, MODELS
+        from alaya.index.models import MODELS, get_active_model
         with patch.dict("os.environ", {"ALAYA_EMBEDDING_MODEL": "nomic-v1.5-q4"}):
             cfg = get_active_model()
         assert cfg == MODELS["nomic-v1.5-q4"]

@@ -5,8 +5,17 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
-from alaya.index.embedder import Chunk, chunk_note
-from alaya.index.store import upsert_note, delete_note_from_index, hybrid_search, VaultStore, get_store, reset_store, _sq, _sq_like
+from alaya.index.embedder import Chunk
+from alaya.index.store import (
+    VaultStore,
+    _sq,
+    _sq_like,
+    delete_note_from_index,
+    get_store,
+    hybrid_search,
+    reset_store,
+    upsert_note,
+)
 
 
 def _make_chunks(path: str, text: str = "Some content about kubernetes and helm.") -> list[Chunk]:
@@ -296,6 +305,7 @@ class TestGetStoreConcurrency:
 
     def test_concurrent_get_store_returns_same_instance(self, tmp_path):
         import threading
+
         from alaya.index.store import get_store, reset_store
 
         reset_store()
@@ -350,6 +360,7 @@ class TestIndexFormat:
 
     def test_failed_reindex_leaves_marker_old(self, tmp_path: Path) -> None:
         from unittest.mock import patch
+
         from alaya.index.reindex import reindex_all
 
         db = self._populated(tmp_path)
@@ -391,3 +402,81 @@ class TestCrossEncoderRerank:
         assert [r["text"] for r in out] == ["b", "a"]
         assert all(0.0 < r["score"] < 1.0 for r in out)
         assert out[0]["score"] == 0.881  # sigmoid(2.0)
+
+    def test_preserves_order_for_deeply_negative_logits(self, monkeypatch):
+        from alaya.index import store
+
+        class FakeModel:
+            def predict(self, pairs):
+                return [-12.0, -8.5, -10.0]
+
+        monkeypatch.setattr(store, "_get_cross_encoder", lambda: FakeModel())
+        results = [{"text": "worst"}, {"text": "best"}, {"text": "mid"}]
+        out = store._cross_encoder_rerank("q", results, limit=3)
+        assert [r["text"] for r in out] == ["best", "mid", "worst"]
+        assert out[0]["_logit"] == -8.5
+
+
+class TestRetrievalContracts:
+    """Unmocked LanceDB contract tests for scoring, metrics, and deduplication."""
+
+    def test_dedup_by_path_preserves_highest_raw_rrf_score(self) -> None:
+        from alaya.index.store import _dedup_by_path
+
+        rows = [
+            {"path": "a.md", "title": "A", "directory": "s", "_relevance_score": 0.01639, "text": "rank 1"},
+            {"path": "b.md", "title": "B", "directory": "s", "_relevance_score": 0.01613, "text": "rank 2"},
+            {"path": "a.md", "title": "A", "directory": "s", "_relevance_score": 0.01601, "text": "worse chunk"},
+            {"path": "c.md", "title": "C", "directory": "s", "_relevance_score": 0.01587, "text": "rank 4"},
+        ]
+        out = _dedup_by_path(rows, limit=10)
+        assert [r["path"] for r in out] == ["a.md", "b.md", "c.md"]
+        assert out[0]["text"] == "rank 1"
+        assert out[0]["score"] > out[1]["score"] > out[2]["score"]
+
+    def test_keyword_search_reads_lancedb_fts_score(self, tmp_path: Path) -> None:
+        from alaya.index.store import keyword_search
+
+        store = VaultStore(tmp_path / "lance")
+        vec = np.ones(768, dtype=np.float32) / np.sqrt(768)
+        upsert_note("a/high.md", _make_chunks("a/high.md", "kubernetes kubernetes kubernetes"), [vec], store)
+        upsert_note("a/low.md", _make_chunks("a/low.md", "kubernetes once in a long unrelated gardening note"), [vec], store)
+        results = keyword_search("kubernetes", store, limit=5)
+        assert len(results) == 2
+        assert results[0]["path"] == "a/high.md"
+        assert results[0]["score"] > results[1]["score"] > 0.0
+
+    def test_vector_search_uses_cosine_similarity(self, tmp_path: Path) -> None:
+        from alaya.index.store import vector_search
+
+        store = VaultStore(tmp_path / "lance")
+        v_same = np.zeros(768, dtype=np.float32)
+        v_same[0] = 1.0
+        v_45 = np.zeros(768, dtype=np.float32)
+        v_45[0] = np.sqrt(0.5)
+        v_45[1] = np.sqrt(0.5)
+        v_ortho = np.zeros(768, dtype=np.float32)
+        v_ortho[1] = 1.0
+
+        upsert_note("a/same.md", _make_chunks("a/same.md", "same"), [v_same], store)
+        upsert_note("a/deg45.md", _make_chunks("a/deg45.md", "45 deg"), [v_45], store)
+        upsert_note("a/ortho.md", _make_chunks("a/ortho.md", "ortho"), [v_ortho], store)
+
+        results = vector_search(v_same, store, limit=5)
+        by_path = {r["path"]: r["score"] for r in results}
+        assert by_path["a/same.md"] == pytest.approx(1.0, abs=1e-4)
+        assert by_path["a/deg45.md"] == pytest.approx(np.sqrt(0.5), abs=1e-3)
+        assert by_path["a/ortho.md"] == pytest.approx(0.0, abs=1e-4)
+
+    def test_hybrid_search_supports_linear_combination_weight(self, tmp_path: Path) -> None:
+        store = VaultStore(tmp_path / "lance")
+        v1 = np.zeros(768, dtype=np.float32)
+        v1[0] = 1.0
+        v2 = np.zeros(768, dtype=np.float32)
+        v2[1] = 1.0
+        upsert_note("a/vec.md", _make_chunks("a/vec.md", "container orchestration"), [v1], store)
+        upsert_note("a/kw.md", _make_chunks("a/kw.md", "zymurgy fermentation"), [v2], store)
+
+        results = hybrid_search("zymurgy", v1, store, limit=2, vector_weight=0.8)
+        assert len(results) == 2
+        assert results[0]["path"] == "a/vec.md"

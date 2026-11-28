@@ -3,7 +3,6 @@ import json
 import threading
 from pathlib import Path
 
-import pytest
 
 from alaya.audit import log_tool_call, _truncate_args
 

@@ -2,7 +2,6 @@ import argparse
 import ipaddress
 import logging
 import os
-import subprocess
 from pathlib import Path
 
 from fastmcp import FastMCP
@@ -333,8 +332,7 @@ def main(argv: list[str] | None = None) -> None:
 
     _instrument_tools(vault_root, backend=backend)
 
-    from alaya.index.store import get_store, get_index_model
-    from alaya.index.models import get_active_model
+    from alaya.index.store import get_store
     from alaya.watcher import start_watcher
 
     store = get_store(vault_root, data_dir=backend.config.vectors_dir)

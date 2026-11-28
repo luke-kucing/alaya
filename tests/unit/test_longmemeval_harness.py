@@ -3,20 +3,35 @@ from pathlib import Path
 
 from tests.eval.longmemeval.run import (
     decided_context,
+    evidence_hit,
     note_name,
     recalled_sessions,
     sample,
     score,
+    session_note,
     summarize,
 )
 
 
 def test_recalled_sessions_read_from_recall_headers() -> None:
     out = (
-        "## Recall: q\n\n### [[Session a]] — `sessions/a_1.md` (score 0.90)\n\ntext\n\n"
+        "## Recall: q\n\n### [[Session a]] — `sessions/a_1.md` (score 0.90)\n\n"
+        "body mentioning `sessions/not_recalled.md` should be ignored\n\n"
         "### [[Other]] — `ideas/x.md` (score 0.50)\n\n### [[Session b]] — `sessions/b.md` (score 0.40)"
     )
     assert recalled_sessions(out) == ["a_1", "b"]
+
+
+def test_session_note_uses_iso_frontmatter_date() -> None:
+    text = session_note("s1", "2023/05/20 (Sat) 02:21", [{"role": "user", "content": "hi"}])
+    assert "date: 2023-05-20" in text
+    assert "# Session s1 (2023/05/20 (Sat) 02:21)" in text
+
+
+def test_evidence_hit_checks_gold_turn_text() -> None:
+    out = "### [[Session a]] — `sessions/a.md`\n\nI graduated with a BS in Computer Science."
+    assert evidence_hit(out, ["I graduated with a BS in Computer Science."]) is True
+    assert evidence_hit(out, ["The farmer transported a fox."]) is False
 
 
 def test_score_any_and_all() -> None:
@@ -101,3 +116,37 @@ def test_decided_context_keeps_hits_the_chooser_accepts(monkeypatch):
     assert [h["path"] for h in out] == ["b.md"]
     assert hits[0]["score"] == 0.03  # caller's hits are not mutated
     assert decided_context(0.1, lambda q, v, **kw: None, "q", Path(".")) is None
+
+
+def test_decided_context_relative_margin(monkeypatch):
+    from alaya.index import store
+    logits = {"top": -1.0, "near": -2.5, "far": -8.0}
+
+    def fake_rerank(query, results, limit):
+        out = []
+        for r in results:
+            item = dict(r)
+            item["_logit"] = logits[r["text"]]
+            item["score"] = 0.01
+            out.append(item)
+        return sorted(out, key=lambda r: r["_logit"], reverse=True)[:limit]
+
+    monkeypatch.setattr(store, "_cross_encoder_rerank", fake_rerank)
+    hits = [{"path": "a.md", "text": "far"}, {"path": "b.md", "text": "top"}, {"path": "c.md", "text": "near"}]
+    out = decided_context(0.0, lambda q, v, **kw: hits, "q", Path("."), relative_margin=2.0)
+    assert [h["path"] for h in out] == ["b.md", "c.md"]
+
+
+def test_sample_and_summarize_abstention() -> None:
+    entries = [
+        {"question_id": "q1", "question_type": "t", "answer_session_ids": ["s"]},
+        {"question_id": "q2_abs", "question_type": "t", "answer_session_ids": []},
+    ]
+    picked = sample(entries, per_type=None, seed=0, include_abstention=True)
+    assert len(picked) == 2
+    s = summarize([
+        {"variant": "base", "budget": 1000, "question_type": "t", "recall_any": True, "recall_all": True, "returned": 2, "context_tokens": 500},
+        {"variant": "base", "budget": 1000, "question_type": "t", "recall_any": False, "recall_all": False, "returned": 0, "context_tokens": 20, "is_abstention": True},
+    ])
+    assert len(s["rows"]) == 2  # "all" + "t" for answerable only
+    assert s["abstention"] == [{"variant": "base", "budget": 1000, "n": 1, "abstain_rate": 1.0, "avg_returned": 0.0, "avg_context_tokens": 20}]

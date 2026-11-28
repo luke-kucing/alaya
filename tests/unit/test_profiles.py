@@ -4,7 +4,6 @@ from pathlib import Path
 import pytest
 from fastmcp import FastMCP
 
-from alaya import profiles
 from alaya.profiles import (
     ALL,
     BUILTIN_PROFILES,

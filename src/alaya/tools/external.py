@@ -76,7 +76,6 @@ def pull_external(
             created_paths.append(path)
         except FileExistsError:
             # slug collision — return the existing path
-            from alaya.vault import resolve_note_path
             from alaya.tools.write import _slugify
             slug = _slugify(item.title)
             fallback = f"{directory}/{slug}.md"
