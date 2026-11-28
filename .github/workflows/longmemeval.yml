@@ -50,7 +50,7 @@ jobs:
           [[ "$EMBEDDING_MODEL" =~ ^[a-z0-9.-]+$ ]] || { echo "bad embedding_model"; exit 1; }
           [[ "$SHARDS" =~ ^([1-9]|1[0-9]|20)$ ]] || { echo "shards must be 1-20"; exit 1; }
           [[ -z "$PER_TYPE" || "$PER_TYPE" =~ ^[0-9]+$ ]] || { echo "per_type must be a number"; exit 1; }
-          [[ "$VARIANTS" =~ ^[a-z0-9,-]+$ ]] || { echo "bad variants"; exit 1; }
+          [[ "$VARIANTS" =~ ^[a-z0-9.,-]+$ ]] || { echo "bad variants"; exit 1; }
           [[ "$BUDGETS" =~ ^[0-9,]+$ ]] || { echo "bad budgets"; exit 1; }
           echo "total=$SHARDS" >> "$GITHUB_OUTPUT"
           echo "shards=$(jq -nc --argjson n "$SHARDS" '[range($n)]')" >> "$GITHUB_OUTPUT"
