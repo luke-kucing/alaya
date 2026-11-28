@@ -70,7 +70,7 @@ class TestSearchSnippets:
 
     def test_graph_expanded_hit_without_text(self, vault: Path) -> None:
         out = self._search(vault, [{"title": "T", "path": "a.md", "score": 0.5}])
-        assert out.splitlines()[-1] == "| [[T]] | `a.md` | 0.50 |  |"
+        assert out.splitlines()[-1] == "| [[T]] | `a.md` | 0.500 |  |"
 
 
 class TestReindexVault:

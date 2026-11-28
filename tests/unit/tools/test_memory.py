@@ -264,7 +264,7 @@ class TestMemoryRecallFreshness:
         ]
         out = _recall(vault, backend, fake)
         assert out.index("ideas/b.md") < out.index("ideas/a.md")
-        assert "(score 0.50)" in out and "(score 0.90)" in out
+        assert "(score 0.500)" in out and "(score 0.900)" in out
 
 
 def _note(vault: Path, rel: str, body: str = "body", fm: str | None = None) -> str:
@@ -292,7 +292,7 @@ class TestMemorySupersede:
         assert "db-new.md" in out and "db-old.md" not in out
 
         both = _recall(vault, backend, fake, include_superseded=True)
-        assert "`decisions/db-old.md` (score 0.90) — superseded by [[db-new]]" in both
+        assert "`decisions/db-old.md` (score 0.900) — superseded by [[db-new]]" in both
         assert "db-new.md" in both
 
     def test_writes_valid_frontmatter_both_ways(self, vault: Path, backend) -> None:

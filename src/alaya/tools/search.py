@@ -183,7 +183,7 @@ def search_notes(
         if not results:
             return "No notes matching that query."
         rows = [
-            f"| [[{r['title']}]] | `{r['path']}` | {r['score']:.2f} | {_snippet(r.get('text', ''))} |"
+            f"| [[{r['title']}]] | `{r['path']}` | {r['score']:.3f} | {_snippet(r.get('text', ''))} |"
             for r in results
         ]
         header = "| Title | Path | Score | Snippet |\n|---|---|---|---|"
