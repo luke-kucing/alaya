@@ -477,8 +477,15 @@ def hybrid_search(
         return []
 
     where = _build_filter(directory, tags, since, include_types, exclude_types)
-    # When reranking, fetch more candidates so the cross-encoder has a larger pool
-    candidate_limit = max(limit * 8, 120) if rerank else max(limit * 4, 80)
+    # When reranking, cap the cross-encoder input pool so multi-chunk recall
+    # (e.g. limit=60) stays fast instead of scoring the whole vault.
+    if rerank:
+        rerank_pool = min(max(limit, 40), 60)
+        candidate_limit = max(rerank_pool * 2, 120)
+        dedup_limit = rerank_pool
+    else:
+        candidate_limit = max(limit * 4, 80)
+        dedup_limit = candidate_limit
 
     # Try native hybrid search (vector + FTS)
     results: list[dict] = []
@@ -488,7 +495,7 @@ def hybrid_search(
                 query, query_embedding, store, where, candidate_limit,
                 vector_weight=_resolve_hybrid_weight(vector_weight),
             )
-            results = _dedup_by_path(raw, candidate_limit, max_chunks_per_note=max_chunks_per_note)
+            results = _dedup_by_path(raw, dedup_limit, max_chunks_per_note=max_chunks_per_note)
         except _STORE_ERRORS as e:
             logger.debug("Native hybrid search failed, falling back to vector-only: %s", e)
 
@@ -496,7 +503,7 @@ def hybrid_search(
     if not results:
         try:
             results = _vector_search(
-                query_embedding, store, where, candidate_limit, candidate_limit,
+                query_embedding, store, where, candidate_limit, dedup_limit,
                 max_chunks_per_note=max_chunks_per_note,
             )
         except _STORE_ERRORS as e:
@@ -505,7 +512,9 @@ def hybrid_search(
 
     # Optional cross-encoder reranking for higher precision
     if rerank and results:
-        results = _cross_encoder_rerank(query, results, limit)
+        results = _cross_encoder_rerank(
+            query, results, limit, max_chunks_per_note=max_chunks_per_note,
+        )
     else:
         results = results[:limit]
 
@@ -664,8 +673,20 @@ def reset_reranker() -> None:
         _reranker_model_name = None
 
 
-def _cross_encoder_rerank(query: str, results: list[dict], limit: int) -> list[dict]:
-    """Rerank results using a cross-encoder for higher precision."""
+def _cross_encoder_rerank(
+    query: str,
+    results: list[dict],
+    limit: int,
+    max_chunks_per_note: int = 1,
+    rank_penalty: int = _DEFAULT_RANK_PENALTY,
+) -> list[dict]:
+    """Rerank results using a cross-encoder for higher precision.
+
+    When *max_chunks_per_note* > 1 and results carry ``path``, preserves the
+    same scale-invariant per-note rank diversity as ``_select_chunks_by_path``
+    so multiple chunks from one top note do not crowd out distinct notes at
+    small token budgets.
+    """
     try:
         model = _get_cross_encoder()
         pairs = [[query, r["text"]] for r in results]
@@ -674,6 +695,30 @@ def _cross_encoder_rerank(query: str, results: list[dict], limit: int) -> list[d
         logits = np.asarray(model.predict(pairs), dtype=float)
         probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -500.0, 500.0)))
         order = np.argsort(-logits, kind="stable")
+
+        if max_chunks_per_note > 1 and all("path" in r for r in results):
+            seen_per_path: dict[str, int] = {}
+            distinct_notes = 0
+            picked: list[tuple[int, float, dict]] = []
+            for idx in order:
+                i = int(idx)
+                path = results[i]["path"]
+                occ = seen_per_path.get(path, 0)
+                if occ >= max_chunks_per_note:
+                    continue
+                if occ == 0:
+                    eff_rank = distinct_notes
+                    distinct_notes += 1
+                else:
+                    eff_rank = distinct_notes + occ * rank_penalty
+                seen_per_path[path] = occ + 1
+                item = dict(results[i])
+                item["score"] = round(float(probs[i]), 3)
+                item["_logit"] = float(logits[i])
+                picked.append((eff_rank, -float(logits[i]), item))
+            picked.sort(key=lambda t: (t[0], t[1]))
+            return [t[2] for t in picked[:limit]]
+
         ranked = []
         for idx in order[:limit]:
             item = dict(results[int(idx)])

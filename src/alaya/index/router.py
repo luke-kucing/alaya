@@ -19,6 +19,7 @@ class RoutedQuery:
     strategy: QueryStrategy
     query: str
     since: str | None = None  # extracted date filter for TEMPORAL queries
+    since_explicit: bool = False  # True only for explicit dates (e.g. "since 2026-01-15")
 
 
 # Patterns that indicate a natural language question
@@ -60,6 +61,7 @@ def classify_query(query: str) -> RoutedQuery:
             strategy=QueryStrategy.TEMPORAL,
             query=clean_query or stripped,
             since=iso_match.group(1),
+            since_explicit=True,
         )
 
     # Check for temporal references

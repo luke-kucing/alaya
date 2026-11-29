@@ -223,6 +223,12 @@ class TestRecall:
         with pytest.raises(ValueError):
             memory_recall("q", vault, max_chunks_per_note=0, backend=backend)
 
+    def test_rerank_passed_to_search(self, vault: Path, backend) -> None:
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.tools.search._run_corrective_search", return_value=[]) as mock:
+            memory_recall("q", vault, rerank=True, backend=backend)
+        assert mock.call_args.kwargs["rerank"] is True
+
 
 def _memory_note(vault: Path, rel: str, *, updated: str, ttl_days: int, confidence: float) -> None:
     path = vault / rel
