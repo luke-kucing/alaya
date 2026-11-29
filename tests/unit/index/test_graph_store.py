@@ -160,3 +160,34 @@ class TestSqliteGraphStore:
         s1 = get_graph_store(tmp_path)
         s2 = get_graph_store(tmp_path)
         assert s1 is s2
+
+    def test_ppr_boosts_two_hop_connected_note_over_unconnected_decoy(self, tmp_path: Path) -> None:
+        from alaya.index.graph_rag import expand_with_bitemporal_graph
+
+        vault = tmp_path / "ppr_boost_vault"
+        (vault / "people").mkdir(parents=True)
+        (vault / "projects").mkdir(parents=True)
+        (vault / "decisions").mkdir(parents=True)
+        (vault / "people/priya.md").write_text(
+            "---\ntitle: Priya\nrelations:\n  - relation: leads\n    target: projects/horizon\n---\nLeads [[Horizon]].\n"
+        )
+        (vault / "projects/horizon.md").write_text(
+            "---\ntitle: Horizon\nrelations:\n  - relation: uses\n    target: decisions/tikv\n---\nUses [[TiKV]].\n"
+        )
+        (vault / "decisions/tikv.md").write_text(
+            "---\ntitle: TiKV\n---\nTiKV Raft cluster storage.\n"
+        )
+        (vault / "decisions/decoy.md").write_text(
+            "---\ntitle: Decoy\n---\nUnconnected database note.\n"
+        )
+
+        # Initial results rank unconnected decoy (#2) ahead of the true 2-hop target (#3)
+        initial = [
+            {"path": "people/priya.md", "title": "Priya", "directory": "people", "score": 0.90, "text": "Priya"},
+            {"path": "decisions/decoy.md", "title": "Decoy", "directory": "decisions", "score": 0.70, "text": "Decoy"},
+            {"path": "decisions/tikv.md", "title": "TiKV", "directory": "decisions", "score": 0.55, "text": "TiKV"},
+        ]
+        expanded = expand_with_bitemporal_graph(initial, vault, query="Priya storage", graph_store=SqliteGraphStore(vault / "g.db"))
+        paths = [r["path"] for r in expanded]
+        assert paths.index("decisions/tikv.md") < paths.index("decisions/decoy.md")
+        assert "projects/horizon.md" in paths

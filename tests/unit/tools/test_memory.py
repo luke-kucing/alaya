@@ -491,3 +491,53 @@ class TestRegistration:
         tool = {t.name: t for t in await test_mcp.list_tools()}["memory_checkpoint"]
         out = tool.fn(session_id="../nope", agent="a", summary_md="s")
         assert out.startswith("ERROR [")
+
+
+class TestRelevanceMargin:
+    def test_logit_margin_keeps_hits_within_margin(self, vault: Path) -> None:
+        hits = [
+            {"path": "a.md", "title": "A", "score": 0.95, "_logit": 3.0, "text": "alpha"},
+            {"path": "b.md", "title": "B", "score": 0.80, "_logit": 1.4, "text": "beta"},
+            {"path": "c.md", "title": "C", "score": 0.20, "_logit": -1.4, "text": "gamma"},
+        ]
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.tools.search._run_corrective_search", return_value=hits) as mock_search:
+            out = memory.memory_recall("test", vault, rerank=True, relevance_margin=2.0)
+
+        assert mock_search.call_args.kwargs["rerank"] is True
+        assert "a.md" in out and "b.md" in out
+        assert "c.md" not in out
+
+    def test_fast_score_ratio_margin_trims_without_rerank(self, vault: Path) -> None:
+        hits = [
+            {"path": "a.md", "title": "A", "score": 0.80, "text": "alpha"},
+            {"path": "b.md", "title": "B", "score": 0.70, "text": "beta"},
+            {"path": "c.md", "title": "C", "score": 0.50, "text": "gamma"},
+        ]
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.tools.search._run_corrective_search", return_value=hits) as mock_search:
+            out = memory.memory_recall("test", vault, relevance_margin=0.20)
+
+        # margin < 1.0 stays on fast zero-reranker path; floor = 0.80 * 0.80 = 0.64
+        assert mock_search.call_args.kwargs["rerank"] is False
+        assert "a.md" in out and "b.md" in out
+        assert "c.md" not in out
+
+    def test_margin_ge_one_auto_enables_rerank_when_available(self, vault: Path) -> None:
+        hits = [
+            {"path": "a.md", "title": "A", "score": 0.90, "_logit": 2.2, "text": "alpha"},
+            {"path": "b.md", "title": "B", "score": 0.10, "_logit": -2.2, "text": "beta"},
+        ]
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.index.reranker.can_rerank", return_value=True), \
+             patch("alaya.tools.search._run_corrective_search", return_value=hits) as mock_search:
+            out = memory.memory_recall("test", vault, relevance_margin=2.0)
+
+        assert mock_search.call_args.kwargs["rerank"] is True
+        assert "a.md" in out and "b.md" not in out
+
+    def test_non_positive_margin_raises(self, vault: Path) -> None:
+        with pytest.raises(ValueError, match="relevance_margin"):
+            memory.memory_recall("test", vault, relevance_margin=0.0)
+        with pytest.raises(ValueError, match="relevance_margin"):
+            memory.get_memory_context("test", vault, relevance_margin=-1.0)

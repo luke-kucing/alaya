@@ -91,6 +91,25 @@ Every question type now sits at **80–96% chunk-level `evidence_hit`** without 
 | `daa336c` (#231, v0.5.0) | `0.962` / `0.685` | `0.987` (`lcr-0.7`) / `0.700` | `0.964` / `0.696` |
 | **`346e16e` (#235–#240)** | **`0.947` / `0.864`** (`0.962` / `0.909` w/ rerank) | **`0.979` / `0.904`** (`0.917` w/ `decide-rel-2`) | **`0.943` / `0.881`** (**`0.974` / `0.885`** w/ `LateOn`) |
 
+## Phase 3 (Bi-Temporal Graph PPR) & Phase 4 (Dreaming) Evals
+
+LongMemEval-S sessions have no `[[wikilinks]]`, `relations:`, or consolidated memory cards, so `make eval-graph-dream` benchmarks multi-hop graph reasoning, reveal-safe temporal gating, and sleep-time vault consolidation directly on `embeddinggemma-300m` (`tests/eval/graph_and_dream/run.py`, zero API keys):
+
+### Multi-hop & reveal-safe Graph PPR (`budget_tokens=500`)
+
+| Mode | `evidence_hit` | `spoiler_leak_rate` | Avg Tokens | Median ms |
+|---|---|---|---|---|
+| `baseline_hybrid` | `0.667` | `0.000` | 502 | 15.9 ms |
+| **`graph_ppr` (`graph_expand=True`)** | **`1.000` (+33.3 pp)** | **`0.000`** | **502** | **18.7 ms** |
+
+### Sleep-time Consolidation ("Dreaming") + Adaptive Token Trimming (`budget_tokens=1000`)
+
+| Stage | `evidence_hit` | `stale_leak_rate` | Avg Tokens | Median ms |
+|---|---|---|---|---|
+| `raw_episodic` | `1.000` | `1.000` | 1,000 | 15.6 ms |
+| `post_dream_1k` | `1.000` | **`0.000`** | 971 | 19.0 ms |
+| **`post_dream_trimmed` (`relevance_margin=0.25`)** | **`1.000`** | **`0.000`** | **86 (-91.4% tokens)** | **13.7 ms** |
+
 ## Caveats
 
 - **Retrieval only.** No answer generation and no LLM judge.
