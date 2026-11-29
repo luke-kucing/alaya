@@ -3,6 +3,46 @@
 All notable changes to `alaya-mcp`. Versions follow [semantic versioning](https://semver.org/); while
 the major version is 0, a minor bump may break compatibility.
 
+## 0.5.0 — 2026-11-28
+
+### Added
+
+- Registered `embeddinggemma-300m`, `granite-small-r2`, and `potion-retrieval-32m` in
+  `ALAYA_EMBEDDING_MODEL`. (#226)
+- Cross-encoder reranking (`rerank=True`) now defaults to `fastembed`'s 8K ONNX model
+  (`jinaai/jina-reranker-v1-turbo-en`, no PyTorch required), configurable via
+  `ALAYA_RERANKER_MODEL` with automatic fallback to `sentence-transformers`. (#231)
+- Optional weighted hybrid fusion via `ALAYA_HYBRID_WEIGHT` (0..1) using LanceDB's
+  `LinearCombinationReranker` alongside the default RRF. With `embeddinggemma-300m` and
+  `ALAYA_HYBRID_WEIGHT=0.7`, LongMemEval-S reaches 0.987 session `recall_all` at 4k tokens while
+  lifting chunk-level `evidence_hit` +10.2 points over dense-only. (#231, #232)
+- Sharded LongMemEval-S benchmark workflow (`longmemeval.yml`) with BM25/dense baselines,
+  chunk-level `evidence_hit`, abstention evaluation, and full results write-up in
+  `docs/benchmarks/longmemeval.md`. (#222, #223, #227, #228, #230, #231, #232)
+
+### Fixed
+
+- Native LanceDB hybrid search actually runs instead of silently throwing and falling back to
+  vector-only; corrective RAG now retries only when the original query returns nothing; inferred
+  temporal windows fall back to unfiltered search when empty. (#224)
+- Embedding batches are bounded by `batch × longest²` so a single long chunk can no longer OOM
+  indexing. (#225)
+- Preserved full floating-point precision when deduplicating and sorting RRF/vector results
+  (previously 3-decimal rounding before comparison let worse chunks overwrite rank-1 chunks and
+  collapsed top RRF ranks into ties), and displayed hybrid scores to 3 decimals. (#229, #231)
+- `keyword_search` reads LanceDB's `_score` column (returning positive BM25 scores instead of
+  `0.000`), and `_vector_search` explicitly uses `.metric("cosine")` instead of LanceDB's default
+  squared L2. (#231)
+- `nomic-v1.5-q4` now loads fastembed's quantized `nomic-ai/nomic-embed-text-v1.5-Q` instead of
+  silently running fp32; `embeddinggemma-300m` formats each note's `title:` per its model card.
+  (#231)
+- Tightened default chunk size to 384 estimated tokens (splitting oversized prose paragraphs and
+  sub-chunking long daily entries), added `Date:` and working `Section:` metadata prefixes, and
+  unquoted YAML frontmatter dates in `parse_note`. (#231)
+- `store_propositions` and `store_summary` now set `note_type: ""` so default `search_notes`
+  includes them, and `reindex_all` preserves `_summaries/*` and builds the FTS index up front
+  using LanceDB's non-deprecated `FTS()` API. (#231)
+
 ## 0.4.0 — 2026-11-26
 
 ### Added
