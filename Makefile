@@ -1,4 +1,4 @@
-.PHONY: help install test test-unit test-integration eval eval-graph-dream lint serve publish
+.PHONY: help install test test-unit test-integration eval eval-locomo eval-graph-dream lint serve publish
 .DEFAULT_GOAL := help
 
 help:
@@ -31,6 +31,18 @@ $(LME_DATA):
 
 eval: $(LME_DATA) ## Retrieval eval on LongMemEval-S (opt-in; EVAL_ARGS="--per-type 5")
 	uv run python -m tests.eval.longmemeval.run $(EVAL_ARGS)
+
+LOCOMO_DATA := tests/eval/locomo/data/locomo10.json
+LOCOMO_URL := https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json
+
+eval-locomo-data: $(LOCOMO_DATA) ## Download LoCoMo dataset (~2.5 MB, not committed)
+
+$(LOCOMO_DATA):
+	mkdir -p $(dir $@)
+	curl -fL --retry 3 -o $@.part $(LOCOMO_URL) && mv $@.part $@
+
+eval-locomo: $(LOCOMO_DATA) ## Retrieval & token-efficiency eval on LoCoMo (10 convs, 1,986 QA pairs)
+	uv run python -m tests.eval.locomo.run $(EVAL_ARGS)
 
 eval-graph-dream: ## Eval Phase 3 (bi-temporal graph PPR) & Phase 4 (sleep-time dreaming)
 	uv run python -m tests.eval.graph_and_dream.run
