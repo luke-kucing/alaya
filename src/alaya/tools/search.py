@@ -50,7 +50,8 @@ def _run_routed_search(
     hyde: bool = False,
     include_types: list[str] | None = None,
     exclude_types: list[str] | None = None,
-    vector_weight: float | None = None,
+    vector_weight: float | str | None = None,
+    max_chunks_per_note: int = 1,
 ) -> list[dict]:
     """Route the query to the best search strategy, then execute."""
     from alaya.index.embedder import embed_query
@@ -69,6 +70,7 @@ def _run_routed_search(
             routed.query, store,
             directory=directory, tags=tags, since=effective_since, limit=limit,
             include_types=include_types, exclude_types=exclude_types,
+            max_chunks_per_note=max_chunks_per_note,
         )
         # Fall through to hybrid if keyword search returns nothing
         if results:
@@ -87,6 +89,7 @@ def _run_routed_search(
             directory=directory, tags=tags, since=window, limit=limit, rerank=rerank,
             include_types=include_types, exclude_types=exclude_types,
             vector_weight=vector_weight,
+            max_chunks_per_note=max_chunks_per_note,
         )
 
     results = run(effective_since)
@@ -108,7 +111,8 @@ def _run_corrective_search(
     hyde: bool = False,
     include_types: list[str] | None = None,
     exclude_types: list[str] | None = None,
-    vector_weight: float | None = None,
+    vector_weight: float | str | None = None,
+    max_chunks_per_note: int = 1,
 ) -> list[dict]:
     """Routed search, retried with reformulated queries only when it finds nothing.
 
@@ -120,6 +124,7 @@ def _run_corrective_search(
     results = filter_relevant(_run_routed_search(
         query, vault, directory=directory, tags=tags, since=since, limit=limit, rerank=rerank, hyde=hyde,
         include_types=include_types, exclude_types=exclude_types, vector_weight=vector_weight,
+        max_chunks_per_note=max_chunks_per_note,
     ))
     if results:
         return results
@@ -128,6 +133,7 @@ def _run_corrective_search(
         alt_results = filter_relevant(_run_routed_search(
             alt_query, vault, directory=directory, tags=tags, since=since, limit=limit, rerank=rerank, hyde=hyde,
             include_types=include_types, exclude_types=exclude_types, vector_weight=vector_weight,
+            max_chunks_per_note=max_chunks_per_note,
         ))
         if alt_results:
             return alt_results

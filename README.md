@@ -244,7 +244,7 @@ Query ──▶ Router ──▶ Retrieval ──▶ Correction ──▶ Expans
 | **Adaptive routing** | Classifies queries — short terms use BM25, questions use vectors, time refs auto-extract dates | Always on |
 | **Hybrid search** | LanceDB native vector + FTS with Reciprocal Rank Fusion | Default |
 | **Corrective RAG** | Retries with reformulated queries when results score below threshold | Always on |
-| **Cross-encoder reranking** | Second-stage reranking with `ms-marco-MiniLM-L-6-v2` for higher precision | `rerank=True` |
+| **Cross-encoder reranking** | Second-stage reranking with `jinaai/jina-reranker-v1-turbo-en` (ONNX, 8K context; configurable via `ALAYA_RERANKER_MODEL`) | `rerank=True` |
 | **Graph RAG** | Expands results via 1-hop wikilink traversal (outlinks + backlinks) | `graph_expand=True` |
 | **HyDE** | Embeds a hypothetical answer document instead of the raw query | `hyde=True` |
 | **Contextual retrieval** | Prepends metadata context (title, directory, tags, section) to chunks at index time | Always on |
@@ -547,7 +547,7 @@ Directory names are configurable via `alaya.toml` (see Configuration below). Not
 | Vector store | LanceDB (local, Apache Arrow) |
 | Embeddings | nomic-embed-text-v1.5 (ONNX, no PyTorch) |
 | Search | Hybrid vector + BM25 via LanceDB with RRF reranking |
-| Reranking | cross-encoder/ms-marco-MiniLM-L-6-v2 (optional) |
+| Reranking | jinaai/jina-reranker-v1-turbo-en (ONNX, optional) |
 | PDF extraction | pymupdf4llm |
 | Web extraction | trafilatura |
 | File watching | watchdog |
@@ -570,7 +570,9 @@ Directory names are configurable via `alaya.toml` (see Configuration below). Not
 |---|---|---|
 | `ALAYA_VAULT_DIR` | Yes | Path to your vault (e.g. `~/notes`) |
 | `ZK_NOTEBOOK_DIR` | Compat | Backward-compatible alias for `ALAYA_VAULT_DIR` |
-| `ALAYA_EMBEDDING_MODEL` | No | Embedding model variant (`nomic-v1.5` or `nomic-v1.5-q4`, default: `nomic-v1.5`) |
+| `ALAYA_EMBEDDING_MODEL` | No | Embedding model key (`nomic-v1.5`, `nomic-v1.5-q4`, `embeddinggemma-300m`, `granite-small-r2`, `potion-retrieval-32m`, `jina-v3`; default: `nomic-v1.5`) |
+| `ALAYA_HYBRID_WEIGHT` | No | Vector weight in `(0, 1)` for linear-combination hybrid fusion, or `rrf` to force Reciprocal Rank Fusion (default: model-specific — `0.7` for `embeddinggemma-300m`, RRF otherwise) |
+| `ALAYA_RERANKER_MODEL` | No | Cross-encoder model for `rerank=True` (default: `jinaai/jina-reranker-v1-turbo-en` via ONNX) |
 | `ALAYA_EMBEDDING_URL` | No | OpenAI-compatible embeddings base URL, e.g. `http://mac.local:8000/v1` |
 | `ALAYA_EMBEDDING_REMOTE_MODEL` | No | Model id served at `ALAYA_EMBEDDING_URL` (default: the registry entry's HuggingFace name) |
 | `ALAYA_EMBEDDING_API_KEY` | No | Bearer token for `ALAYA_EMBEDDING_URL`, if it needs one |

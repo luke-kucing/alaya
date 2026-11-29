@@ -33,6 +33,13 @@ class TestModelRegistry:
         c_untitled = Chunk("p.md", "", [], "p", "", 0, "body")
         assert _format_document(cfg.document_prefix, c_untitled) == "title: none | text: body"
 
+    def test_default_hybrid_weight_per_model(self):
+        from alaya.index.models import MODELS
+
+        assert MODELS["embeddinggemma-300m"].default_hybrid_weight == 0.7
+        assert MODELS["nomic-v1.5"].default_hybrid_weight is None
+        assert MODELS["potion-retrieval-32m"].default_hybrid_weight is None
+
     def test_get_active_model_returns_default_when_no_env(self):
         from alaya.index.models import DEFAULT_MODEL_KEY, MODELS, get_active_model
         with patch.dict("os.environ", {}, clear=False):

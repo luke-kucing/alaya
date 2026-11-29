@@ -30,6 +30,7 @@ from alaya.vault import _yaml_quote, resolve_note_path
 logger = logging.getLogger(__name__)
 
 DEFAULT_RECALL_BUDGET = 2000
+DEFAULT_MAX_CHUNKS_PER_NOTE = 3
 DEFAULT_RESUME_BUDGET = 4000
 DEFAULT_STALE_BUDGET = 2000
 LOW_CONFIDENCE = 0.5
@@ -79,28 +80,38 @@ def get_memory_context(
     since: str | None = None,
     include_expired: bool = False,
     include_superseded: bool = False,
+    max_chunks_per_note: int = 1,
 ) -> list[dict] | None:
     """Top-*k* chunks for *query* as dicts (path, title, score, text, superseded_by?).
 
     The one retrieval path behind ``memory_recall`` and any non-tool surface (#146):
-    routed + corrective search, memory weighting, one chunk per note. ``k=None``
-    returns every hit. Returns None when there is no vector index.
+    routed + corrective search, memory weighting, up to *max_chunks_per_note* chunks
+    per note. ``k=None`` returns every hit. Returns None when there is no vector index.
     """
     from alaya.tools.search import _hybrid_search_available, _run_corrective_search
 
     if k is not None and k <= 0:
         raise ValueError("k must be positive")
+    if max_chunks_per_note <= 0:
+        raise ValueError("max_chunks_per_note must be positive")
     if not _hybrid_search_available(vault):
         return None
     # Recall is for agents, so agent memory is *included* unless narrowed.
+    pool = max(20 * max_chunks_per_note, k or 0)
     results = _run_corrective_search(
-        query, vault, directory=scope or None, limit=max(20, k or 0),
+        query, vault, directory=scope or None, limit=pool,
         include_types=include_types or None, exclude_types=None, since=since or None,
+        max_chunks_per_note=max_chunks_per_note,
     )
     results = _weigh_memory(results, vault, include_expired, include_superseded)
-    seen: set[str] = set()
-    unique = [r for r in results if not (r["path"] in seen or seen.add(r["path"]))]
-    return unique if k is None else unique[:k]
+    counts: dict[str, int] = {}
+    selected: list[dict] = []
+    for r in results:
+        p = r["path"]
+        if counts.get(p, 0) < max_chunks_per_note:
+            counts[p] = counts.get(p, 0) + 1
+            selected.append(r)
+    return selected if k is None else selected[:k]
 
 
 def memory_recall(
@@ -112,6 +123,7 @@ def memory_recall(
     since: str | None = None,
     include_expired: bool = False,
     include_superseded: bool = False,
+    max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
     backend=None,
     cache=None,
 ) -> str:
@@ -119,16 +131,23 @@ def memory_recall(
 
     Runs the same routed + corrective search pipeline as ``search_notes`` and
     returns the matching chunk text, so the caller does not need a follow-up
-    ``get_note`` per hit. Agent memory past its ``ttl_days`` is dropped unless
-    *include_expired*, and its score is weighted by its ``confidence``. Notes
-    with ``superseded_by`` set are dropped unless *include_superseded*.
+    ``get_note`` per hit. Up to *max_chunks_per_note* matching chunks from the
+    same note are grouped under a single heading in document order. Agent memory
+    past its ``ttl_days`` is dropped unless *include_expired*, and its score is
+    weighted by its ``confidence``. Notes with ``superseded_by`` set are dropped
+    unless *include_superseded*.
     """
+    from alaya.index.contextual import strip_context_prefix
+
     if budget_tokens <= 0:
         raise ValueError("budget_tokens must be positive")
+    if max_chunks_per_note <= 0:
+        raise ValueError("max_chunks_per_note must be positive")
 
     results = get_memory_context(
         query, vault, k=None, scope=scope, include_types=include_types, since=since,
         include_expired=include_expired, include_superseded=include_superseded,
+        max_chunks_per_note=max_chunks_per_note,
     )
     if results is None:
         return _envelope(
@@ -140,38 +159,70 @@ def memory_recall(
         return _envelope(f"No vault context found for: {query}", sources=0)
 
     remaining = max(0, budget_tokens - _ENVELOPE_TOKENS)
-    blocks: list[str] = []
+    note_order: list[str] = []
+    note_headers: dict[str, str] = {}
+    note_prefixes: dict[str, str] = {}
+    note_chunks: dict[str, list[tuple[int, str, str]]] = {}
     used = 0
+    sep_cost = 4  # "\n\n---\n\n" between chunks of the same note
 
-    for r in results:
-        header = f"### [[{r['title']}]] — `{r['path']}` (score {r['score']:.3f})"
-        if r.get("superseded_by"):
-            header += f" — superseded by {r['superseded_by']}"
-        header_cost = count_tokens(header) + 2
-        if used + header_cost >= remaining:
+    for seq, r in enumerate(results):
+        path = r["path"]
+        is_new_note = path not in note_headers
+        stripped = strip_context_prefix(r["text"])
+        prefix = r["text"][: len(r["text"]) - len(stripped)] if stripped else ""
+        raw_text = stripped if stripped else r["text"]
+
+        if is_new_note:
+            header = f"### [[{r['title']}]] — `{path}` (score {r['score']:.3f})"
+            if r.get("superseded_by"):
+                header += f" — superseded by {r['superseded_by']}"
+            overhead = count_tokens(header) + (count_tokens(prefix) if prefix else 0) + 2
+        else:
+            header = ""
+            overhead = sep_cost
+
+        if used + overhead >= remaining:
             break
 
-        text, truncated = truncate_to_tokens(r["text"], remaining - used - header_cost)
+        text, truncated = truncate_to_tokens(raw_text, remaining - used - overhead)
         if not text:
             break
         if truncated:
-            text += f"\n\n…[truncated; get_note(\"{r['path']}\") for the full note]"
+            text += f"\n\n…[truncated; get_note(\"{path}\") for the full note]"
 
-        block = f"{header}\n\n{text}"
-        used += count_tokens(block) + 2
-        blocks.append(block)
+        if is_new_note:
+            note_order.append(path)
+            note_headers[path] = header
+            note_prefixes[path] = prefix
+            note_chunks[path] = []
+            used += count_tokens(f"{header}\n\n{prefix}{text}") + 2
+        else:
+            used += count_tokens(text) + sep_cost
+
+        chunk_pos = r.get("chunk_index", seq)
+        note_chunks[path].append((chunk_pos, prefix, text))
         if used >= remaining:
             break
 
-    if not blocks:
+    if not note_order:
         return _envelope(
             f"Results found for {query!r} but budget_tokens={budget_tokens} is too small "
             "to return any of them.",
             sources=0,
         )
 
+    blocks = []
+    for path in note_order:
+        ordered = sorted(note_chunks[path], key=lambda item: item[0])
+        budgeted_prefix = note_prefixes[path]
+        first_prefix = ordered[0][1]
+        lead_prefix = first_prefix if first_prefix and len(first_prefix) <= len(budgeted_prefix) else budgeted_prefix
+        chunks_text = "\n\n---\n\n".join(t for _, _, t in ordered)
+        blocks.append(f"{note_headers[path]}\n\n{lead_prefix}{chunks_text}")
+
     body = f"## Recall: {query}\n\n" + "\n\n".join(blocks)
-    return _envelope(body, sources=len(blocks))
+    return _envelope(body, sources=len(note_order))
 
 
 def _memory_weight(
@@ -649,23 +700,26 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         since: str = "",
         include_expired: bool = False,
         include_superseded: bool = False,
+        max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
     ) -> str:
         """Retrieve vault context for a query, trimmed to a token budget.
 
         One call instead of search-then-read-each-hit: returns the matching
-        chunk text directly, never exceeding budget_tokens. Restrict to a
-        directory with scope, to specific frontmatter types with
-        include_types, or to notes modified on or after since (YYYY-MM-DD).
-        Agent memory past its ttl_days is left out unless include_expired;
-        low-confidence memory ranks lower. Notes replaced via memory_supersede
-        are left out unless include_superseded. The response ends with a
-        token_count comment.
+        chunk text directly, never exceeding budget_tokens. Up to
+        max_chunks_per_note matching chunks from the same note are grouped
+        under one heading in document order. Restrict to a directory with
+        scope, to specific frontmatter types with include_types, or to notes
+        modified on or after since (YYYY-MM-DD). Agent memory past its
+        ttl_days is left out unless include_expired; low-confidence memory
+        ranks lower. Notes replaced via memory_supersede are left out unless
+        include_superseded. The response ends with a token_count comment.
         """
         try:
             return memory_recall(
                 query, vault, budget_tokens=budget_tokens, scope=scope or None,
                 include_types=include_types or None, since=since or None,
                 include_expired=include_expired, include_superseded=include_superseded,
+                max_chunks_per_note=max_chunks_per_note,
                 backend=backend, cache=cache,
             )
         except ValueError as e:
