@@ -135,6 +135,20 @@ reranking), and `potion-retrieval-32m` hits **88.1%** `evidence_hit` while
 indexing 130× faster (1.4 s per haystack, 37 ms query; **97.4%** `recall_all` /
 **88.5%** `evidence_hit` with `ALAYA_RERANKER_MODEL=lateon`).
 
+**LoCoMo (10 conversations, 1,540 QA pairs; full write-up in [docs/benchmarks/locomo.md](docs/benchmarks/locomo.md)):**
+at 4,000 tokens, default `embeddinggemma-300m` reaches **95.6%** `evidence_hit_any` /
+**86.4%** `evidence_hit_all` (**99.8%** single-hop session recall, **17.9 ms** median,
+$0 LLM cost) — beating 4k dense-only (+7.5 / +10.6 pp) and 4k BM25 (+7.9 / +11.3 pp).
+With fast zero-reranker adaptive trimming (`relevance_margin=0.25`), `memory_recall`
+hits **91.2%** `evidence_hit_any` in just **1,341 tokens (16.6× compression, 66% fewer tokens)** —
+still beating full 4,000-token BM25 and dense search in **17.8 ms**.
+
+**Bi-Temporal Graph PPR & Sleep-Time Dreaming (`make eval-graph-dream`):**
+`graph_expand=True` lifts 2-hop multi-hop `evidence_hit` from **66.7% → 100.0%** (+33.3 pp,
+0% future-chapter spoiler leaks, 19.6 ms), while sleep-time consolidation (`memory_dream`)
+plus `relevance_margin=0.25` eliminates outdated superseded facts (**100% → 0% stale leaks**)
+and cuts context from **1,000 → 86 tokens (-91.4%)**.
+
 ## Philosophy
 
 - **The AI is the interface.** Stay in one place — a Claude Code session — and converse. Claude reads, writes, searches, and reasons across the vault.

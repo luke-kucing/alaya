@@ -17,6 +17,7 @@ build/
 
 # test artifacts
 tests/eval/longmemeval/data/
+tests/eval/locomo/data/
 tests/eval/results/*.log
 .pytest_cache/
 htmlcov/

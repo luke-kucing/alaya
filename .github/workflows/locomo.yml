@@ -1,0 +1,71 @@
+name: LoCoMo
+
+# Retrieval & token-efficiency benchmark on Snap Research's LoCoMo (10 convs, 1,986 QA pairs).
+on:
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: "Variants (base,c1,trim-0.15,trim-0.25,rerank,decide-rel-2,bm25,dense)"
+        default: "base,c1,trim-0.15,trim-0.25,bm25,dense"
+      budgets:
+        description: "Token budgets"
+        default: "500,1000,2000,4000"
+      embedding_model:
+        description: "Embedder key (embeddinggemma-300m, potion-retrieval-32m, nomic-v1.5, qwen3-0.6b-q)"
+        default: "embeddinggemma-300m"
+      reranker_model:
+        description: "Reranker model or alias (jina-v1-turbo, lateon, colbert-small)"
+        default: "jinaai/jina-reranker-v1-turbo-en"
+      sparse_model:
+        description: "Optional learned-sparse encoder (blank = off, or minicoil, splade)"
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  locomo:
+    name: LoCoMo (${{ inputs.embedding_model }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.10"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: |
+          uv python install 3.12
+          uv sync --locked --extra tokenizer
+
+      - name: Download LoCoMo dataset
+        run: make eval-locomo-data
+
+      - name: Run LoCoMo benchmark
+        env:
+          VARIANTS: ${{ inputs.variants }}
+          BUDGETS: ${{ inputs.budgets }}
+          ALAYA_EMBEDDING_MODEL: ${{ inputs.embedding_model }}
+          ALAYA_RERANKER_MODEL: ${{ inputs.reranker_model }}
+          ALAYA_SPARSE_MODEL: ${{ inputs.sparse_model }}
+        run: |
+          [[ "$ALAYA_EMBEDDING_MODEL" =~ ^[a-z0-9.-]+$ ]] || { echo "bad embedding_model"; exit 1; }
+          [[ "$ALAYA_RERANKER_MODEL" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "bad reranker_model"; exit 1; }
+          [[ -z "$ALAYA_SPARSE_MODEL" || "$ALAYA_SPARSE_MODEL" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "bad sparse_model"; exit 1; }
+          [[ "$VARIANTS" =~ ^[a-z0-9.,-]+$ ]] || { echo "bad variants"; exit 1; }
+          [[ "$BUDGETS" =~ ^[0-9,]+$ ]] || { echo "bad budgets"; exit 1; }
+          uv run --no-sync python -m tests.eval.locomo.run \
+            --variants "$VARIANTS" --budgets "$BUDGETS" | tee locomo-summary.md
+          cat locomo-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: locomo-${{ inputs.embedding_model }}
+          path: tests/eval/results/*-locomo-*.md
+          retention-days: 14

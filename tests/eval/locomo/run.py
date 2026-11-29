@@ -1,0 +1,497 @@
+"""LoCoMo retrieval & token-efficiency benchmark for memory_recall.
+
+Evaluates ``alaya`` on Snap Research's LoCoMo dataset (``locomo10.json``:
+10 multi-session conversations, ~1,986 QA pairs across single-hop, multi-hop,
+temporal, open-domain, and adversarial categories).
+
+For each conversation, its sessions are indexed once into a fresh vault and
+every QA question is evaluated with ``memory_recall(question, budget_tokens=N)``:
+
+- ``session_recall_all``: every gold session referenced by ``evidence`` was returned
+- ``evidence_hit_any``: at least one gold ``dia_id`` turn appears in recalled chunks
+- ``evidence_hit_all``: every gold ``dia_id`` turn appears in recalled chunks
+- ``avg_context_tokens`` & compression ratio vs full conversation history
+- ``median_query_ms`` (local ONNX, $0 per query, zero LLM calls)
+
+    make eval-locomo
+    uv run python -m tests.eval.locomo.run --budgets 500,1000,2000,4000
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from collections import defaultdict
+from datetime import date, datetime
+from functools import lru_cache, partial
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+HERE = Path(__file__).parent
+DATA = HERE / "data" / "locomo10.json"
+RESULTS = HERE.parent / "results"
+logger = logging.getLogger("locomo")
+
+CATEGORY_NAMES: dict[int, str] = {
+    1: "multi-hop",
+    2: "temporal",
+    3: "open-domain",
+    4: "single-hop",
+    5: "adversarial",
+}
+
+VARIANTS: dict[str, dict[str, Any]] = {
+    "base": {},
+    "c1": {"max_chunks_per_note": 1},
+    "trim-0.15": {"relevance_margin": 0.15},
+    "trim-0.25": {"relevance_margin": 0.25},
+    "rerank": {"rerank": True},
+    "decide-rel-2": {"relevance_margin": 2.0, "rerank": True},
+    "bm25": {"baseline": "bm25"},
+    "dense": {"baseline": "dense"},
+}
+_BASELINE_NOTES = 20
+
+_RECALLED_RE = re.compile(r"^### .*?`sessions/([^`]+)\.md`", re.MULTILINE)
+_DIA_ID_RE = re.compile(r"[A-Za-z]+\d+:\d+")
+_SESSION_KEY_RE = re.compile(r"^session_(\d+)$")
+
+
+def parse_evidence_ids(raw_evidence: list[str] | str | None) -> list[str]:
+    """Extract normalized ``dia_id`` tokens from LoCoMo's ``evidence`` field.
+
+    Handles both ``["D1:3", "D2:5"]`` and semicolon-joined entries like ``["D1:3; D2:5"]``.
+    """
+    if not raw_evidence:
+        return []
+    items = [raw_evidence] if isinstance(raw_evidence, str) else list(raw_evidence)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        for match in _DIA_ID_RE.findall(str(item)):
+            tok = match.upper()
+            if tok not in seen:
+                seen.add(tok)
+                out.append(tok)
+    return out
+
+
+def parse_locomo_date(raw: str | None) -> str:
+    """Best-effort parse of LoCoMo session timestamps into YYYY-MM-DD."""
+    if not raw:
+        return ""
+    cleaned = raw.strip()
+    # Common format: "1:56 pm on 8 May, 2023" or "7 May 2023, 10:00"
+    m = re.search(r"(\d{1,2})\s+([A-Za-z]+),?\s+(\d{4})", cleaned)
+    if m:
+        day, month, year = m.group(1), m.group(2), m.group(3)
+        for fmt in ("%d %B %Y", "%d %b %Y"):
+            try:
+                return datetime.strptime(f"{day} {month} {year}", fmt).strftime("%Y-%m-%d")
+            except ValueError:
+                continue
+    m_iso = re.search(r"(\d{4})[/-](\d{2})[/-](\d{2})", cleaned)
+    if m_iso:
+        return f"{m_iso.group(1)}-{m_iso.group(2)}-{m_iso.group(3)}"
+    return ""
+
+
+def extract_sessions(conversation: dict[str, Any]) -> list[tuple[int, str, list[dict[str, Any]]]]:
+    """Return sorted list of ``(session_num, date_time_str, turns)`` from a LoCoMo conversation."""
+    sessions: list[tuple[int, str, list[dict[str, Any]]]] = []
+    for key, val in conversation.items():
+        m = _SESSION_KEY_RE.match(key)
+        if m and isinstance(val, list):
+            num = int(m.group(1))
+            when = str(conversation.get(f"session_{num}_date_time") or "")
+            sessions.append((num, when, val))
+    sessions.sort(key=lambda item: item[0])
+    return sessions
+
+
+def session_stem(session_num: int) -> str:
+    return f"session_{session_num:02d}"
+
+
+def format_session_note(
+    session_num: int,
+    when: str,
+    turns: list[dict[str, Any]],
+    speaker_a: str = "",
+    speaker_b: str = "",
+) -> str:
+    iso = parse_locomo_date(when)
+    speakers = f" ({speaker_a} & {speaker_b})" if speaker_a and speaker_b else ""
+    lines = [
+        "---",
+        f"title: Session {session_num}{speakers}",
+        f"date: {iso}" if iso else "date: ''",
+        "---",
+        "",
+        f"# Session {session_num} ({when or 'undated'})",
+        "",
+    ]
+    for turn in turns:
+        speaker = turn.get("speaker") or "Speaker"
+        text = (turn.get("text") or "").strip()
+        caption = (turn.get("blip_caption") or "").strip()
+        if caption:
+            text = f"{text} [Image: {caption}]" if text else f"[Image: {caption}]"
+        if text:
+            lines += [f"**{speaker}:** {text}", ""]
+    return "\n".join(lines)
+
+
+def recalled_sessions(output: str) -> list[str]:
+    return _RECALLED_RE.findall(output)
+
+
+def _norm_ws(text: str) -> str:
+    return " ".join(text.split()).lower()
+
+
+def score_qa(
+    output: str,
+    gold_sessions: list[str],
+    gold_turn_texts: list[str],
+) -> dict[str, Any]:
+    recalled = recalled_sessions(output)
+    recalled_set = set(recalled)
+    gold_set = set(gold_sessions)
+    sess_any = bool(recalled_set & gold_set) if gold_set else False
+    sess_all = (gold_set <= recalled_set) if gold_set else False
+
+    norm_out = _norm_ws(output)
+    hits = 0
+    for turn_text in gold_turn_texts:
+        needle = _norm_ws(turn_text)[:80]
+        if needle and needle in norm_out:
+            hits += 1
+    ev_any = hits > 0 if gold_turn_texts else False
+    ev_all = (hits == len(gold_turn_texts)) if gold_turn_texts else False
+    return {
+        "session_recall_any": sess_any,
+        "session_recall_all": sess_all,
+        "evidence_hit_any": ev_any,
+        "evidence_hit_all": ev_all,
+        "returned": len(recalled_set),
+    }
+
+
+def _baseline_context(kind: str, query: str, vault: Path, **_ignored) -> list[dict]:
+    from alaya.index.embedder import embed_query
+    from alaya.index.store import _vector_search, get_store, keyword_search
+
+    store = get_store(vault)
+    if kind == "bm25":
+        return keyword_search(query, store, limit=_BASELINE_NOTES)
+    return _vector_search(embed_query(query), store, None, _BASELINE_NOTES * 4, _BASELINE_NOTES)
+
+
+def run_sample(
+    sample: dict[str, Any],
+    sample_idx: int,
+    budgets: list[int],
+    variants: dict[str, dict[str, Any]],
+    *,
+    include_adversarial: bool = False,
+    max_qa_per_conv: int | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Index one LoCoMo conversation and evaluate all its QA pairs across variants & budgets."""
+    from alaya.index.embedder import clear_query_cache
+    from alaya.index.reindex import reindex_all
+    from alaya.index.store import get_store, reset_store
+    from alaya.tokens import count_tokens
+    from alaya.tools import memory, search
+    from alaya.tools.memory import memory_recall
+
+    sample_id = str(sample.get("sample_id") or f"conv-{sample_idx}")
+    conv = sample.get("conversation") or {}
+    speaker_a = str(conv.get("speaker_a") or "")
+    speaker_b = str(conv.get("speaker_b") or "")
+    sessions = extract_sessions(conv)
+
+    dia_to_session: dict[str, str] = {}
+    dia_to_text: dict[str, str] = {}
+
+    rows: list[dict[str, Any]] = []
+    latencies: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="alaya-locomo-") as tmp:
+        vault = Path(tmp)
+        (vault / "sessions").mkdir()
+        conv_tokens = 0
+        for num, when, turns in sessions:
+            stem = session_stem(num)
+            note_text = format_session_note(num, when, turns, speaker_a, speaker_b)
+            conv_tokens += count_tokens(note_text)
+            (vault / "sessions" / f"{stem}.md").write_text(note_text)
+            for turn in turns:
+                did = str(turn.get("dia_id") or "").strip().upper()
+                txt = (turn.get("text") or "").strip()
+                if did:
+                    dia_to_session[did] = stem
+                    if txt:
+                        dia_to_text[did] = txt
+
+        t0 = time.monotonic()
+        store = get_store(vault)
+        indexed = reindex_all(vault, store)
+        store.ensure_fts_index()
+        conv_cost = {
+            "sample_id": sample_id,
+            "sessions": len(sessions),
+            "conv_tokens": conv_tokens,
+            "chunks": indexed.chunks_created,
+            "index_seconds": round(time.monotonic() - t0, 2),
+        }
+
+        qa_items = list(sample.get("qa") or [])
+        if not include_adversarial:
+            qa_items = [q for q in qa_items if int(q.get("category", 0)) != 5]
+        if max_qa_per_conv is not None:
+            qa_items = qa_items[:max_qa_per_conv]
+
+        corrective = search._run_corrective_search
+
+        for variant, raw_opts in variants.items():
+            opts = dict(raw_opts)
+            baseline = opts.pop("baseline", None)
+            max_chunks_per_note = opts.pop("max_chunks_per_note", None)
+            rerank = opts.pop("rerank", None)
+            relevance_margin = opts.pop("relevance_margin", None)
+
+            fetch = memory.get_memory_context if baseline is None else partial(_baseline_context, baseline)
+
+            for qa_idx, qa in enumerate(qa_items):
+                cat_num = int(qa.get("category", 0))
+                category = CATEGORY_NAMES.get(cat_num, f"cat-{cat_num}")
+                question = str(qa.get("question") or "").strip()
+                if not question:
+                    continue
+
+                ev_ids = parse_evidence_ids(qa.get("evidence"))
+                gold_sessions = list(dict.fromkeys(
+                    dia_to_session[d] for d in ev_ids if d in dia_to_session
+                ))
+                gold_texts = [dia_to_text[d] for d in ev_ids if d in dia_to_text]
+
+                clear_query_cache()
+                cached_fetch = lru_cache(maxsize=None)(fetch)
+                seen: dict[str, Any] = {}
+
+                def fetch_once(*a, _cached=cached_fetch, _seen=seen, **kw):
+                    t = time.perf_counter()
+                    res = _cached(*a, **kw)
+                    _seen.setdefault("ms", (time.perf_counter() - t) * 1000)
+                    return res
+
+                recall_kw: dict[str, Any] = {}
+                if max_chunks_per_note is not None:
+                    recall_kw["max_chunks_per_note"] = max_chunks_per_note
+                if rerank is not None:
+                    recall_kw["rerank"] = rerank
+                if relevance_margin is not None:
+                    recall_kw["relevance_margin"] = relevance_margin
+
+                with patch.object(search, "_run_corrective_search", partial(corrective, **opts)), \
+                     patch.object(memory, "get_memory_context", fetch_once):
+                    for budget in budgets:
+                        out = memory_recall(question, vault, budget_tokens=budget, **recall_kw)
+                        metrics = score_qa(out, gold_sessions, gold_texts)
+                        rows.append({
+                            "sample_id": sample_id,
+                            "qa_idx": qa_idx,
+                            "category": category,
+                            "variant": variant,
+                            "budget": budget,
+                            "conv_tokens": conv_tokens,
+                            "context_tokens": count_tokens(out),
+                            **metrics,
+                        })
+                latencies.append({
+                    "sample_id": sample_id,
+                    "qa_idx": qa_idx,
+                    "category": category,
+                    "variant": variant,
+                    "query_ms": round(seen.get("ms", 0.0), 1),
+                })
+        reset_store()
+    return rows, latencies, conv_cost
+
+
+def summarize(
+    rows: list[dict[str, Any]],
+    latencies: list[dict[str, Any]],
+    conv_costs: list[dict[str, Any]],
+) -> dict[str, Any]:
+    groups: dict[tuple[str, int, str], list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        if r["category"] != "adversarial":
+            groups[(r["variant"], r["budget"], "all")].append(r)
+        groups[(r["variant"], r["budget"], r["category"])].append(r)
+
+    summary_rows: list[dict[str, Any]] = []
+    for (variant, budget, cat), rs in sorted(
+        groups.items(),
+        key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] != "all", kv[0][2]),
+    ):
+        n = len(rs)
+        avg_ctx = round(sum(r["context_tokens"] for r in rs) / n)
+        avg_conv = round(sum(r["conv_tokens"] for r in rs) / n)
+        summary_rows.append({
+            "variant": variant,
+            "budget": budget,
+            "category": cat,
+            "n": n,
+            "session_recall_all": round(sum(r["session_recall_all"] for r in rs) / n, 3),
+            "evidence_hit_any": round(sum(r["evidence_hit_any"] for r in rs) / n, 3),
+            "evidence_hit_all": round(sum(r["evidence_hit_all"] for r in rs) / n, 3),
+            "avg_context_tokens": avg_ctx,
+            "compression_x": round(avg_conv / max(avg_ctx, 1), 1),
+        })
+
+    by_variant: dict[str, list[float]] = defaultdict(list)
+    for item in latencies:
+        by_variant[item["variant"]].append(item["query_ms"])
+    timing_rows = []
+    for variant, vals in sorted(by_variant.items()):
+        vals_sorted = sorted(vals)
+        n = len(vals_sorted)
+        timing_rows.append({
+            "variant": variant,
+            "n": n,
+            "median_query_ms": round(statistics.median(vals_sorted), 1),
+            "p95_query_ms": round(vals_sorted[int(0.95 * (n - 1))], 1),
+        })
+
+    cost = {}
+    if conv_costs:
+        nc = len(conv_costs)
+        cost = {
+            "conversations": nc,
+            "mean_conv_tokens": round(sum(c["conv_tokens"] for c in conv_costs) / nc),
+            "mean_sessions": round(sum(c["sessions"] for c in conv_costs) / nc, 1),
+            "mean_chunks": round(sum(c["chunks"] for c in conv_costs) / nc),
+            "total_index_seconds": round(sum(c["index_seconds"] for c in conv_costs), 2),
+        }
+    return {"rows": summary_rows, "timing": timing_rows, "cost": cost}
+
+
+def markdown(summary: dict[str, Any], meta: dict[str, Any]) -> str:
+    reranker_note = f", reranker `{meta['reranker']}`" if meta.get("reranker") else ""
+    lines = [
+        f"# LoCoMo Retrieval & Token-Efficiency — {meta['date']} @ {meta['git_sha']}",
+        "",
+        f"Embedder `{meta['embedder']}`{reranker_note}, {meta['minutes']} min.",
+        "",
+    ]
+    cost = summary.get("cost") or {}
+    if cost:
+        lines += [
+            f"{cost['conversations']} conversations (avg {cost['mean_sessions']} sessions, "
+            f"{cost['mean_conv_tokens']} tokens, {cost['mean_chunks']} chunks; "
+            f"all indexed in {cost['total_index_seconds']} s total).",
+            "",
+        ]
+    if summary.get("timing"):
+        lines += [
+            "| variant | queries | median query ms | p95 query ms |",
+            "|---|---|---|---|",
+        ]
+        for t in summary["timing"]:
+            lines.append(f"| `{t['variant']}` | {t['n']} | {t['median_query_ms']} | {t['p95_query_ms']} |")
+        lines.append("")
+
+    lines += [
+        "| variant | budget | category | n | session_recall_all | evidence_hit_any | evidence_hit_all | avg tokens | compression |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for r in summary["rows"]:
+        lines.append(
+            f"| `{r['variant']}` | {r['budget']} | {r['category']} | {r['n']} | "
+            f"{r['session_recall_all']:.3f} | {r['evidence_hit_any']:.3f} | "
+            f"{r['evidence_hit_all']:.3f} | {r['avg_context_tokens']} | {r['compression_x']}× |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="LoCoMo retrieval & token-efficiency benchmark.")
+    parser.add_argument("--data", type=Path, default=DATA)
+    parser.add_argument("--budgets", default="500,1000,2000,4000")
+    parser.add_argument("--variants", default="base,c1,trim-0.15,trim-0.25,bm25,dense")
+    parser.add_argument("--max-convs", type=int, default=None)
+    parser.add_argument("--max-qa-per-conv", type=int, default=None)
+    parser.add_argument("--include-adversarial", action="store_true")
+    parser.add_argument("--out-stem", type=str, default=None)
+    args = parser.parse_args(argv)
+
+    if not args.data.exists():
+        print(f"No data at {args.data}. Run `make eval-locomo-data` first.", file=sys.stderr)
+        return 2
+
+    budgets = [int(b) for b in args.budgets.split(",")]
+    variants = {v: VARIANTS[v] for v in args.variants.split(",")}
+
+    samples = json.loads(args.data.read_text())
+    if args.max_convs is not None:
+        samples = samples[: args.max_convs]
+
+    from alaya.index.embedder import clear_query_cache, embed_query
+    from alaya.index.models import get_active_model
+
+    embed_query("warmup")
+    clear_query_cache()
+
+    t0 = time.monotonic()
+    all_rows: list[dict[str, Any]] = []
+    all_latencies: list[dict[str, Any]] = []
+    conv_costs: list[dict[str, Any]] = []
+
+    for idx, sample in enumerate(samples):
+        rows, lats, cost = run_sample(
+            sample,
+            idx,
+            budgets,
+            variants,
+            include_adversarial=args.include_adversarial,
+            max_qa_per_conv=args.max_qa_per_conv,
+        )
+        all_rows.extend(rows)
+        all_latencies.extend(lats)
+        conv_costs.append(cost)
+
+    summary = summarize(all_rows, all_latencies, conv_costs)
+    sha = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=False,
+    ).stdout.strip() or "nogit"
+    meta = {
+        "date": date.today().isoformat(),
+        "git_sha": sha,
+        "embedder": get_active_model().key,
+        "reranker": os.environ.get("ALAYA_RERANKER_MODEL", "") if any(
+            o.get("rerank") for o in variants.values()
+        ) else "",
+        "minutes": round((time.monotonic() - t0) / 60, 2),
+    }
+
+    md = markdown(summary, meta)
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    stem_name = args.out_stem or f"{meta['date']}-{sha}-locomo-{meta['embedder']}"
+    out_md = RESULTS / f"{stem_name}.md"
+    out_md.write_text(md)
+    print(md)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
