@@ -150,7 +150,7 @@ class TestGetModelThreadSafety:
 
 def test_embed_chunks_bounds_batches_by_length() -> None:
     # #212 / CI OOM: batches pad to their longest text, so an outlier must not share a batch.
-    from alaya.index.embedder import Chunk
+    from alaya.index.embedder import Chunk, _format_document
     from alaya.index.models import DEFAULT_MODEL_KEY, MODELS
     texts = ["short " * 60] * 20 + ["huge " * 4000] + ["mid " * 120]
     chunks = [Chunk("p.md", "t", [], "", "", i, t) for i, t in enumerate(texts)]
@@ -164,5 +164,5 @@ def test_embed_chunks_bounds_batches_by_length() -> None:
     sizes = [len(c.args[0]) for c in model.embed.call_args_list]
     assert max(sizes) <= 16 and sum(sizes) == len(texts)
     assert [len(c.args[0][-1]) for c in model.embed.call_args_list if len(c.args[0]) == 1][-1] > 15000
-    lengths = [len(cfg.document_prefix + t) for t in texts]
+    lengths = [len(_format_document(cfg.document_prefix, c)) for c in chunks]
     assert np.allclose([v[0] / v[1] for v in out], lengths)  # normalizing keeps the ratio

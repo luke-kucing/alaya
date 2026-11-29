@@ -19,8 +19,8 @@ on:
         description: "Token budgets"
         default: "1000,2000,4000"
       embedding_model:
-        description: "Embedder key (nomic-v1.5, nomic-v1.5-q4, qwen3-0.6b, qwen3-0.6b-q, embeddinggemma-300m, arctic-m-long, granite-small-r2, potion-retrieval-32m, jina-v3)"
-        default: "nomic-v1.5"
+        description: "Embedder key (embeddinggemma-300m, nomic-v1.5, nomic-v1.5-q4, qwen3-0.6b, qwen3-0.6b-q, arctic-m-long, granite-small-r2, potion-retrieval-32m, jina-v3)"
+        default: "embeddinggemma-300m"
       reranker_model:
         description: "Reranker model or alias (jina-v1-turbo, jina-v2, bge-v2-m3-int8, lateon, colbert-small, jina-colbert-v2)"
         default: "jinaai/jina-reranker-v1-turbo-en"

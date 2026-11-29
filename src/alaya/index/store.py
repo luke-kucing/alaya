@@ -188,6 +188,15 @@ class VaultStore:
             self._sparse_index = SparseIndex(self.db_path.parent / "sparse.db")
         return self._sparse_index
 
+    @property
+    def late_vector_cache(self):
+        """Lazy embedded SQLite float16 token-matrix cache for LateOn / ColBERT rerankers."""
+        if not hasattr(self, "_late_vector_cache") or self._late_vector_cache is None:
+            from alaya.index.reranker import LateVectorCache
+
+            self._late_vector_cache = LateVectorCache(self.db_path.parent / "late_vectors.db")
+        return self._late_vector_cache
+
     # --- VectorStore protocol methods (delegate to module functions) ---
 
     def upsert_note(self, path: str, chunks: list, embeddings: list[np.ndarray]) -> None:
@@ -338,6 +347,17 @@ def upsert_note(
             store.sparse_index.upsert_note(path, chunks, sparse_vecs)
         except Exception as e:
             logger.warning("Failed to update sparse index for %s: %s", path, e)
+
+    from alaya.index.reranker import LateInteractionReranker, is_late_interaction_active
+
+    if is_late_interaction_active():
+        try:
+            reranker = _get_cross_encoder()
+            if isinstance(reranker, LateInteractionReranker):
+                reranker.set_cache(store.late_vector_cache)
+                reranker.precompute_documents([c.text for c in chunks])
+        except Exception as e:
+            logger.warning("Failed to precompute late-interaction vectors for %s: %s", path, e)
 
 
 def delete_note_from_index(path: str, store: VaultStore) -> None:
@@ -663,7 +683,7 @@ def hybrid_search(
     # Optional cross-encoder reranking for higher precision
     if rerank and results:
         results = _cross_encoder_rerank(
-            query, results, limit, max_chunks_per_note=max_chunks_per_note,
+            query, results, limit, max_chunks_per_note=max_chunks_per_note, store=store,
         )
     else:
         results = results[:limit]
@@ -682,11 +702,31 @@ def _hybrid_search_native(
     """Run LanceDB native hybrid search: vector + FTS combined via RRF or linear combination."""
     from lancedb.rerankers import LinearCombinationReranker, RRFReranker
 
-    reranker = (
-        LinearCombinationReranker(weight=vector_weight)
-        if vector_weight is not None
-        else RRFReranker()
-    )
+    if vector_weight is not None:
+        class _SafeLinearCombinationReranker(LinearCombinationReranker):
+            """Preserve FTS boost when min==max (e.g. a single exact keyword hit).
+
+            LanceDB's min-max score normalizer collapses equal FTS scores to 0.0,
+            which ties an exact single-document BM25 match with non-matching docs
+            (missing FTS fill = 1 - 1.0 = 0.0). Restoring all-zero non-empty FTS
+            scores to 1.0 preserves the keyword boost for unique exact terms.
+            """
+
+            def rerank_hybrid(self, query: str, vector_results: pa.Table, fts_results: pa.Table):
+                if len(fts_results) > 0 and "_score" in fts_results.column_names:
+                    scores = fts_results["_score"].to_pylist()
+                    if scores and all(s == 0.0 for s in scores):
+                        idx = fts_results.column_names.index("_score")
+                        fts_results = fts_results.set_column(
+                            idx,
+                            "_score",
+                            pa.array([1.0] * len(fts_results), type=pa.float32()),
+                        )
+                return super().rerank_hybrid(query, vector_results, fts_results)
+
+        reranker = _SafeLinearCombinationReranker(weight=vector_weight)
+    else:
+        reranker = RRFReranker()
     table = store._get_table()
     q = (
         # query text goes through .text(): lancedb rejects it in search() alongside .vector()/.text()
@@ -782,8 +822,9 @@ def _cross_encoder_rerank(
     limit: int,
     max_chunks_per_note: int = 1,
     rank_penalty: int = _DEFAULT_RANK_PENALTY,
+    store: Any = None,
 ) -> list[dict]:
-    """Rerank results using a cross-encoder for higher precision.
+    """Rerank results using a cross-encoder or late-interaction model for higher precision.
 
     When *max_chunks_per_note* > 1 and results carry ``path``, preserves the
     same scale-invariant per-note rank diversity as ``_select_chunks_by_path``
@@ -791,7 +832,15 @@ def _cross_encoder_rerank(
     small token budgets.
     """
     try:
+        from alaya.index.reranker import LateInteractionReranker
+
         model = _get_cross_encoder()
+        if (
+            store is not None
+            and isinstance(model, LateInteractionReranker)
+            and hasattr(store, "late_vector_cache")
+        ):
+            model.set_cache(store.late_vector_cache)
         pairs = [[query, r["text"]] for r in results]
         # Cross-encoders return raw logits; sort by raw logit BEFORE applying sigmoid /
         # rounding so deeply negative logits (< -7.6) keep their exact relative order.

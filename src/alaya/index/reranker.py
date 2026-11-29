@@ -9,10 +9,15 @@ Supports four backends behind one ``Reranker`` protocol:
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import logging
 import os
+import sqlite3
 import threading
+from collections import OrderedDict
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
@@ -112,25 +117,233 @@ class FastembedCrossEncoderReranker:
         return [float(s) for s in self._model.rerank_pairs([(q, d) for q, d in pairs])]
 
 
+def hash_passage(text: str) -> str:
+    """Return a stable SHA-256 hex digest for caching passage token matrices."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def is_late_interaction_active(model_name: str | None = None) -> bool:
+    """Return True if the active reranker is an ONNX late-interaction model.
+
+    Fast-paths to False with zero imports when using the default cross-encoder
+    or a remote HTTP ``/rerank`` endpoint.
+    """
+    if os.environ.get("ALAYA_RERANKER_URL", "").strip():
+        return False
+    if model_name is None and not os.environ.get("ALAYA_RERANKER_MODEL", "").strip():
+        return False
+    resolved = resolve_reranker_name(model_name)
+    if resolved == DEFAULT_RERANKER_MODEL:
+        return False
+    return resolved in fastembed_late_interaction_models()
+
+
+class LateVectorCache:
+    """Embedded SQLite cache of ``float16`` passage token matrices for MaxSim rerankers.
+
+    Stores each passage's ``(n_tokens, dim)`` token-embedding matrix as a compact
+    ``float16`` BLOB keyed by ``(model_name, sha256(text))`` so LateOn / ColBERT
+    queries only encode the query (~15 ms) and compute exact MaxSim against cached
+    matrices instead of re-encoding every candidate passage on every query.
+    """
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
+
+    def _connect(self) -> sqlite3.Connection:
+        if self._conn is not None:
+            return self._conn
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS late_vectors (
+                model_name TEXT NOT NULL,
+                text_hash TEXT NOT NULL,
+                n_tokens INTEGER NOT NULL,
+                dim INTEGER NOT NULL,
+                vec BLOB NOT NULL,
+                PRIMARY KEY (model_name, text_hash)
+            )
+            """
+        )
+        conn.commit()
+        self._conn = conn
+        return conn
+
+    def get_many(self, model_name: str, hashes: list[str]) -> dict[str, np.ndarray]:
+        """Batch-fetch cached token matrices as ``float32`` arrays."""
+        if not hashes:
+            return {}
+        unique_hashes = list(dict.fromkeys(hashes))
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                """
+                SELECT text_hash, n_tokens, dim, vec
+                FROM late_vectors
+                WHERE model_name = ?
+                  AND text_hash IN (SELECT value FROM json_each(?))
+                """,
+                (model_name, json.dumps(unique_hashes)),
+            ).fetchall()
+        out: dict[str, np.ndarray] = {}
+        for text_hash, n_tokens, dim, blob in rows:
+            arr = np.frombuffer(blob, dtype=np.float16).reshape(int(n_tokens), int(dim))
+            out[str(text_hash)] = arr.astype(np.float32)
+        return out
+
+    def put_many(self, model_name: str, entries: dict[str, np.ndarray]) -> None:
+        """Batch-store passage token matrices compressed to ``float16``."""
+        if not entries:
+            return
+        payload: list[tuple[str, str, int, int, bytes]] = []
+        for text_hash, raw in entries.items():
+            arr = np.asarray(raw, dtype=np.float16)
+            if arr.ndim == 1:
+                arr = arr.reshape(1, -1)
+            arr = np.ascontiguousarray(arr, dtype=np.float16)
+            payload.append((model_name, text_hash, int(arr.shape[0]), int(arr.shape[1]), arr.tobytes()))
+        with self._lock:
+            conn = self._connect()
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO late_vectors (model_name, text_hash, n_tokens, dim, vec)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                payload,
+            )
+            conn.commit()
+
+    def count(self, model_name: str | None = None) -> int:
+        """Return total cached passage matrices (optionally filtered by model)."""
+        with self._lock:
+            conn = self._connect()
+            if model_name is None:
+                row = conn.execute("SELECT COUNT(*) FROM late_vectors").fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM late_vectors WHERE model_name = ?",
+                    (model_name,),
+                ).fetchone()
+        return int(row[0]) if row else 0
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection."""
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+
 class LateInteractionReranker:
     """ONNX late-interaction (ColBERT / LateOn) reranker using token-level MaxSim.
 
     Maps normalized MaxSim in [0, 1] onto a centered logit scale ``(sim - 0.5) * 10``
     so downstream sigmoid probabilities and relative-margin cutoffs behave consistently
     with cross-encoder logits.
+
+    Passage token matrices are cached in an in-memory LRU and (when attached) an
+    embedded SQLite ``LateVectorCache`` so only cache misses invoke ``passage_embed``.
     """
 
-    def __init__(self, model_name: str) -> None:
+    def __init__(
+        self,
+        model_name: str,
+        cache: LateVectorCache | None = None,
+        mem_cache_size: int = 4096,
+    ) -> None:
         from fastembed import LateInteractionTextEmbedding
 
         self.model_name = model_name
         self._model = LateInteractionTextEmbedding(model_name)
+        self._cache: LateVectorCache | None = cache
+        self._mem_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._mem_cache_size = max(0, mem_cache_size)
+        self._cache_lock = threading.Lock()
+
+    def set_cache(self, cache: LateVectorCache | None) -> None:
+        """Attach or replace the persistent SQLite token-matrix cache."""
+        with self._cache_lock:
+            self._cache = cache
+
+    def _mem_put(self, text_hash: str, arr: np.ndarray) -> None:
+        if self._mem_cache_size <= 0:
+            return
+        self._mem_cache[text_hash] = np.asarray(arr, dtype=np.float16)
+        self._mem_cache.move_to_end(text_hash)
+        while len(self._mem_cache) > self._mem_cache_size:
+            self._mem_cache.popitem(last=False)
+
+    def _encode_passages_cached(self, documents: list[str]) -> tuple[list[np.ndarray], int]:
+        """Return token matrices for *documents* using memory + SQLite cache.
+
+        Returns ``(embeddings, newly_encoded_count)``.
+        """
+        hashes = [hash_passage(doc) for doc in documents]
+        resolved: dict[str, np.ndarray] = {}
+        missing_from_mem: list[str] = []
+        seen_miss: set[str] = set()
+
+        with self._cache_lock:
+            disk_cache = self._cache
+            for h in hashes:
+                cached = self._mem_cache.get(h)
+                if cached is not None:
+                    self._mem_cache.move_to_end(h)
+                    resolved[h] = cached.astype(np.float32)
+                elif h not in seen_miss:
+                    seen_miss.add(h)
+                    missing_from_mem.append(h)
+
+        if missing_from_mem and disk_cache is not None:
+            disk_hits = disk_cache.get_many(self.model_name, missing_from_mem)
+            if disk_hits:
+                with self._cache_lock:
+                    for h, arr in disk_hits.items():
+                        resolved[h] = arr
+                        self._mem_put(h, arr)
+
+        to_encode_hashes: list[str] = []
+        to_encode_docs: list[str] = []
+        seen_encode: set[str] = set()
+        for doc, h in zip(documents, hashes):
+            if h not in resolved and h not in seen_encode:
+                seen_encode.add(h)
+                to_encode_hashes.append(h)
+                to_encode_docs.append(doc)
+
+        if to_encode_docs:
+            encoded = list(self._model.passage_embed(to_encode_docs))
+            new_entries: dict[str, np.ndarray] = {}
+            with self._cache_lock:
+                for h, arr in zip(to_encode_hashes, encoded):
+                    f32 = np.asarray(arr, dtype=np.float32)
+                    resolved[h] = f32
+                    new_entries[h] = f32
+                    self._mem_put(h, f32)
+                disk_cache = self._cache
+            if disk_cache is not None and new_entries:
+                disk_cache.put_many(self.model_name, new_entries)
+
+        return [resolved[h] for h in hashes], len(to_encode_docs)
+
+    def precompute_documents(self, documents: list[str]) -> int:
+        """Warm the token-matrix cache for *documents*, returning newly encoded count."""
+        if not documents:
+            return 0
+        _, newly_encoded = self._encode_passages_cached(documents)
+        return newly_encoded
 
     def score(self, query: str, documents: list[str]) -> list[float]:
         if not documents:
             return []
         q_emb = next(iter(self._model.query_embed(query)))
-        doc_embs = list(self._model.passage_embed(documents))
+        doc_embs, _ = self._encode_passages_cached(documents)
         return [(maxsim_score(q_emb, d_emb) - 0.5) * 10.0 for d_emb in doc_embs]
 
     def predict(self, pairs: list[list[str]]) -> list[float]:

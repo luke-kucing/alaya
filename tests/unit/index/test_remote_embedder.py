@@ -103,5 +103,7 @@ def test_embed_chunks_through_remote_backend(server):
     chunks = [embedder.Chunk("p.md", "t", [], "", "", i, f"text {i}") for i in range(3)]
     vecs = embedder.embed_chunks(chunks)
     assert len(vecs) == 3 and all(abs(np.linalg.norm(v) - 1) < 1e-5 for v in vecs)
-    assert seen[-1]["input"][0].startswith(MODELS[DEFAULT_MODEL_KEY].document_prefix)
+    assert seen[-1]["input"][0] == embedder._format_document(
+        MODELS[DEFAULT_MODEL_KEY].document_prefix, chunks[0]
+    )
     assert isinstance(embedder.get_model()[0], remote_embedder.RemoteEmbedding)

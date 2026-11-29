@@ -75,7 +75,7 @@ class TestEmbedderUsesModelConfig:
         from alaya.index.models import get_active_model
         cfg = get_active_model()
         # embedder should use this name when loading
-        assert cfg.name == "nomic-ai/nomic-embed-text-v1.5"
+        assert cfg.name == "google/embeddinggemma-300m"
 
     def test_document_prefix_applied(self):
         from alaya.index.models import get_active_model
