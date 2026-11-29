@@ -612,65 +612,18 @@ def keyword_search(
         return []
 
 
-DEFAULT_RERANKER_MODEL = "jinaai/jina-reranker-v1-turbo-en"
-
-_reranker_lock = threading.Lock()
-_reranker_instance: Any = None
-_reranker_model_name: str | None = None
-
-
-class _FastembedCrossEncoder:
-    """Adapter giving fastembed's ONNX TextCrossEncoder the same .predict(pairs) API."""
-
-    def __init__(self, model_name: str) -> None:
-        from fastembed.rerank.cross_encoder import TextCrossEncoder
-
-        self._model = TextCrossEncoder(model_name)
-
-    def predict(self, pairs: list[list[str]]) -> list[float]:
-        return list(self._model.rerank_pairs([(q, d) for q, d in pairs]))
-
-
-def _fastembed_reranker_models() -> set[str]:
-    try:
-        from fastembed.rerank.cross_encoder import TextCrossEncoder
-
-        return {m["model"] for m in TextCrossEncoder.list_supported_models()}
-    except Exception:
-        return set()
-
-
-def _get_cross_encoder() -> Any:
-    """Lazy-load the cross-encoder model (singleton, keyed by ALAYA_RERANKER_MODEL).
-
-    Uses fastembed ONNX cross-encoders (default: jina-reranker-v1-turbo-en, 8K
-    context, no PyTorch required) when supported, and falls back to
-    sentence_transformers.CrossEncoder for HuggingFace models outside fastembed.
-    """
-    global _reranker_instance, _reranker_model_name
-    model_name = os.environ.get("ALAYA_RERANKER_MODEL", DEFAULT_RERANKER_MODEL).strip() or DEFAULT_RERANKER_MODEL
-    if _reranker_instance is not None and _reranker_model_name == model_name:
-        return _reranker_instance
-    with _reranker_lock:
-        if _reranker_instance is None or _reranker_model_name != model_name:
-            if model_name in _fastembed_reranker_models():
-                logger.info("Loading ONNX cross-encoder via fastembed: %s", model_name)
-                _reranker_instance = _FastembedCrossEncoder(model_name)
-            else:
-                from sentence_transformers import CrossEncoder
-
-                logger.info("Loading cross-encoder via sentence-transformers: %s", model_name)
-                _reranker_instance = CrossEncoder(model_name)
-            _reranker_model_name = model_name
-    return _reranker_instance
-
-
-def reset_reranker() -> None:
-    """Clear the cached cross-encoder. Intended for use in tests only."""
-    global _reranker_instance, _reranker_model_name
-    with _reranker_lock:
-        _reranker_instance = None
-        _reranker_model_name = None
+from alaya.index.reranker import (
+    DEFAULT_RERANKER_MODEL as DEFAULT_RERANKER_MODEL,
+)
+from alaya.index.reranker import (
+    fastembed_cross_encoder_models as _fastembed_reranker_models,  # noqa: F401
+)
+from alaya.index.reranker import (
+    get_reranker as _get_cross_encoder,
+)
+from alaya.index.reranker import (
+    reset_reranker as reset_reranker,
+)
 
 
 def _cross_encoder_rerank(

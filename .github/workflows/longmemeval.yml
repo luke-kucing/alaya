@@ -19,10 +19,10 @@ on:
         description: "Token budgets"
         default: "1000,2000,4000"
       embedding_model:
-        description: "Embedder key (nomic-v1.5, nomic-v1.5-q4, embeddinggemma-300m, granite-small-r2, potion-retrieval-32m, jina-v3)"
+        description: "Embedder key (nomic-v1.5, nomic-v1.5-q4, qwen3-0.6b, qwen3-0.6b-q, embeddinggemma-300m, arctic-m-long, granite-small-r2, potion-retrieval-32m, jina-v3)"
         default: "nomic-v1.5"
       reranker_model:
-        description: "Cross-encoder model (fastembed ONNX default: jinaai/jina-reranker-v1-turbo-en)"
+        description: "Reranker model or alias (jina-v1-turbo, jina-v2, bge-v2-m3-int8, lateon, colbert-small, jina-colbert-v2)"
         default: "jinaai/jina-reranker-v1-turbo-en"
       include_abstention:
         description: "Also evaluate the 30 *_abs abstention questions"
@@ -105,7 +105,7 @@ jobs:
         run: |
           uv python install 3.12
           case "$RERANKER_MODEL" in
-            Xenova/*|BAAI/*|jinaai/*)
+            Xenova/*|BAAI/*|jinaai/*|lightonai/*|answerdotai/*|colbert-ir/*|jina-*|bge-*|minilm-*|lateon|mlateon|colbert-*)
               uv sync --locked --extra tokenizer
               ;;
             *)

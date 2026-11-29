@@ -40,6 +40,14 @@ class TestModelRegistry:
         assert MODELS["nomic-v1.5"].default_hybrid_weight is None
         assert MODELS["potion-retrieval-32m"].default_hybrid_weight is None
 
+    def test_modern_models_registered(self):
+        from alaya.index.models import MODELS
+
+        assert MODELS["qwen3-0.6b"].dimensions == 1024
+        assert MODELS["qwen3-0.6b-q"].name == "Qwen/Qwen3-Embedding-0.6B-Q"
+        assert MODELS["qwen3-0.6b-q"].supports_late_chunking is True
+        assert MODELS["arctic-m-long"].dimensions == 768
+
     def test_get_active_model_returns_default_when_no_env(self):
         from alaya.index.models import DEFAULT_MODEL_KEY, MODELS, get_active_model
         with patch.dict("os.environ", {}, clear=False):
