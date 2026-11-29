@@ -174,13 +174,13 @@ class TestBuiltinProfileContents:
     @pytest.mark.asyncio
     async def test_every_builtin_resolves_against_the_real_tool_set(self, vault: Path) -> None:
         from alaya.tools import (
-            capture, edit, enrich, external, graph, ingest, inbox,
+            capture, consolidate, edit, enrich, external, graph, ingest, inbox,
             memory, read, search, stats, structure, tasks, write,
         )
 
         mcp = FastMCP(name="alaya-test")
         for mod in (read, search, structure, edit, graph, capture, external,
-                    write, inbox, tasks, ingest, stats, enrich, memory):
+                    write, inbox, tasks, ingest, stats, enrich, memory, consolidate):
             mod._register(mcp, vault)
 
         @mcp.tool()
@@ -194,7 +194,8 @@ class TestBuiltinProfileContents:
             resolve_profile(name, registered)
         # The gardener (#172) gets exactly its upkeep tools.
         assert resolve_profile("gardener", registered) == {
-            "memory_stale", "get_note", "memory_supersede", "memory_checkpoint",
+            "memory_stale", "memory_consolidation_queue", "memory_commit_consolidation",
+            "memory_dream", "get_note", "memory_supersede", "memory_checkpoint",
             "store_summary", "append_to_note", "delete_note",
         }
 

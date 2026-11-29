@@ -6,7 +6,7 @@ import pytest
 from fastmcp import FastMCP
 
 from alaya.tools import (
-    capture, edit, enrich, external, graph, inbox, ingest,
+    capture, consolidate, edit, enrich, external, graph, inbox, ingest,
     memory, read, search, stats, structure, tasks, write,
 )
 
@@ -21,6 +21,7 @@ EXPECTED = {
     "search_notes", "enrich_chunk_context", "store_propositions", "store_summary",
     # agent memory
     "memory_recall", "memory_checkpoint", "memory_resume", "memory_supersede", "memory_stale",
+    "memory_consolidation_queue", "memory_commit_consolidation", "memory_dream",
     # tasks
     "get_todos", "append_todo", "complete_todo",
     "create_task", "ready_tasks", "claim_task", "renew_task", "release_task",
@@ -35,7 +36,7 @@ EXPECTED = {
 async def test_all_expected_tools_registered(vault: Path) -> None:
     mcp = FastMCP(name="alaya-test")
     for mod in (read, search, structure, edit, graph, capture, external,
-                write, inbox, tasks, ingest, stats, enrich, memory):
+                write, inbox, tasks, ingest, stats, enrich, memory, consolidate):
         mod._register(mcp, vault)
 
     registered = {t.name for t in await mcp.list_tools()}

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from alaya.index.embedder import chunk_note, embed_chunks
 from alaya.index.graph_store import get_graph_store, index_note_to_graph
+from alaya.index.late_chunking import supports_late_chunking
 from alaya.index.store import delete_note_from_index, get_store, upsert_note
 from alaya.tools._locks import atomic_write
 from alaya.vault import iter_vault_md as _iter_vault_md
@@ -56,7 +57,7 @@ def reindex_all(vault_root: Path, store=None) -> ReindexResult:
         chunks = chunk_note(rel, content)
         if not chunks:
             continue
-        embeddings = embed_chunks(chunks)
+        embeddings = embed_chunks(chunks, full_text=content) if supports_late_chunking() else embed_chunks(chunks)
         upsert_note(rel, chunks, embeddings, store)
         notes_indexed += 1
         chunks_created += len(chunks)
@@ -162,7 +163,7 @@ def reindex_incremental(vault_root: Path, store=None, state_path: Path | None = 
             logger.debug("Graph index skipped for %s: %s", rel, e)
         chunks = chunk_note(rel, content)
         if chunks:
-            embeddings = embed_chunks(chunks)
+            embeddings = embed_chunks(chunks, full_text=content) if supports_late_chunking() else embed_chunks(chunks)
             upsert_note(rel, chunks, embeddings, store)
             chunks_created += len(chunks)
             notes_indexed += 1
@@ -228,7 +229,7 @@ def reembed_background(vault_root: Path, from_model: str, to_model: str, store=N
                 content = raw_bytes.decode()
                 chunks = chunk_note(rel, content)
                 if chunks:
-                    embeddings = embed_chunks(chunks)
+                    embeddings = embed_chunks(chunks, full_text=content) if supports_late_chunking() else embed_chunks(chunks)
                     upsert_note(rel, chunks, embeddings, store)
                 new_state[rel] = {"mtime": mtime, "hash": _bytes_hash(raw_bytes)}
                 done += 1
