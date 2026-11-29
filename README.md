@@ -121,17 +121,19 @@ It sweeps `budget_tokens` (1000/2000/4000) and pipeline variants (`base`, `lcr-0
 Results go to `tests/eval/results/<date>-<sha>.{json,md}`, with the full log
 beside them; only the summary is printed.
 
-**Results** (post-#231, all 470 answerable questions; full write-up in
-[docs/benchmarks/longmemeval.md](docs/benchmarks/longmemeval.md)): a 4000-token
-recall returns every gold session for **96.2%** of questions (`recall_all`,
-`0.904` at 2k, `0.811` at 1k) at 1/27 of the 107k-token haystack with the default
-`nomic-v1.5` embedder—beating BM25 (`0.915`) and dense-only (`0.943`) at every
-budget, with 92 ms median query latency and no LLM calls. With
-`ALAYA_EMBEDDING_MODEL=embeddinggemma-300m` and `ALAYA_HYBRID_WEIGHT=0.7` it
-reaches **0.987** session `recall_all` (matching dense-only) while lifting
-chunk-level `evidence_hit` by +10.2 points (`0.700` vs `0.598`).
-`ALAYA_EMBEDDING_MODEL=potion-retrieval-32m` matches `nomic-v1.5` (`0.964` at 4k)
-while indexing 200× faster (1.1 s per haystack, 28 ms query).
+**Results** (post-#235–#240, all 470 answerable + 30 abstention questions; full
+write-up in [docs/benchmarks/longmemeval.md](docs/benchmarks/longmemeval.md)):
+with multi-chunk `memory_recall` (3 chunks/note, scale-invariant rank diversity)
+and `ALAYA_EMBEDDING_MODEL=embeddinggemma-300m` (defaults to weighted hybrid
+fusion `0.7`), a 4,000-token recall returns every gold session for **97.9%** of
+questions (`recall_all`) and puts the exact gold answer turn into context for
+**90.4%** of questions (`evidence_hit`, **+20.4 pp** over single-chunk recall
+and **+30.6 pp** over dense-only) at 1/27 of the 107k-token haystack, in 105 ms
+with zero LLM calls (**91.7%** `evidence_hit` in 2,406 tokens with `decide-rel-2`).
+`nomic-v1.5` reaches **86.4%** `evidence_hit` (**90.9%** with ONNX `jina-v1-turbo`
+reranking), and `potion-retrieval-32m` hits **88.1%** `evidence_hit` while
+indexing 130× faster (1.4 s per haystack, 37 ms query; **97.4%** `recall_all` /
+**88.5%** `evidence_hit` with `ALAYA_RERANKER_MODEL=lateon`).
 
 ## Philosophy
 
