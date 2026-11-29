@@ -129,11 +129,13 @@ a 4,000-token recall returns every gold session for **97.9%** of
 questions (`recall_all`) and puts the exact gold answer turn into context for
 **90.4%** of questions (`evidence_hit`, **+20.4 pp** over single-chunk recall
 and **+30.6 pp** over dense-only) at 1/27 of the 107k-token haystack, in 105 ms
-with zero LLM calls (**91.7%** `evidence_hit` in 2,406 tokens with `decide-rel-2`).
+with zero LLM calls (**91.7%** `evidence_hit` in 2,406 tokens with `relevance_margin=2.0`,
+or **83.8%** `evidence_hit` in just **1,190 tokens / 90× compression** at **99.8 ms**
+with zero-reranker `relevance_margin=0.25`, beating 2k `base` by +4.4 pp in 40% fewer tokens).
 `nomic-v1.5` reaches **86.4%** `evidence_hit` (**90.9%** with ONNX `jina-v1-turbo`
 reranking), and `potion-retrieval-32m` hits **88.1%** `evidence_hit` while
 indexing 130× faster (1.4 s per haystack, 37 ms query; **97.4%** `recall_all` /
-**88.5%** `evidence_hit` with `ALAYA_RERANKER_MODEL=lateon`).
+**88.5%** `evidence_hit` in **79.3 ms** with cached `ALAYA_RERANKER_MODEL=lateon`).
 
 **LoCoMo (10 conversations, 1,540 QA pairs; full write-up in [docs/benchmarks/locomo.md](docs/benchmarks/locomo.md)):**
 at 4,000 tokens, default `embeddinggemma-300m` reaches **95.6%** `evidence_hit_any` /
