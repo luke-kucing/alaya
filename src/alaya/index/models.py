@@ -21,6 +21,8 @@ class EmbeddingModelConfig:
     supports_late_chunking: bool = False  # model supports contextual chunk embeddings
     backend: str = "fastembed"  # or "openai": an OpenAI-compatible /embeddings endpoint (#159)
     url: str | None = None  # endpoint base URL when backend == "openai"
+    # Optional default LinearCombinationReranker vector weight (0..1); None uses RRF.
+    default_hybrid_weight: float | None = None
 
 
 MODELS: dict[str, EmbeddingModelConfig] = {
@@ -58,6 +60,9 @@ MODELS: dict[str, EmbeddingModelConfig] = {
         dimensions=768,
         search_prefix="task: search result | query: ",
         document_prefix="title: {title} | text: ",
+        # LongMemEval-S (470 qs): weight=0.7 ties dense 0.987 recall_all while lifting
+        # evidence_hit +10.2 pts (0.700 vs 0.598, p=1.4e-8) and beating 50/50 RRF (0.972).
+        default_hybrid_weight=0.7,
     ),
     "granite-small-r2": EmbeddingModelConfig(
         key="granite-small-r2",

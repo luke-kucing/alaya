@@ -185,6 +185,44 @@ class TestRecall:
             memory_recall("q", vault, backend=backend)
         assert mock.call_args.kwargs["exclude_types"] is None
 
+    def test_groups_multi_chunks_in_document_order_without_duplicate_prefix(self, vault: Path, backend) -> None:
+        fake = [
+            {
+                "path": "ideas/a.md", "title": "A", "score": 0.9, "chunk_index": 2,
+                "text": "From note: A | Date: 2026-01-01\n\nLater section body.",
+            },
+            {
+                "path": "ideas/b.md", "title": "B", "score": 0.8, "chunk_index": 0,
+                "text": "Other note body.",
+            },
+            {
+                "path": "ideas/a.md", "title": "A", "score": 0.7, "chunk_index": 0,
+                "text": "From note: A | Date: 2026-01-01\n\nEarlier section body.",
+            },
+        ]
+        out = _recall(vault, backend, fake)
+        assert out.count("ideas/a.md") == 1
+        assert out.count("From note: A | Date: 2026-01-01") == 1
+        assert "sources: 2" in out
+        # Both chunks are present under A's heading in chunk_index order (0 before 2),
+        # and A's block still ranks ahead of B because A's best chunk scored 0.9 > 0.8.
+        assert out.index("From note: A | Date: 2026-01-01") < out.index("Earlier section body.")
+        assert out.index("Earlier section body.") < out.index("Later section body.")
+        assert out.index("Later section body.") < out.index("Other note body.")
+
+    def test_max_chunks_per_note_one_keeps_only_best_chunk(self, vault: Path, backend) -> None:
+        fake = [
+            {"path": "ideas/a.md", "title": "A", "score": 0.9, "chunk_index": 0, "text": "first chunk"},
+            {"path": "ideas/a.md", "title": "A", "score": 0.5, "chunk_index": 1, "text": "second chunk"},
+        ]
+        out = _recall(vault, backend, fake, max_chunks_per_note=1)
+        assert "first chunk" in out
+        assert "second chunk" not in out
+
+    def test_rejects_non_positive_max_chunks_per_note(self, vault: Path, backend) -> None:
+        with pytest.raises(ValueError):
+            memory_recall("q", vault, max_chunks_per_note=0, backend=backend)
+
 
 def _memory_note(vault: Path, rel: str, *, updated: str, ttl_days: int, confidence: float) -> None:
     path = vault / rel

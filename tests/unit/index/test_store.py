@@ -480,3 +480,60 @@ class TestRetrievalContracts:
         results = hybrid_search("zymurgy", v1, store, limit=2, vector_weight=0.8)
         assert len(results) == 2
         assert results[0]["path"] == "a/vec.md"
+
+    def test_dedup_by_path_multi_chunk_uses_scale_invariant_rank_penalty(self) -> None:
+        from alaya.index.store import _dedup_by_path
+
+        # Even when a.md has steeper scores than distinct notes b/c/d, rank_penalty=2
+        # guarantees the top 3 distinct notes lead before a.md's 2nd chunk interleaves,
+        # and drops a.md's 4th chunk (> max_chunks_per_note=3).
+        rows = [
+            {"path": "a.md", "title": "A", "directory": "s", "chunk_index": 2, "_relevance_score": 0.95, "text": "a2"},
+            {"path": "a.md", "title": "A", "directory": "s", "chunk_index": 0, "_relevance_score": 0.90, "text": "a0"},
+            {"path": "a.md", "title": "A", "directory": "s", "chunk_index": 1, "_relevance_score": 0.85, "text": "a1"},
+            {"path": "a.md", "title": "A", "directory": "s", "chunk_index": 3, "_relevance_score": 0.82, "text": "a3"},
+            {"path": "b.md", "title": "B", "directory": "s", "chunk_index": 0, "_relevance_score": 0.50, "text": "b0"},
+            {"path": "c.md", "title": "C", "directory": "s", "chunk_index": 0, "_relevance_score": 0.40, "text": "c0"},
+            {"path": "d.md", "title": "D", "directory": "s", "chunk_index": 0, "_relevance_score": 0.30, "text": "d0"},
+        ]
+        # eff_rank with rank_penalty=2:
+        # a2=0, b0=1, c0=2, a0=1+2=3 (beats d0=3 via -score), d0=3, a1=1+4=5; a3 dropped.
+        out = _dedup_by_path(rows, limit=10, max_chunks_per_note=3, rank_penalty=2)
+        assert [(r["path"], r["chunk_index"]) for r in out] == [
+            ("a.md", 2), ("b.md", 0), ("c.md", 0), ("a.md", 0), ("d.md", 0), ("a.md", 1),
+        ]
+        # Displayed scores remain true raw relevance scores.
+        assert [r["score"] for r in out] == [0.95, 0.50, 0.40, 0.90, 0.30, 0.85]
+
+    def test_hybrid_search_multi_chunk_per_note(self, tmp_path: Path) -> None:
+        store = VaultStore(tmp_path / "lance")
+        v = np.zeros(768, dtype=np.float32)
+        v[0] = 1.0
+        chunks = [
+            Chunk("a/multi.md", "multi", ["t"], "a", "2026-02-01", 0, "kubernetes cluster setup"),
+            Chunk("a/multi.md", "multi", ["t"], "a", "2026-02-01", 1, "kubernetes ingress helm"),
+            Chunk("a/multi.md", "multi", ["t"], "a", "2026-02-01", 2, "kubernetes pod security"),
+        ]
+        upsert_note("a/multi.md", chunks, [v, v, v], store)
+
+        single = hybrid_search("kubernetes", v, store, limit=5, max_chunks_per_note=1)
+        multi = hybrid_search("kubernetes", v, store, limit=5, max_chunks_per_note=2)
+        assert len(single) == 1
+        assert len(multi) == 2
+        assert len({r["chunk_index"] for r in multi}) == 2
+
+    def test_resolve_hybrid_weight_uses_model_default_and_honors_rrf_override(self, monkeypatch) -> None:
+        from alaya.index.store import _resolve_hybrid_weight
+
+        monkeypatch.delenv("ALAYA_HYBRID_WEIGHT", raising=False)
+        monkeypatch.setenv("ALAYA_EMBEDDING_MODEL", "embeddinggemma-300m")
+        assert _resolve_hybrid_weight(None) == 0.7
+        assert _resolve_hybrid_weight("rrf") is None
+        assert _resolve_hybrid_weight(0.85) == 0.85
+
+        monkeypatch.setenv("ALAYA_HYBRID_WEIGHT", "rrf")
+        assert _resolve_hybrid_weight(None) is None
+
+        monkeypatch.delenv("ALAYA_HYBRID_WEIGHT", raising=False)
+        monkeypatch.setenv("ALAYA_EMBEDDING_MODEL", "nomic-v1.5")
+        assert _resolve_hybrid_weight(None) is None

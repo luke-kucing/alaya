@@ -49,6 +49,9 @@ logger = logging.getLogger("longmemeval")
 # "decide-rel-<m>" keeps base's hits whose raw cross-encoder logit is within <m> of the top hit.
 VARIANTS: dict[str, dict] = {
     "base": {},
+    "c1": {"max_chunks_per_note": 1},
+    "c2": {"max_chunks_per_note": 2},
+    "rrf": {"vector_weight": "rrf"},
     "hyde": {"hyde": True},
     "rerank": {"rerank": True},
     "bm25": {"baseline": "bm25"},
@@ -370,6 +373,7 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
             baseline = opts.pop("baseline", None)
             decide = opts.pop("decide", None)
             decide_rel = opts.pop("decide_rel", None)
+            max_chunks_per_note = opts.pop("max_chunks_per_note", None)
             filt = relevant if threshold is None else partial(relevant, threshold=threshold)
             fetch = memory.get_memory_context if baseline is None else partial(baseline_context, baseline)
 
@@ -408,11 +412,12 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
                 seen["hits"] = hits
                 return hits
 
+            recall_kw = {"max_chunks_per_note": max_chunks_per_note} if max_chunks_per_note is not None else {}
             with patch.object(search, "_run_corrective_search", partial(corrective, **opts)), \
                  patch.object(corrective_mod, "filter_relevant", filt), \
                  patch.object(memory, "get_memory_context", fetch_once):
                 for budget in budgets:
-                    out = memory_recall(entry["question"], vault, budget_tokens=budget)
+                    out = memory_recall(entry["question"], vault, budget_tokens=budget, **recall_kw)
                     row = {
                         "question_id": entry["question_id"],
                         "question_type": entry["question_type"],
