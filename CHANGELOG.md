@@ -3,6 +3,41 @@
 All notable changes to `alaya-mcp`. Versions follow [semantic versioning](https://semver.org/); while
 the major version is 0, a minor bump may break compatibility.
 
+## 0.6.1 — 2026-11-29
+
+### Added
+
+- **Adaptive token trimming (`relevance_margin`)** on `memory_recall` and `get_memory_context`:
+  - `relevance_margin=0.15`–`0.25` (fast zero-reranker path): trims trailing chunks below
+    `top_score * (1 - margin)` at zero extra latency — beating 1k/2k `base` on LongMemEval-S
+    (**+7.6 pp / +4.4 pp `evidence_hit`** in **14% / 40% fewer tokens**, `p ≤ 5.5e-3`, 99.8 ms)
+    and reaching **91.2% `evidence_hit_any` in 1,341 tokens (16.6× compression, 66% fewer tokens)**
+    on LoCoMo. (#244, #245, #246)
+  - `relevance_margin >= 1.0` (e.g. `2.0`, auto-enables reranking when available): keeps chunks
+    within `margin` raw logits of the top hit (**91.7% `evidence_hit` in 2,406 tokens** on
+    LongMemEval-S). (#244)
+- **LoCoMo retrieval & token-efficiency benchmark** (`tests/eval/locomo/run.py`, `make eval-locomo`,
+  `.github/workflows/locomo.yml`, `docs/benchmarks/locomo.md`) and **Phase 3 Graph PPR / Phase 4
+  Dreaming eval suite** (`tests/eval/graph_and_dream/run.py`, `make eval-graph-dream`). (#244, #245)
+- **Benchmarks updated** with verified **323× faster cached `LateOn`** latency (**25,600 ms → 79.3 ms**
+  on 2-vCPU CI runners via `LateVectorCache`), full 500-question `trim-0.25`, and tri-modal
+  `minicoil` results. (#246)
+
+### Changed
+
+- **Upgraded HyDE (`hyde.py`) to real LLM-backed query-document blending** using `ALAYA_LLM_URL`
+  (`get_llm_backend()`) and retired the static boilerplate template fallback (returns raw query
+  embedding unchanged when no LLM is configured). (#244)
+
+### Fixed
+
+- Fixed `expand_with_bitemporal_graph` seeding PPR from all 20 diluted candidates and appending
+  graph hops after slot #20 outside `budget_tokens`; PPR now seeds from top anchors and boosts
+  2-hop connected notes ahead of unconnected decoys without double-weighting memory confidence
+  (`+33.3 pp` multi-hop lift on `make eval-graph-dream`, `0%` spoiler leaks). (#244)
+- Fixed `SqliteGraphStore` edge and neighbor canonicalization so extensionless `relations:` targets
+  resolve directly to `note:` nodes for both PPR and `graph_query`. (#244)
+
 ## 0.6.0 — 2026-11-29
 
 ### Added
