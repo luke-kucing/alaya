@@ -283,8 +283,8 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
 
         Set rerank=True for higher precision (uses cross-encoder, adds latency).
         Set graph_expand=True to include wikilink-connected notes in results.
-        Set hyde=True for semantic queries to embed a hypothetical answer
-        instead of the raw query (bridges vocabulary gaps).
+        Set hyde=True for semantic queries to blend the query with an LLM-generated
+        hypothetical note excerpt when ALAYA_LLM_URL is configured (safe no-op otherwise).
 
         Agent scratch memory (frontmatter `type: agent-memory`) is excluded by
         default. Pass include_types=["agent-memory"] to search it explicitly.

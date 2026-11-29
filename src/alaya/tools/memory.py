@@ -71,6 +71,31 @@ def _envelope(body: str, sources: int | None = None) -> str:
 
 # --- memory_recall ---------------------------------------------------------
 
+def _apply_relevance_margin(results: list[dict], margin: float) -> list[dict]:
+    """Trim low-relevance trailing hits relative to the top hit to save context tokens.
+
+    - When raw reranker logits (``_logit``) are present, keeps hits within *margin*
+      logits of the top hit (e.g. ``margin=2.0`` keeps ~40% fewer tokens while lifting
+      ``evidence_hit`` on LongMemEval-S).
+    - Otherwise (fast zero-reranker path), for ``0 < margin < 1`` keeps hits within a
+      relative score drop ``score >= top_score * (1 - margin)``; for ``margin >= 1``
+      uses ``score >= top_score / (1 + margin)``.
+    """
+    if not results:
+        return results
+    if "_logit" in results[0]:
+        top_logit = float(results[0]["_logit"])
+        return [
+            r for r in results
+            if "_logit" not in r or (top_logit - float(r["_logit"])) <= margin
+        ]
+    top_score = float(results[0].get("score", 0.0))
+    if top_score <= 0.0:
+        return results
+    floor = top_score * (1.0 - margin) if margin < 1.0 else top_score / (1.0 + margin)
+    return [r for r in results if float(r.get("score", 0.0)) >= floor]
+
+
 def get_memory_context(
     query: str,
     vault: Path,
@@ -84,13 +109,15 @@ def get_memory_context(
     max_chunks_per_note: int = 1,
     rerank: bool = False,
     graph_expand: bool = False,
+    relevance_margin: float | None = None,
 ) -> list[dict] | None:
     """Top-*k* chunks for *query* as dicts (path, title, score, text, superseded_by?).
 
     The one retrieval path behind ``memory_recall`` and any non-tool surface (#146):
     routed + corrective search, optional bi-temporal PPR graph expansion, memory
-    weighting, up to *max_chunks_per_note* chunks per note. ``k=None`` returns
-    every hit. Returns None when there is no vector index.
+    weighting, optional adaptive *relevance_margin* trimming, and up to
+    *max_chunks_per_note* chunks per note. ``k=None`` returns every hit.
+    Returns None when there is no vector index.
 
     When *max_chapter* is set, enforces reveal-safe temporal gating: notes whose
     ``revealed_at_chapter``, ``source_chapter``, or ``valid_from_chapter`` exceed
@@ -104,33 +131,51 @@ def get_memory_context(
         raise ValueError("max_chapter must be non-negative")
     if max_chunks_per_note <= 0:
         raise ValueError("max_chunks_per_note must be positive")
+    if relevance_margin is not None and relevance_margin <= 0:
+        raise ValueError("relevance_margin must be positive")
     if not _hybrid_search_available(vault):
         return None
+    use_rerank = rerank
+    if relevance_margin is not None and relevance_margin >= 1.0 and not use_rerank:
+        from alaya.index.reranker import can_rerank
+
+        if can_rerank():
+            use_rerank = True
     # Recall is for agents, so agent memory is *included* unless narrowed.
     # Fetch a wider candidate pool when temporal gating is active so future notes
     # dropped by max_chapter do not crowd out valid past notes.
     pool = max(20 * max_chunks_per_note, k or 0)
     fetch_limit = max(60 * max_chunks_per_note, (k or 0) * 4) if max_chapter is not None else pool
     results = _run_corrective_search(
-        query, vault, directory=scope or None, limit=fetch_limit, rerank=rerank,
+        query, vault, directory=scope or None, limit=fetch_limit, rerank=use_rerank,
         include_types=include_types or None, exclude_types=None, since=since or None,
         max_chunks_per_note=max_chunks_per_note,
     )
     results = _weigh_memory(
         results, vault, include_expired, include_superseded, max_chapter=max_chapter,
     )
+    if relevance_margin is not None and results:
+        results = _apply_relevance_margin(results, relevance_margin)
     if graph_expand and results:
         from alaya.index.graph_rag import expand_with_bitemporal_graph
 
-        # Expand ONLY from already-gated hits and re-apply memory/temporal weighting
-        # so expired, superseded, or future-chapter notes can never leak via the graph.
+        # Expand ONLY from already-gated hits and apply memory/temporal weighting
+        # to newly added graph hits (without double-weighting existing hits), then
+        # preserve PPR-boosted ordering so 2-hop answers fit inside budget_tokens.
+        already_weighed = {r["path"] for r in results}
         expanded = expand_with_bitemporal_graph(
             results, vault, query=query, max_chapter=max_chapter,
         )
-        new_hits = _weigh_memory(
-            expanded[len(results):], vault, include_expired, include_superseded, max_chapter=max_chapter,
+        kept_existing = [r for r in expanded if r["path"] in already_weighed]
+        new_candidates = [r for r in expanded if r["path"] not in already_weighed]
+        weighed_new = _weigh_memory(
+            new_candidates, vault, include_expired, include_superseded, max_chapter=max_chapter,
         )
-        results = results + new_hits
+        results = sorted(
+            kept_existing + weighed_new,
+            key=lambda r: float(r.get("score", 0.0)),
+            reverse=True,
+        )
     counts: dict[str, int] = {}
     selected: list[dict] = []
     for r in results:
@@ -154,6 +199,7 @@ def memory_recall(
     max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
     rerank: bool = False,
     graph_expand: bool = False,
+    relevance_margin: float | None = None,
     backend=None,
     cache=None,
 ) -> str:
@@ -163,8 +209,10 @@ def memory_recall(
     returns the matching chunk text, so the caller does not need a follow-up
     ``get_note`` per hit. Up to *max_chunks_per_note* matching chunks from the
     same note are grouped under a single heading in document order. Set
-    *rerank=True* for cross-encoder/late-interaction second-stage reranking, or
-    *graph_expand=True* for HippoRAG-2 style bi-temporal PPR graph expansion.
+    *rerank=True* for cross-encoder/late-interaction second-stage reranking,
+    *relevance_margin* for adaptive token trimming (e.g. ``2.0`` for logit-margin
+    cutoff with reranking, or ``0.15``–``0.25`` for fast score-ratio trimming),
+    or *graph_expand=True* for HippoRAG-2 style bi-temporal PPR graph expansion.
     Agent memory past its ``ttl_days`` is dropped unless *include_expired*, and
     its score is weighted by its ``confidence``. Notes with ``superseded_by``
     set are dropped unless *include_superseded*. When *max_chapter* is provided,
@@ -176,12 +224,14 @@ def memory_recall(
         raise ValueError("budget_tokens must be positive")
     if max_chunks_per_note <= 0:
         raise ValueError("max_chunks_per_note must be positive")
+    if relevance_margin is not None and relevance_margin <= 0:
+        raise ValueError("relevance_margin must be positive")
 
     results = get_memory_context(
         query, vault, k=None, scope=scope, include_types=include_types, since=since,
         include_expired=include_expired, include_superseded=include_superseded,
         max_chapter=max_chapter, max_chunks_per_note=max_chunks_per_note,
-        rerank=rerank, graph_expand=graph_expand,
+        rerank=rerank, graph_expand=graph_expand, relevance_margin=relevance_margin,
     )
     if results is None:
         return _envelope(
@@ -794,6 +844,7 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
         rerank: bool = False,
         graph_expand: bool = False,
+        relevance_margin: float | None = None,
     ) -> str:
         """Retrieve vault context for a query, trimmed to a token budget.
 
@@ -801,14 +852,16 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         chunk text directly, never exceeding budget_tokens. Up to
         max_chunks_per_note matching chunks from the same note are grouped
         under one heading in document order. Set rerank=True for second-stage
-        reranking, or graph_expand=True for bi-temporal PPR graph expansion.
-        Restrict to a directory with scope, to specific frontmatter types with
-        include_types, or to notes modified on or after since (YYYY-MM-DD).
-        Agent memory past its ttl_days is left out unless include_expired;
-        low-confidence memory ranks lower. Notes replaced via memory_supersede
-        are left out unless include_superseded. Pass max_chapter to enforce
-        reveal-safe temporal gating (drops notes beyond that chapter). The
-        response ends with a token_count comment.
+        reranking, relevance_margin for adaptive token trimming (e.g. 2.0 for
+        reranker logit-margin cutoff that saves ~40% tokens, or 0.15-0.25 for
+        fast zero-reranker score trimming), or graph_expand=True for
+        bi-temporal PPR graph expansion. Restrict to a directory with scope, to
+        specific frontmatter types with include_types, or to notes modified on
+        or after since (YYYY-MM-DD). Agent memory past its ttl_days is left out
+        unless include_expired; low-confidence memory ranks lower. Notes
+        replaced via memory_supersede are left out unless include_superseded.
+        Pass max_chapter to enforce reveal-safe temporal gating (drops notes
+        beyond that chapter). The response ends with a token_count comment.
         """
         try:
             return memory_recall(
@@ -816,7 +869,8 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
                 include_types=include_types or None, since=since or None,
                 include_expired=include_expired, include_superseded=include_superseded,
                 max_chapter=max_chapter, max_chunks_per_note=max_chunks_per_note,
-                rerank=rerank, graph_expand=graph_expand, backend=backend, cache=cache,
+                rerank=rerank, graph_expand=graph_expand,
+                relevance_margin=relevance_margin, backend=backend, cache=cache,
             )
         except ValueError as e:
             return error(INVALID_ARGUMENT, str(e))

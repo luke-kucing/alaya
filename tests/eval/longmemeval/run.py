@@ -63,6 +63,8 @@ VARIANTS: dict[str, dict] = {
     "decide-0.02": {"decide": 0.02},
     "decide-rel-2": {"decide_rel": 2.0},
     "decide-rel-4": {"decide_rel": 4.0},
+    "trim-0.15": {"relevance_margin": 0.15},
+    "trim-0.25": {"relevance_margin": 0.25},
 }
 _BASELINE_NOTES = 20  # get_memory_context's candidate limit (max(20, k))
 
@@ -373,11 +375,12 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
             decide_rel = opts.pop("decide_rel", None)
             max_chunks_per_note = opts.pop("max_chunks_per_note", None)
             rerank = opts.pop("rerank", None)
+            relevance_margin = opts.pop("relevance_margin", None)
             filt = relevant if threshold is None else partial(relevant, threshold=threshold)
             fetch = memory.get_memory_context if baseline is None else partial(baseline_context, baseline)
 
             if decide is not None or decide_rel is not None:
-                def _decide_fetch(q, v, *, _decide=decide, _decide_rel=decide_rel, _fetch=fetch, **kw):
+                def _decide_fetch(q, v, *, _decide=decide, _decide_rel=decide_rel, _fetch=fetch, _store=store, **kw):
                     if "scored" not in decide_cache:
                         from alaya.index.store import _cross_encoder_rerank
 
@@ -386,7 +389,9 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
                         mc = kw.get("max_chunks_per_note", 1)
                         rerank_kw = {"max_chunks_per_note": mc} if mc > 1 else {}
                         scored = (
-                            _cross_encoder_rerank(q, [dict(h) for h in hits], len(hits), **rerank_kw)
+                            _cross_encoder_rerank(
+                                q, [dict(h) for h in hits], len(hits), store=_store, **rerank_kw,
+                            )
                             if hits else hits
                         )
                         decide_cache["ms"] = (time.perf_counter() - t_ce) * 1000
@@ -421,6 +426,8 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
                 recall_kw["max_chunks_per_note"] = max_chunks_per_note
             if rerank is not None:
                 recall_kw["rerank"] = rerank
+            if relevance_margin is not None:
+                recall_kw["relevance_margin"] = relevance_margin
             with patch.object(search, "_run_corrective_search", partial(corrective, **opts)), \
                  patch.object(corrective_mod, "filter_relevant", filt), \
                  patch.object(memory, "get_memory_context", fetch_once):

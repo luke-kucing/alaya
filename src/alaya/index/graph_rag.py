@@ -201,32 +201,48 @@ def expand_with_bitemporal_graph(
     store = graph_store if graph_store is not None else get_graph_store(vault)
     _ensure_graph_populated(vault, store)
 
-    seed_paths = list(dict.fromkeys(r["path"] for r in results))
+    seed_paths = list(dict.fromkeys(r["path"] for r in results))[:2]
     seed_terms = [query] + [w for w in query.split() if len(w) >= 4] if query else None
     ppr_hits = store.ppr_search(
         seed_paths,
         seed_terms=seed_terms,
         max_chapter=max_chapter,
         as_of=as_of,
-        limit=max_expansion,
+        limit=max(max_expansion * 3, 15),
     )
     if not ppr_hits:
         return results
 
-    existing_paths = set(seed_paths)
-    top_ppr = max(h["score"] for h in ppr_hits) or 1.0
-    anchor_score = min(float(r.get("score", 0.0)) for r in results[:5]) * 0.75
+    ppr_by_path = {h["path"]: float(h["score"]) for h in ppr_hits}
+    top_ppr = max(ppr_by_path.values()) or 1.0
+    top_score = max(float(r.get("score", 0.0)) for r in results) or 1.0
+
+    # Re-rank existing candidates with HippoRAG-2 PPR boost so 1-2 hop graph
+    # neighbors connected to the top seeds rise ahead of unconnected decoys.
+    updated: list[dict] = []
+    existing_paths: set[str] = set()
+    for r in results:
+        existing_paths.add(r["path"])
+        item = dict(r)
+        ppr_val = ppr_by_path.get(r["path"], 0.0)
+        if ppr_val > 0.0:
+            norm_ppr = ppr_val / top_ppr
+            item["score"] = round(float(item.get("score", 0.0)) + top_score * 0.45 * norm_ppr, 4)
+            item["via_graph"] = True
+        updated.append(item)
 
     expanded: list[dict] = []
     for hit in ppr_hits:
         path = hit["path"]
         if path in existing_paths:
             continue
+        if len(expanded) >= max_expansion:
+            break
         text = _load_note_excerpt(vault, path)
         if not text:
             continue
         directory = path.split("/")[0] if "/" in path else ""
-        scaled_score = round(anchor_score * (hit["score"] / top_ppr), 4)
+        scaled_score = round(top_score * 0.85 * (float(hit["score"]) / top_ppr), 4)
         expanded.append({
             "path": path,
             "title": hit["title"],
@@ -237,4 +253,6 @@ def expand_with_bitemporal_graph(
             "via_graph": True,
         })
 
-    return results + expanded
+    combined = updated + expanded
+    combined.sort(key=lambda r: float(r.get("score", 0.0)), reverse=True)
+    return combined

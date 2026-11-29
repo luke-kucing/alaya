@@ -518,10 +518,13 @@ class SqliteGraphStore:
                 label_to_note[_norm_key(label)] = nid
                 label_to_note[_norm_key(Path(path).stem)] = nid
                 label_to_note[_norm_key(path)] = nid
+                label_to_note[_norm_key(str(Path(path).with_suffix("")))] = nid
 
         def resolve(nid: str) -> str:
             if nid.startswith("link:"):
                 return label_to_note.get(nid[5:], nid)
+            if nid.startswith("entity:"):
+                return label_to_note.get(nid[7:], nid)
             return nid
 
         visible_edges: list[tuple[str, str, str, str, float]] = []
@@ -563,7 +566,17 @@ class SqliteGraphStore:
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         nodes, edges = self._load_resolved_graph(max_chapter=max_chapter, as_of=as_of)
-        # Resolve flexible target input: path, title, entity name, or canonical id
+        # Resolve flexible target input: path, title, entity name, or canonical id.
+        # Prefer the canonical note: node when an entity/link shares a note's label/stem,
+        # matching _load_resolved_graph's edge canonicalization.
+        label_to_note: dict[str, str] = {}
+        for nid, info in nodes.items():
+            if info["kind"] == "note" and info["path"]:
+                label_to_note[_norm_key(info["label"])] = nid
+                label_to_note[_norm_key(Path(info["path"]).stem)] = nid
+                label_to_note[_norm_key(info["path"])] = nid
+                label_to_note[_norm_key(str(Path(info["path"]).with_suffix("")))] = nid
+
         start = node_id
         if start not in nodes:
             cand, _, _ = _normalize_node_ref(node_id)
@@ -571,10 +584,17 @@ class SqliteGraphStore:
                 start = cand
             else:
                 norm = _norm_key(node_id)
-                for nid, info in nodes.items():
-                    if _norm_key(info["label"]) == norm or (info["path"] and _norm_key(info["path"]) == norm):
-                        start = nid
-                        break
+                if norm in label_to_note:
+                    start = label_to_note[norm]
+                else:
+                    for nid, info in nodes.items():
+                        if _norm_key(info["label"]) == norm or (info["path"] and _norm_key(info["path"]) == norm):
+                            start = nid
+                            break
+        if start.startswith("entity:"):
+            start = label_to_note.get(start[7:], start)
+        elif start.startswith("link:"):
+            start = label_to_note.get(start[5:], start)
         if start not in nodes:
             return []
 

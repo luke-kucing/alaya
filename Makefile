@@ -1,4 +1,4 @@
-.PHONY: help install test test-unit test-integration eval lint serve publish
+.PHONY: help install test test-unit test-integration eval eval-graph-dream lint serve publish
 .DEFAULT_GOAL := help
 
 help:
@@ -31,6 +31,9 @@ $(LME_DATA):
 
 eval: $(LME_DATA) ## Retrieval eval on LongMemEval-S (opt-in; EVAL_ARGS="--per-type 5")
 	uv run python -m tests.eval.longmemeval.run $(EVAL_ARGS)
+
+eval-graph-dream: ## Eval Phase 3 (bi-temporal graph PPR) & Phase 4 (sleep-time dreaming)
+	uv run python -m tests.eval.graph_and_dream.run
 
 ##@ Development
 lint: ## Lint source and tests
