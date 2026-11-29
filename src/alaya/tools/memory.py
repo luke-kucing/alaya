@@ -80,6 +80,7 @@ def get_memory_context(
     since: str | None = None,
     include_expired: bool = False,
     include_superseded: bool = False,
+    max_chapter: int | None = None,
     max_chunks_per_note: int = 1,
     rerank: bool = False,
 ) -> list[dict] | None:
@@ -88,23 +89,34 @@ def get_memory_context(
     The one retrieval path behind ``memory_recall`` and any non-tool surface (#146):
     routed + corrective search, memory weighting, up to *max_chunks_per_note* chunks
     per note. ``k=None`` returns every hit. Returns None when there is no vector index.
+
+    When *max_chapter* is set, enforces reveal-safe temporal gating: notes whose
+    ``revealed_at_chapter``, ``source_chapter``, or ``valid_from_chapter`` exceed
+    *max_chapter*, or whose ``valid_to_chapter <= max_chapter``, are excluded.
     """
     from alaya.tools.search import _hybrid_search_available, _run_corrective_search
 
     if k is not None and k <= 0:
         raise ValueError("k must be positive")
+    if max_chapter is not None and max_chapter < 0:
+        raise ValueError("max_chapter must be non-negative")
     if max_chunks_per_note <= 0:
         raise ValueError("max_chunks_per_note must be positive")
     if not _hybrid_search_available(vault):
         return None
     # Recall is for agents, so agent memory is *included* unless narrowed.
+    # Fetch a wider candidate pool when temporal gating is active so future notes
+    # dropped by max_chapter do not crowd out valid past notes.
     pool = max(20 * max_chunks_per_note, k or 0)
+    fetch_limit = max(60 * max_chunks_per_note, (k or 0) * 4) if max_chapter is not None else pool
     results = _run_corrective_search(
-        query, vault, directory=scope or None, limit=pool, rerank=rerank,
+        query, vault, directory=scope or None, limit=fetch_limit, rerank=rerank,
         include_types=include_types or None, exclude_types=None, since=since or None,
         max_chunks_per_note=max_chunks_per_note,
     )
-    results = _weigh_memory(results, vault, include_expired, include_superseded)
+    results = _weigh_memory(
+        results, vault, include_expired, include_superseded, max_chapter=max_chapter,
+    )
     counts: dict[str, int] = {}
     selected: list[dict] = []
     for r in results:
@@ -124,6 +136,7 @@ def memory_recall(
     since: str | None = None,
     include_expired: bool = False,
     include_superseded: bool = False,
+    max_chapter: int | None = None,
     max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
     rerank: bool = False,
     backend=None,
@@ -138,7 +151,8 @@ def memory_recall(
     *rerank=True* for cross-encoder second-stage reranking (higher precision,
     extra latency). Agent memory past its ``ttl_days`` is dropped unless
     *include_expired*, and its score is weighted by its ``confidence``. Notes
-    with ``superseded_by`` set are dropped unless *include_superseded*.
+    with ``superseded_by`` set are dropped unless *include_superseded*. When
+    *max_chapter* is provided, notes beyond that chapter window are excluded.
     """
     from alaya.index.contextual import strip_context_prefix
 
@@ -150,7 +164,7 @@ def memory_recall(
     results = get_memory_context(
         query, vault, k=None, scope=scope, include_types=include_types, since=since,
         include_expired=include_expired, include_superseded=include_superseded,
-        max_chunks_per_note=max_chunks_per_note, rerank=rerank,
+        max_chapter=max_chapter, max_chunks_per_note=max_chunks_per_note, rerank=rerank,
     )
     if results is None:
         return _envelope(
@@ -228,14 +242,40 @@ def memory_recall(
     return _envelope(body, sources=len(note_order))
 
 
+def _chapter_int(meta: dict, key: str) -> int | None:
+    raw = meta.get(key)
+    if raw is None or raw == "" or str(raw).strip().lower() == "null":
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _visible_at_chapter(meta: dict, max_chapter: int) -> bool:
+    """True iff note's temporal frontmatter is visible at *max_chapter* (zero look-ahead)."""
+    for gate_key in ("revealed_at_chapter", "source_chapter", "valid_from_chapter"):
+        val = _chapter_int(meta, gate_key)
+        if val is not None and val > max_chapter:
+            return False
+    valid_to = _chapter_int(meta, "valid_to_chapter")
+    if valid_to is not None and valid_to <= max_chapter:
+        return False
+    return True
+
+
 def _memory_weight(
-    path: Path, now: datetime, include_expired: bool, include_superseded: bool = False,
+    path: Path,
+    now: datetime,
+    include_expired: bool,
+    include_superseded: bool = False,
+    max_chapter: int | None = None,
 ) -> tuple[float | None, str]:
     """Score multiplier for a hit, and what superseded it ("" if nothing).
 
     The multiplier is its confidence if it is agent memory, else 1; None when
-    it is agent memory past ``updated + ttl_days``, or superseded and
-    *include_superseded* is off.
+    it is agent memory past ``updated + ttl_days``, superseded and
+    *include_superseded* is off, or outside the *max_chapter* visibility window.
     """
     from alaya.cache import _parse_frontmatter
 
@@ -243,8 +283,16 @@ def _memory_weight(
         meta = _parse_frontmatter(path.read_text())
     except OSError:
         return 1.0, ""
+    if max_chapter is not None and not _visible_at_chapter(meta, max_chapter):
+        return None, ""
     superseded_by = meta.get("superseded_by", "")
-    return _weight(meta, now, include_expired, superseded_by and not include_superseded), superseded_by
+    # When temporal gating is active and a note carries an explicit valid_to_chapter
+    # window, that window governs whether supersession has happened yet at max_chapter.
+    has_temporal_end = max_chapter is not None and _chapter_int(meta, "valid_to_chapter") is not None
+    drop_superseded = bool(superseded_by) and not include_superseded and not has_temporal_end
+    return _weight(meta, now, include_expired, drop_superseded), (
+        "" if has_temporal_end else superseded_by
+    )
 
 
 def _weight(meta: dict, now: datetime, include_expired: bool, dropped: bool) -> float | None:
@@ -277,16 +325,26 @@ def _confidence(meta: dict) -> float | None:
 
 
 def _weigh_memory(
-    results: list[dict], vault: Path, include_expired: bool, include_superseded: bool = False,
+    results: list[dict],
+    vault: Path,
+    include_expired: bool,
+    include_superseded: bool = False,
+    max_chapter: int | None = None,
 ) -> list[dict]:
-    """Drop expired or superseded memory and weight the rest by confidence."""
+    """Drop expired, superseded, or future-chapter memory and weight by confidence."""
     now = datetime.now(UTC)
     seen: dict[str, tuple[float | None, str]] = {}
     out = []
     for r in results:
         if r["path"] not in seen:
             # nosemgrep: semgrep.alaya-path-traversal -- r["path"] comes from the vault index, not the caller
-            seen[r["path"]] = _memory_weight(vault / r["path"], now, include_expired, include_superseded)
+            seen[r["path"]] = _memory_weight(
+                vault / r["path"],
+                now,
+                include_expired,
+                include_superseded,
+                max_chapter=max_chapter,
+            )
         w, superseded_by = seen[r["path"]]
         if w is None:
             continue
@@ -674,8 +732,20 @@ async def _memory_context_http(request, vault: Path):
         k = 0
     if not query or not 1 <= k <= _MAX_CONTEXT_K:
         return JSONResponse({"error": f"need q and an integer k in 1..{_MAX_CONTEXT_K}"}, status_code=400)
+    raw_mc = request.query_params.get("max_chapter")
+    max_chapter: int | None = None
+    if raw_mc is not None and raw_mc != "":
+        try:
+            max_chapter = int(raw_mc)
+        except ValueError:
+            return JSONResponse({"error": "max_chapter must be a non-negative integer"}, status_code=400)
+        if max_chapter < 0:
+            return JSONResponse({"error": "max_chapter must be a non-negative integer"}, status_code=400)
 
-    results = await run_in_threadpool(get_memory_context, query, vault, k)
+    if max_chapter is not None:
+        results = await run_in_threadpool(get_memory_context, query, vault, k, max_chapter=max_chapter)
+    else:
+        results = await run_in_threadpool(get_memory_context, query, vault, k)
     if results is None:
         return JSONResponse({"error": "no vector index; call vault_health"}, status_code=503)
     rows = []
@@ -703,6 +773,7 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         since: str = "",
         include_expired: bool = False,
         include_superseded: bool = False,
+        max_chapter: int | None = None,
         max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
         rerank: bool = False,
     ) -> str:
@@ -717,15 +788,17 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         or to notes modified on or after since (YYYY-MM-DD). Agent memory past
         its ttl_days is left out unless include_expired; low-confidence memory
         ranks lower. Notes replaced via memory_supersede are left out unless
-        include_superseded. The response ends with a token_count comment.
+        include_superseded. Pass max_chapter to enforce reveal-safe temporal
+        gating (drops notes beyond that chapter). The response ends with a
+        token_count comment.
         """
         try:
             return memory_recall(
                 query, vault, budget_tokens=budget_tokens, scope=scope or None,
                 include_types=include_types or None, since=since or None,
                 include_expired=include_expired, include_superseded=include_superseded,
-                max_chunks_per_note=max_chunks_per_note, rerank=rerank,
-                backend=backend, cache=cache,
+                max_chapter=max_chapter, max_chunks_per_note=max_chunks_per_note,
+                rerank=rerank, backend=backend, cache=cache,
             )
         except ValueError as e:
             return error(INVALID_ARGUMENT, str(e))

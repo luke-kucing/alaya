@@ -56,3 +56,13 @@ def test_no_index_503(client, monkeypatch) -> None:
     monkeypatch.delenv("ALAYA_HTTP_TOKEN", raising=False)
     with patch.object(memory, "get_memory_context", return_value=None):
         assert _get(client, {"q": "x"}).status_code == 503
+
+
+def test_max_chapter_passed_and_validated(client, monkeypatch) -> None:
+    monkeypatch.delenv("ALAYA_HTTP_TOKEN", raising=False)
+    with patch.object(memory, "get_memory_context", return_value=ROWS) as mock:
+        resp = _get(client, {"q": "shen mo", "k": "2", "max_chapter": "80"})
+    assert resp.status_code == 200
+    assert mock.call_args.kwargs["max_chapter"] == 80
+    assert _get(client, {"q": "shen mo", "max_chapter": "-1"}).status_code == 400
+    assert _get(client, {"q": "shen mo", "max_chapter": "abc"}).status_code == 400
