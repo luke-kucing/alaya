@@ -34,7 +34,7 @@ mcp = FastMCP(
 
 # Explicit registration: server -> tools (one direction only).
 # vault is resolved once here and closed over in each tool wrapper.
-from alaya.tools import read, write, inbox, search, structure, edit, tasks, external, ingest, stats, graph, capture, enrich, memory  # noqa: E402
+from alaya.tools import read, write, inbox, search, structure, edit, tasks, external, ingest, stats, graph, capture, enrich, memory, consolidate  # noqa: E402
 
 def _register_all(vault: Path, backend=None, cache=None) -> None:
     # Tools that accept a backend parameter
@@ -46,6 +46,7 @@ def _register_all(vault: Path, backend=None, cache=None) -> None:
     capture._register(mcp, vault, backend=backend)
     external._register(mcp, vault, backend=backend)
     memory._register(mcp, vault, backend=backend, cache=cache)
+    consolidate._register(mcp, vault, backend=backend, cache=cache)
 
     # Tools that don't need backend
     write._register(mcp, vault)
@@ -136,11 +137,14 @@ def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> N
     """
     from alaya.events import NoteEvent, EventType, on_note_change
     from alaya.index.store import get_store, upsert_note, delete_note_from_index, update_metadata
+    from alaya.index.graph_store import get_graph_store, index_note_to_graph
     from alaya.index.embedder import chunk_note, embed_chunks
+    from alaya.index.late_chunking import supports_late_chunking
     from alaya.index import health
     from typing import Never
 
     store = get_store(vault)
+    graph_store = get_graph_store(vault)
 
     def _unreachable(x: object) -> Never:
         raise AssertionError(f"Unhandled EventType: {x!r}")
@@ -151,8 +155,12 @@ def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> N
                 case EventType.CREATED | EventType.MODIFIED:
                     content = (vault / event.path).read_text()
                     chunks = chunk_note(event.path, content)
-                    embeddings = embed_chunks(chunks)
+                    embeddings = embed_chunks(chunks, full_text=content) if supports_late_chunking() else embed_chunks(chunks)
                     upsert_note(event.path, chunks, embeddings, store)
+                    try:
+                        index_note_to_graph(event.path, content, graph_store)
+                    except Exception as ge:
+                        logger.debug("Graph update skipped for %s: %s", event.path, ge)
                     if watcher_handler:
                         watcher_handler.mark_indexed(event.path)
                     if cache:
@@ -161,6 +169,10 @@ def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> N
                     logger.debug("Index updated for %s (%s)", event.path, event.event_type)
                 case EventType.DELETED:
                     delete_note_from_index(event.path, store)
+                    try:
+                        graph_store.delete_note(event.path)
+                    except Exception as ge:
+                        logger.debug("Graph delete skipped for %s: %s", event.path, ge)
                     if watcher_handler:
                         watcher_handler.mark_indexed(event.path)
                     if cache:

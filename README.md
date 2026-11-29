@@ -326,6 +326,9 @@ compacted, and a way to rebuild working memory from a fresh context.
 | `memory_resume` | Return the latest checkpoint plus its 1-hop linked notes, budgeted — the handoff document a fresh iteration starts from |
 | `memory_stale` | List agent memory needing upkeep, grouped: expired (past `ttl_days`), low confidence, near-duplicates (by embedding), orphans (no links in or out). Paths only, token-capped |
 | `memory_supersede` | Mark an old note replaced by a new one (`superseded_by` / `supersedes` wikilinks in frontmatter) instead of overwriting it; recall then skips the old note unless `include_superseded=True` |
+| `memory_consolidation_queue` | List unconsolidated notes under a token budget for host-agent distillation into facts, preferences, and graph relations |
+| `memory_commit_consolidation` | Write provenance-linked fact/preference cards under `memory/`, persist bi-temporal graph relations, apply supersessions, and stamp `consolidated_at` |
+| `memory_dream` | Run autonomous sleep-time vault consolidation via `ALAYA_LLM_URL` (e.g. local Inkling 2 Mini / Ollama / oMLX / vLLM) |
 
 Every response ends with a `<!-- token_count: N -->` comment so a caller can do
 its own budget accounting. Entities passed to `memory_checkpoint` are written as
@@ -572,9 +575,19 @@ Directory names are configurable via `alaya.toml` (see Configuration below). Not
 |---|---|---|
 | `ALAYA_VAULT_DIR` | Yes | Path to your vault (e.g. `~/notes`) |
 | `ZK_NOTEBOOK_DIR` | Compat | Backward-compatible alias for `ALAYA_VAULT_DIR` |
-| `ALAYA_EMBEDDING_MODEL` | No | Embedding model key (`nomic-v1.5`, `nomic-v1.5-q4`, `embeddinggemma-300m`, `granite-small-r2`, `potion-retrieval-32m`, `jina-v3`; default: `nomic-v1.5`) |
+| `ALAYA_EMBEDDING_MODEL` | No | Embedding model key (`nomic-v1.5`, `nomic-v1.5-q4`, `qwen3-0.6b`, `qwen3-0.6b-q`, `embeddinggemma-300m`, `arctic-m-long`, `granite-small-r2`, `potion-retrieval-32m`, `jina-v3`; default: `nomic-v1.5`) |
+| `ALAYA_INDEX_BACKEND` | No | Vector store backend (`lancedb` default, or optional embedded `qdrant` local mode) |
+| `ALAYA_GRAPH_BACKEND` | No | Bi-temporal knowledge graph backend (`sqlite` default) |
+| `ALAYA_SPARSE_MODEL` | No | Optional ONNX learned-sparse encoder for tri-modal retrieval (`minicoil`, `splade`, `opensearch-v3`, `bm42`) |
 | `ALAYA_HYBRID_WEIGHT` | No | Vector weight in `(0, 1)` for linear-combination hybrid fusion, or `rrf` to force Reciprocal Rank Fusion (default: model-specific — `0.7` for `embeddinggemma-300m`, RRF otherwise) |
-| `ALAYA_RERANKER_MODEL` | No | Cross-encoder model for `rerank=True` (default: `jinaai/jina-reranker-v1-turbo-en` via ONNX) |
+| `ALAYA_RERANKER_MODEL` | No | Reranker model or alias for `rerank=True` (`jina-v1-turbo`, `jina-v2`, `bge-v2-m3-int8`, `lateon`, `colbert-small`, `jina-colbert-v2`; default: `jinaai/jina-reranker-v1-turbo-en`) |
+| `ALAYA_RERANKER_URL` | No | Optional HTTP `/rerank` endpoint (Jina Reranker v3.5, vLLM, oMLX, Cohere, TEI) |
+| `ALAYA_RERANKER_API_KEY` | No | Bearer token for `ALAYA_RERANKER_URL`, if required |
+| `ALAYA_LATE_CHUNKING` | No | Override token-level late chunking (`1`/`true` to force ONNX late chunking, `0`/`false` to disable) |
+| `ALAYA_LLM_URL` | No | Optional OpenAI-compatible chat completions base URL for autonomous `memory_dream` (e.g. local Inkling 2 Mini via Ollama/oMLX/llama.cpp) |
+| `ALAYA_LLM_MODEL` | No | Model id for `ALAYA_LLM_URL` (default: `inkling-2-mini`) |
+| `ALAYA_LLM_API_KEY` | No | Bearer token for `ALAYA_LLM_URL`, if required |
+| `ALAYA_LLM_MAX_CONTEXT_TOKENS` | No | Prompt context budget per `memory_dream` batch (default: `64000`; raise up to `500000+` for 1M-context models like Inkling 2 Mini) |
 | `ALAYA_EMBEDDING_URL` | No | OpenAI-compatible embeddings base URL, e.g. `http://mac.local:8000/v1` |
 | `ALAYA_EMBEDDING_REMOTE_MODEL` | No | Model id served at `ALAYA_EMBEDDING_URL` (default: the registry entry's HuggingFace name) |
 | `ALAYA_EMBEDDING_API_KEY` | No | Bearer token for `ALAYA_EMBEDDING_URL`, if it needs one |

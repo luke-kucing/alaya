@@ -43,6 +43,9 @@ BUILTIN_PROFILES: dict[str, list[str] | str] = {
     # supersede or delete it, and leave a report checkpoint.
     "gardener": [
         "memory_stale",
+        "memory_consolidation_queue",
+        "memory_commit_consolidation",
+        "memory_dream",
         "get_note",
         "memory_supersede",
         "memory_checkpoint",
