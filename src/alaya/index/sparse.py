@@ -9,6 +9,7 @@ learned sparse) with zero external server.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
@@ -200,11 +201,11 @@ class SparseIndex:
         with self._lock:
             conn = self._connect()
             try:
-                term_ids = list(query_vec.keys())
-                placeholders = ",".join("?" for _ in term_ids)
+                term_ids = [int(t) for t in query_vec.keys()]
                 postings = conn.execute(
-                    f"SELECT term_id, chunk_id, weight FROM sparse_postings WHERE term_id IN ({placeholders})",
-                    term_ids,
+                    "SELECT term_id, chunk_id, weight FROM sparse_postings "
+                    "WHERE term_id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(term_ids),),
                 ).fetchall()
                 if not postings:
                     return []
@@ -214,13 +215,10 @@ class SparseIndex:
                     scores[chunk_id] = scores.get(chunk_id, 0.0) + query_vec[term_id] * doc_w
 
                 ranked_ids = sorted(scores, key=lambda cid: scores[cid], reverse=True)[: max(limit * 3, 120)]
-                id_placeholders = ",".join("?" for _ in ranked_ids)
                 rows = conn.execute(
-                    f"""
-                    SELECT id, path, chunk_index, title, directory, tags, modified_date, note_type, text
-                    FROM sparse_chunks WHERE id IN ({id_placeholders})
-                    """,
-                    ranked_ids,
+                    "SELECT id, path, chunk_index, title, directory, tags, modified_date, note_type, text "
+                    "FROM sparse_chunks WHERE id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(ranked_ids),),
                 ).fetchall()
             finally:
                 conn.close()
