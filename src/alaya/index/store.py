@@ -179,6 +179,90 @@ class VaultStore:
             logger.debug("FTS index creation failed (will use vector-only): %s", e)
             return False
 
+    @property
+    def sparse_index(self):
+        """Lazy embedded SQLite inverted index for optional learned-sparse retrieval."""
+        if not hasattr(self, "_sparse_index") or self._sparse_index is None:
+            from alaya.index.sparse import SparseIndex
+
+            self._sparse_index = SparseIndex(self.db_path.parent / "sparse.db")
+        return self._sparse_index
+
+    # --- VectorStore protocol methods (delegate to module functions) ---
+
+    def upsert_note(self, path: str, chunks: list, embeddings: list[np.ndarray]) -> None:
+        upsert_note(path, chunks, embeddings, self)
+
+    def delete_note(self, path: str) -> None:
+        delete_note_from_index(path, self)
+
+    def hybrid_search(
+        self,
+        query: str,
+        query_embedding: np.ndarray,
+        *,
+        directory: str | None = None,
+        tags: list[str] | None = None,
+        since: str | None = None,
+        limit: int = 10,
+        rerank: bool = False,
+        include_types: list[str] | None = None,
+        exclude_types: list[str] | None = None,
+        vector_weight: float | str | None = None,
+        max_chunks_per_note: int = 1,
+    ) -> list[dict]:
+        return hybrid_search(
+            query,
+            query_embedding,
+            self,
+            directory=directory,
+            tags=tags,
+            since=since,
+            limit=limit,
+            rerank=rerank,
+            include_types=include_types,
+            exclude_types=exclude_types,
+            vector_weight=vector_weight,
+            max_chunks_per_note=max_chunks_per_note,
+        )
+
+    def vector_search(self, query_embedding: np.ndarray, limit: int = 10) -> list[dict]:
+        return vector_search(query_embedding, self, limit=limit)
+
+    def keyword_search(
+        self,
+        query: str,
+        *,
+        directory: str | None = None,
+        tags: list[str] | None = None,
+        since: str | None = None,
+        limit: int = 10,
+        include_types: list[str] | None = None,
+        exclude_types: list[str] | None = None,
+        max_chunks_per_note: int = 1,
+    ) -> list[dict]:
+        return keyword_search(
+            query,
+            self,
+            directory=directory,
+            tags=tags,
+            since=since,
+            limit=limit,
+            include_types=include_types,
+            exclude_types=exclude_types,
+            max_chunks_per_note=max_chunks_per_note,
+        )
+
+    def get_indexed_paths(self) -> set[str]:
+        """Return all distinct note paths currently stored in the LanceDB table."""
+        try:
+            table = self._get_table()
+            if table.count_rows() == 0:
+                return set()
+            return set(table.to_arrow().column("path").to_pylist())
+        except _STORE_ERRORS:
+            return set()
+
 
 def get_index_model(store: VaultStore) -> str | None:
     """Return the embedding model name stored in the index, or None if index is empty/old schema."""
@@ -201,7 +285,13 @@ def upsert_note(
     store: VaultStore,
 ) -> None:
     """Replace all chunks for `path` with the new chunks + embeddings."""
+    if not isinstance(store, VaultStore):
+        store.upsert_note(path, chunks, embeddings)
+        return
+
     from alaya.index.models import get_active_model
+    from alaya.index.sparse import get_sparse_encoder
+
     active_model = get_active_model().key
 
     table = store._get_table()
@@ -211,7 +301,10 @@ def upsert_note(
     except _STORE_ERRORS as e:
         logger.warning("Failed to delete existing chunks for %s before upsert: %s", path, e)
 
+    sparse_encoder = get_sparse_encoder()
     if not chunks:
+        if sparse_encoder is not None:
+            store.sparse_index.delete_note(path)
         return
 
     # Check if the table has the embedding_model column (absent on old schemas)
@@ -239,14 +332,31 @@ def upsert_note(
 
     table.add(rows)
 
+    if sparse_encoder is not None:
+        try:
+            sparse_vecs = sparse_encoder.encode_documents([c.text for c in chunks])
+            store.sparse_index.upsert_note(path, chunks, sparse_vecs)
+        except Exception as e:
+            logger.warning("Failed to update sparse index for %s: %s", path, e)
+
 
 def delete_note_from_index(path: str, store: VaultStore) -> None:
     """Remove all chunks for `path` from the index."""
+    if not isinstance(store, VaultStore):
+        store.delete_note(path)
+        return
     try:
         table = store._get_table()
         table.delete(f"path = '{_sq(path)}'")
     except _STORE_ERRORS as e:
         logger.warning("Failed to delete %s from index: %s", path, e)
+    from alaya.index.sparse import resolve_sparse_model
+
+    if resolve_sparse_model() is not None:
+        try:
+            store.sparse_index.delete_note(path)
+        except Exception as e:
+            logger.debug("Failed to delete %s from sparse index: %s", path, e)
 
 
 def update_metadata(
@@ -473,6 +583,21 @@ def hybrid_search(
     for higher precision (adds latency).
     Returns list of {path, title, directory, score, chunk_index, text}.
     """
+    if not isinstance(store, VaultStore):
+        return store.hybrid_search(
+            query,
+            query_embedding,
+            directory=directory,
+            tags=tags,
+            since=since,
+            limit=limit,
+            rerank=rerank,
+            include_types=include_types,
+            exclude_types=exclude_types,
+            vector_weight=vector_weight,
+            max_chunks_per_note=max_chunks_per_note,
+        )
+
     if store.count() == 0:
         return []
 
@@ -487,6 +612,26 @@ def hybrid_search(
         candidate_limit = max(limit * 4, 80)
         dedup_limit = candidate_limit
 
+    # Optional learned-sparse fusion (tri-modal: dense + BM25 + miniCOIL/SPLADE)
+    from alaya.index.sparse import fuse_rrf, get_sparse_encoder
+
+    sparse_encoder = get_sparse_encoder()
+    sparse_hits: list[dict] = []
+    if sparse_encoder is not None and query.strip():
+        try:
+            q_sparse = sparse_encoder.encode_query(query)
+            sparse_hits = store.sparse_index.search(
+                q_sparse,
+                directory=directory,
+                tags=tags,
+                since=since,
+                include_types=include_types,
+                exclude_types=exclude_types,
+                limit=candidate_limit,
+            )
+        except Exception as e:
+            logger.debug("Sparse search skipped: %s", e)
+
     # Try native hybrid search (vector + FTS)
     results: list[dict] = []
     if store.ensure_fts_index():
@@ -495,6 +640,8 @@ def hybrid_search(
                 query, query_embedding, store, where, candidate_limit,
                 vector_weight=_resolve_hybrid_weight(vector_weight),
             )
+            if sparse_hits:
+                raw = fuse_rrf(raw, sparse_hits)
             results = _dedup_by_path(raw, dedup_limit, max_chunks_per_note=max_chunks_per_note)
         except _STORE_ERRORS as e:
             logger.debug("Native hybrid search failed, falling back to vector-only: %s", e)
@@ -506,6 +653,9 @@ def hybrid_search(
                 query_embedding, store, where, candidate_limit, dedup_limit,
                 max_chunks_per_note=max_chunks_per_note,
             )
+            if sparse_hits and results:
+                fused = fuse_rrf(results, sparse_hits)
+                results = _dedup_by_path(fused, dedup_limit, max_chunks_per_note=max_chunks_per_note)
         except _STORE_ERRORS as e:
             logger.warning("hybrid_search failed for query %r: %s", query, e)
             return []
@@ -684,13 +834,37 @@ def _cross_encoder_rerank(
         return results[:limit]
 
 
-_store_cache: dict[Path, VaultStore] = {}
+_store_cache: dict[Path, Any] = {}
 _store_lock = threading.Lock()
+_store_backends: dict[str, Any] = {}
 
 
-def get_store(vault: Path, data_dir: Path | None = None) -> VaultStore:
-    """Return the VaultStore for a given vault root, creating it once per process.
+def register_store_backend(name: str, factory: Any) -> None:
+    """Register a custom ``VectorStore`` factory callable ``(db_path: Path) -> VectorStore``."""
+    _store_backends[name.strip().lower()] = factory
 
+
+def _create_store(vectors_path: Path) -> Any:
+    backend = os.environ.get("ALAYA_INDEX_BACKEND", "lancedb").strip().lower() or "lancedb"
+    if backend in _store_backends:
+        return _store_backends[backend](vectors_path)
+    if backend == "lancedb":
+        return VaultStore(db_path=vectors_path)
+    if backend == "qdrant":
+        from alaya.index.qdrant_store import QdrantLocalStore
+
+        return QdrantLocalStore(db_path=vectors_path.parent / "qdrant")
+    raise ValueError(
+        f"Unknown ALAYA_INDEX_BACKEND={backend!r}. Available: lancedb, qdrant"
+        + (f", {', '.join(sorted(_store_backends))}" if _store_backends else "")
+    )
+
+
+def get_store(vault: Path, data_dir: Path | None = None) -> Any:
+    """Return the active VectorStore for a given vault root, creating it once per process.
+
+    Selects the backend from ``ALAYA_INDEX_BACKEND`` (default: ``lancedb``;
+    optional: ``qdrant`` or any backend registered via ``register_store_backend``).
     data_dir overrides the default vectors path. When None, falls back to
     .zk/vectors for backward compatibility.
 
@@ -703,7 +877,7 @@ def get_store(vault: Path, data_dir: Path | None = None) -> VaultStore:
     with _store_lock:
         if resolved not in _store_cache:
             vectors_path = data_dir if data_dir else resolved / ".zk" / "vectors"
-            _store_cache[resolved] = VaultStore(db_path=vectors_path)
+            _store_cache[resolved] = _create_store(vectors_path)
         return _store_cache[resolved]
 
 
