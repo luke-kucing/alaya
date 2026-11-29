@@ -45,6 +45,7 @@ class TestClassifyQuery:
         assert result.strategy == QueryStrategy.TEMPORAL
         expected = (date.today() - timedelta(days=7)).isoformat()
         assert result.since == expected
+        assert result.since_explicit is False
 
     def test_recently_returns_temporal(self):
         result = classify_query("recently modified notes")
@@ -56,6 +57,7 @@ class TestClassifyQuery:
         result = classify_query("kubernetes since 2026-01-15")
         assert result.strategy == QueryStrategy.TEMPORAL
         assert result.since == "2026-01-15"
+        assert result.since_explicit is True
         assert "since" not in result.query.lower() or "2026" not in result.query
 
     def test_this_month_returns_temporal(self):

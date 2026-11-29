@@ -93,10 +93,18 @@ def _run_routed_search(
         )
 
     results = run(effective_since)
-    if not results and routed.since and not since:
-        # The inferred window ("last month") is relative to today; an empty window
-        # shouldn't mean no answer when the notes are just older.
-        results = run(None)
+    inferred_temporal = bool(routed.since and not since and not routed.since_explicit)
+    if inferred_temporal and len(results) < limit:
+        # Inferred relative windows ("last week", "recently") are relative to today;
+        # prioritize recent hits without hiding older notes when the window is sparse.
+        seen_keys = {(r["path"], r.get("chunk_index", 0)) for r in results}
+        for hit in run(None):
+            key = (hit["path"], hit.get("chunk_index", 0))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                results.append(hit)
+                if len(results) >= limit:
+                    break
     return results
 
 

@@ -292,7 +292,9 @@ def decided_context(
     hits = fetch(query, vault, **kw)
     if not hits:
         return hits
-    scored = _cross_encoder_rerank(query, [dict(h) for h in hits], len(hits))
+    mc = kw.get("max_chunks_per_note", 1)
+    rerank_kw = {"max_chunks_per_note": mc} if mc > 1 else {}
+    scored = _cross_encoder_rerank(query, [dict(h) for h in hits], len(hits), **rerank_kw)
     if not scored:
         return []
     if relative_margin is not None:
@@ -374,6 +376,7 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
             decide = opts.pop("decide", None)
             decide_rel = opts.pop("decide_rel", None)
             max_chunks_per_note = opts.pop("max_chunks_per_note", None)
+            rerank = opts.pop("rerank", None)
             filt = relevant if threshold is None else partial(relevant, threshold=threshold)
             fetch = memory.get_memory_context if baseline is None else partial(baseline_context, baseline)
 
@@ -384,7 +387,12 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
 
                         t_ce = time.perf_counter()
                         hits = _fetch(q, v, **kw)
-                        scored = _cross_encoder_rerank(q, [dict(h) for h in hits], len(hits)) if hits else hits
+                        mc = kw.get("max_chunks_per_note", 1)
+                        rerank_kw = {"max_chunks_per_note": mc} if mc > 1 else {}
+                        scored = (
+                            _cross_encoder_rerank(q, [dict(h) for h in hits], len(hits), **rerank_kw)
+                            if hits else hits
+                        )
                         decide_cache["ms"] = (time.perf_counter() - t_ce) * 1000
                         decide_cache["scored"] = scored
                     scored = decide_cache["scored"]
@@ -412,7 +420,11 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
                 seen["hits"] = hits
                 return hits
 
-            recall_kw = {"max_chunks_per_note": max_chunks_per_note} if max_chunks_per_note is not None else {}
+            recall_kw: dict = {}
+            if max_chunks_per_note is not None:
+                recall_kw["max_chunks_per_note"] = max_chunks_per_note
+            if rerank is not None:
+                recall_kw["rerank"] = rerank
             with patch.object(search, "_run_corrective_search", partial(corrective, **opts)), \
                  patch.object(corrective_mod, "filter_relevant", filt), \
                  patch.object(memory, "get_memory_context", fetch_once):

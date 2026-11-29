@@ -14,7 +14,7 @@ on:
         default: ""
       variants:
         description: "Variants (base,c1,c2,rrf,lcr-0.7,lcr-0.8,lcr-0.9,rerank,decide-rel-2,decide-rel-4,decide-0.1,hyde,bm25,dense)"
-        default: "base,c1,lcr-0.8,rerank,bm25,dense"
+        default: "base,c1,rrf,rerank,decide-rel-2,bm25,dense"
       budgets:
         description: "Token budgets"
         default: "1000,2000,4000"

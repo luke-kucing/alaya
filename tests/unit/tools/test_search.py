@@ -118,3 +118,48 @@ class TestBuildFilterTypes:
 
         where = _build_filter(None, None, None, exclude_types=["a'b"])
         assert "a''b" in where
+
+
+class TestTemporalBackfill:
+    def test_inferred_relative_temporal_backfills_when_sparse(self, vault: Path) -> None:
+        from unittest.mock import MagicMock, patch
+        import numpy as np
+        from alaya.tools.search import _run_routed_search
+
+        calls = []
+
+        def fake_hybrid(query, emb, store, **kw):
+            calls.append(kw["since"])
+            if kw["since"] is not None:
+                return [{"path": "daily/recent.md", "chunk_index": 0, "score": 0.9, "text": "r"}]
+            return [
+                {"path": "daily/recent.md", "chunk_index": 0, "score": 0.9, "text": "r"},
+                {"path": "projects/older.md", "chunk_index": 0, "score": 0.8, "text": "o"},
+            ]
+
+        with patch("alaya.index.embedder.embed_query", return_value=np.zeros(4)), \
+             patch("alaya.index.store.get_store", return_value=MagicMock()), \
+             patch("alaya.index.store.hybrid_search", side_effect=fake_hybrid):
+            out = _run_routed_search("what did I buy last week?", vault, limit=5)
+
+        assert len(calls) == 2 and calls[0] is not None and calls[1] is None
+        assert [r["path"] for r in out] == ["daily/recent.md", "projects/older.md"]
+
+    def test_explicit_since_does_not_backfill(self, vault: Path) -> None:
+        from unittest.mock import MagicMock, patch
+        import numpy as np
+        from alaya.tools.search import _run_routed_search
+
+        calls = []
+
+        def fake_hybrid(query, emb, store, **kw):
+            calls.append(kw["since"])
+            return [{"path": "daily/recent.md", "chunk_index": 0, "score": 0.9, "text": "r"}]
+
+        with patch("alaya.index.embedder.embed_query", return_value=np.zeros(4)), \
+             patch("alaya.index.store.get_store", return_value=MagicMock()), \
+             patch("alaya.index.store.hybrid_search", side_effect=fake_hybrid):
+            out = _run_routed_search("kubernetes since 2026-01-15", vault, limit=5)
+
+        assert calls == ["2026-01-15"]
+        assert [r["path"] for r in out] == ["daily/recent.md"]

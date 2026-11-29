@@ -416,6 +416,30 @@ class TestCrossEncoderRerank:
         assert [r["text"] for r in out] == ["best", "mid", "worst"]
         assert out[0]["_logit"] == -8.5
 
+    def test_multi_chunk_rerank_applies_rank_penalty_diversity(self, monkeypatch):
+        from alaya.index import store
+
+        class FakeModel:
+            def predict(self, pairs):
+                # a.md has 3 top-logit chunks, b/c/d have lower logits
+                return [5.0, 4.5, 4.0, 2.0, 1.5, 1.0]
+
+        monkeypatch.setattr(store, "_get_cross_encoder", lambda: FakeModel())
+        results = [
+            {"path": "a.md", "chunk_index": 0, "text": "a0"},
+            {"path": "a.md", "chunk_index": 1, "text": "a1"},
+            {"path": "a.md", "chunk_index": 2, "text": "a2"},
+            {"path": "b.md", "chunk_index": 0, "text": "b0"},
+            {"path": "c.md", "chunk_index": 0, "text": "c0"},
+            {"path": "d.md", "chunk_index": 0, "text": "d0"},
+        ]
+        out = store._cross_encoder_rerank("q", results, limit=6, max_chunks_per_note=3, rank_penalty=2)
+        # Top 3 distinct notes lead before a.md's 2nd chunk interleaves.
+        assert [(r["path"], r["chunk_index"]) for r in out[:4]] == [
+            ("a.md", 0), ("b.md", 0), ("c.md", 0), ("a.md", 1),
+        ]
+        assert out[0]["_logit"] == 5.0
+
 
 class TestRetrievalContracts:
     """Unmocked LanceDB contract tests for scoring, metrics, and deduplication."""

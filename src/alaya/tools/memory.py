@@ -81,6 +81,7 @@ def get_memory_context(
     include_expired: bool = False,
     include_superseded: bool = False,
     max_chunks_per_note: int = 1,
+    rerank: bool = False,
 ) -> list[dict] | None:
     """Top-*k* chunks for *query* as dicts (path, title, score, text, superseded_by?).
 
@@ -99,7 +100,7 @@ def get_memory_context(
     # Recall is for agents, so agent memory is *included* unless narrowed.
     pool = max(20 * max_chunks_per_note, k or 0)
     results = _run_corrective_search(
-        query, vault, directory=scope or None, limit=pool,
+        query, vault, directory=scope or None, limit=pool, rerank=rerank,
         include_types=include_types or None, exclude_types=None, since=since or None,
         max_chunks_per_note=max_chunks_per_note,
     )
@@ -124,6 +125,7 @@ def memory_recall(
     include_expired: bool = False,
     include_superseded: bool = False,
     max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
+    rerank: bool = False,
     backend=None,
     cache=None,
 ) -> str:
@@ -132,10 +134,11 @@ def memory_recall(
     Runs the same routed + corrective search pipeline as ``search_notes`` and
     returns the matching chunk text, so the caller does not need a follow-up
     ``get_note`` per hit. Up to *max_chunks_per_note* matching chunks from the
-    same note are grouped under a single heading in document order. Agent memory
-    past its ``ttl_days`` is dropped unless *include_expired*, and its score is
-    weighted by its ``confidence``. Notes with ``superseded_by`` set are dropped
-    unless *include_superseded*.
+    same note are grouped under a single heading in document order. Set
+    *rerank=True* for cross-encoder second-stage reranking (higher precision,
+    extra latency). Agent memory past its ``ttl_days`` is dropped unless
+    *include_expired*, and its score is weighted by its ``confidence``. Notes
+    with ``superseded_by`` set are dropped unless *include_superseded*.
     """
     from alaya.index.contextual import strip_context_prefix
 
@@ -147,7 +150,7 @@ def memory_recall(
     results = get_memory_context(
         query, vault, k=None, scope=scope, include_types=include_types, since=since,
         include_expired=include_expired, include_superseded=include_superseded,
-        max_chunks_per_note=max_chunks_per_note,
+        max_chunks_per_note=max_chunks_per_note, rerank=rerank,
     )
     if results is None:
         return _envelope(
@@ -701,16 +704,18 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         include_expired: bool = False,
         include_superseded: bool = False,
         max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
+        rerank: bool = False,
     ) -> str:
         """Retrieve vault context for a query, trimmed to a token budget.
 
         One call instead of search-then-read-each-hit: returns the matching
         chunk text directly, never exceeding budget_tokens. Up to
         max_chunks_per_note matching chunks from the same note are grouped
-        under one heading in document order. Restrict to a directory with
-        scope, to specific frontmatter types with include_types, or to notes
-        modified on or after since (YYYY-MM-DD). Agent memory past its
-        ttl_days is left out unless include_expired; low-confidence memory
+        under one heading in document order. Set rerank=True for cross-encoder
+        second-stage reranking (higher precision, adds latency). Restrict to a
+        directory with scope, to specific frontmatter types with include_types,
+        or to notes modified on or after since (YYYY-MM-DD). Agent memory past
+        its ttl_days is left out unless include_expired; low-confidence memory
         ranks lower. Notes replaced via memory_supersede are left out unless
         include_superseded. The response ends with a token_count comment.
         """
@@ -719,7 +724,7 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
                 query, vault, budget_tokens=budget_tokens, scope=scope or None,
                 include_types=include_types or None, since=since or None,
                 include_expired=include_expired, include_superseded=include_superseded,
-                max_chunks_per_note=max_chunks_per_note,
+                max_chunks_per_note=max_chunks_per_note, rerank=rerank,
                 backend=backend, cache=cache,
             )
         except ValueError as e:
