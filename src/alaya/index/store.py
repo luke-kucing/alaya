@@ -882,12 +882,18 @@ def get_store(vault: Path, data_dir: Path | None = None) -> Any:
 
 
 def reset_store() -> None:
-    """Clear the store cache (and search availability cache). Intended for use in tests only."""
+    """Clear the store cache (and search availability / graph caches). Intended for use in tests only."""
     with _store_lock:
         _store_cache.clear()
     try:
         from alaya.tools.search import _reset_hybrid_available_cache
 
         _reset_hybrid_available_cache()
+    except Exception:
+        pass
+    try:
+        from alaya.index.graph_store import reset_graph_store
+
+        reset_graph_store()
     except Exception:
         pass

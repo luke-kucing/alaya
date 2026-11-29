@@ -83,12 +83,14 @@ def get_memory_context(
     max_chapter: int | None = None,
     max_chunks_per_note: int = 1,
     rerank: bool = False,
+    graph_expand: bool = False,
 ) -> list[dict] | None:
     """Top-*k* chunks for *query* as dicts (path, title, score, text, superseded_by?).
 
     The one retrieval path behind ``memory_recall`` and any non-tool surface (#146):
-    routed + corrective search, memory weighting, up to *max_chunks_per_note* chunks
-    per note. ``k=None`` returns every hit. Returns None when there is no vector index.
+    routed + corrective search, optional bi-temporal PPR graph expansion, memory
+    weighting, up to *max_chunks_per_note* chunks per note. ``k=None`` returns
+    every hit. Returns None when there is no vector index.
 
     When *max_chapter* is set, enforces reveal-safe temporal gating: notes whose
     ``revealed_at_chapter``, ``source_chapter``, or ``valid_from_chapter`` exceed
@@ -117,6 +119,18 @@ def get_memory_context(
     results = _weigh_memory(
         results, vault, include_expired, include_superseded, max_chapter=max_chapter,
     )
+    if graph_expand and results:
+        from alaya.index.graph_rag import expand_with_bitemporal_graph
+
+        # Expand ONLY from already-gated hits and re-apply memory/temporal weighting
+        # so expired, superseded, or future-chapter notes can never leak via the graph.
+        expanded = expand_with_bitemporal_graph(
+            results, vault, query=query, max_chapter=max_chapter,
+        )
+        new_hits = _weigh_memory(
+            expanded[len(results):], vault, include_expired, include_superseded, max_chapter=max_chapter,
+        )
+        results = results + new_hits
     counts: dict[str, int] = {}
     selected: list[dict] = []
     for r in results:
@@ -139,6 +153,7 @@ def memory_recall(
     max_chapter: int | None = None,
     max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
     rerank: bool = False,
+    graph_expand: bool = False,
     backend=None,
     cache=None,
 ) -> str:
@@ -148,11 +163,12 @@ def memory_recall(
     returns the matching chunk text, so the caller does not need a follow-up
     ``get_note`` per hit. Up to *max_chunks_per_note* matching chunks from the
     same note are grouped under a single heading in document order. Set
-    *rerank=True* for cross-encoder second-stage reranking (higher precision,
-    extra latency). Agent memory past its ``ttl_days`` is dropped unless
-    *include_expired*, and its score is weighted by its ``confidence``. Notes
-    with ``superseded_by`` set are dropped unless *include_superseded*. When
-    *max_chapter* is provided, notes beyond that chapter window are excluded.
+    *rerank=True* for cross-encoder/late-interaction second-stage reranking, or
+    *graph_expand=True* for HippoRAG-2 style bi-temporal PPR graph expansion.
+    Agent memory past its ``ttl_days`` is dropped unless *include_expired*, and
+    its score is weighted by its ``confidence``. Notes with ``superseded_by``
+    set are dropped unless *include_superseded*. When *max_chapter* is provided,
+    notes beyond that chapter window are excluded.
     """
     from alaya.index.contextual import strip_context_prefix
 
@@ -164,7 +180,8 @@ def memory_recall(
     results = get_memory_context(
         query, vault, k=None, scope=scope, include_types=include_types, since=since,
         include_expired=include_expired, include_superseded=include_superseded,
-        max_chapter=max_chapter, max_chunks_per_note=max_chunks_per_note, rerank=rerank,
+        max_chapter=max_chapter, max_chunks_per_note=max_chunks_per_note,
+        rerank=rerank, graph_expand=graph_expand,
     )
     if results is None:
         return _envelope(
@@ -776,21 +793,22 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         max_chapter: int | None = None,
         max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
         rerank: bool = False,
+        graph_expand: bool = False,
     ) -> str:
         """Retrieve vault context for a query, trimmed to a token budget.
 
         One call instead of search-then-read-each-hit: returns the matching
         chunk text directly, never exceeding budget_tokens. Up to
         max_chunks_per_note matching chunks from the same note are grouped
-        under one heading in document order. Set rerank=True for cross-encoder
-        second-stage reranking (higher precision, adds latency). Restrict to a
-        directory with scope, to specific frontmatter types with include_types,
-        or to notes modified on or after since (YYYY-MM-DD). Agent memory past
-        its ttl_days is left out unless include_expired; low-confidence memory
-        ranks lower. Notes replaced via memory_supersede are left out unless
-        include_superseded. Pass max_chapter to enforce reveal-safe temporal
-        gating (drops notes beyond that chapter). The response ends with a
-        token_count comment.
+        under one heading in document order. Set rerank=True for second-stage
+        reranking, or graph_expand=True for bi-temporal PPR graph expansion.
+        Restrict to a directory with scope, to specific frontmatter types with
+        include_types, or to notes modified on or after since (YYYY-MM-DD).
+        Agent memory past its ttl_days is left out unless include_expired;
+        low-confidence memory ranks lower. Notes replaced via memory_supersede
+        are left out unless include_superseded. Pass max_chapter to enforce
+        reveal-safe temporal gating (drops notes beyond that chapter). The
+        response ends with a token_count comment.
         """
         try:
             return memory_recall(
@@ -798,7 +816,7 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
                 include_types=include_types or None, since=since or None,
                 include_expired=include_expired, include_superseded=include_superseded,
                 max_chapter=max_chapter, max_chunks_per_note=max_chunks_per_note,
-                rerank=rerank, backend=backend, cache=cache,
+                rerank=rerank, graph_expand=graph_expand, backend=backend, cache=cache,
             )
         except ValueError as e:
             return error(INVALID_ARGUMENT, str(e))

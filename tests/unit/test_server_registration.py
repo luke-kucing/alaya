@@ -13,7 +13,7 @@ from alaya.tools import (
 EXPECTED = {
     # read & navigate
     "get_note", "list_notes", "get_backlinks", "get_links", "get_tags",
-    "find_references", "vault_graph", "vault_stats",
+    "find_references", "vault_graph", "graph_query", "graph_add_relations", "vault_stats",
     # write & capture
     "create_note", "append_to_note", "update_tags", "smart_capture",
     "capture_to_inbox", "get_inbox", "clear_inbox_item",

@@ -148,3 +148,93 @@ def expand_with_graph(
     combined = results + expanded
     combined.sort(key=lambda r: r.get("score", 0), reverse=True)
     return combined
+
+
+def _ensure_graph_populated(vault: Path, graph_store) -> None:
+    """Populate the SQLite graph lazily from vault Markdown if empty."""
+    from alaya.index.graph_store import index_note_to_graph
+
+    if graph_store.stats().get("nodes", 0) > 0:
+        return
+    for md_file in iter_vault_md(vault):
+        rel = str(md_file.relative_to(vault))
+        try:
+            index_note_to_graph(rel, md_file.read_text(), graph_store)
+        except OSError:
+            continue
+
+
+def _load_note_excerpt(vault: Path, rel_path: str, max_chars: int = 1600) -> str:
+    """Read lead body text for a graph-discovered note (strips YAML frontmatter)."""
+    try:
+        raw = (vault / rel_path).read_text()
+    except OSError:
+        return ""
+    note = parse_note(raw)
+    body = note.body.strip() if note.body else raw.strip()
+    return body[:max_chars]
+
+
+def expand_with_bitemporal_graph(
+    results: list[dict],
+    vault: Path,
+    *,
+    query: str = "",
+    max_expansion: int = 5,
+    max_chapter: int | None = None,
+    as_of: str | None = None,
+    graph_store=None,
+) -> list[dict]:
+    """HippoRAG-2 style multi-hop time-gated PPR expansion returning real note text.
+
+    Runs Personalized PageRank over the vault's bi-temporal ``GraphStore`` seeded
+    from the top retrieved note paths and query terms, filtering future/superseded
+    edges *before* traversal. Appends newly discovered notes with real body text
+    at a score scaled below the weakest seed hit so graph hops enrich context
+    without displacing top direct hits.
+    """
+    if not results:
+        return results
+
+    from alaya.index.graph_store import get_graph_store
+
+    store = graph_store if graph_store is not None else get_graph_store(vault)
+    _ensure_graph_populated(vault, store)
+
+    seed_paths = list(dict.fromkeys(r["path"] for r in results))
+    seed_terms = [query] + [w for w in query.split() if len(w) >= 4] if query else None
+    ppr_hits = store.ppr_search(
+        seed_paths,
+        seed_terms=seed_terms,
+        max_chapter=max_chapter,
+        as_of=as_of,
+        limit=max_expansion,
+    )
+    if not ppr_hits:
+        return results
+
+    existing_paths = set(seed_paths)
+    top_ppr = max(h["score"] for h in ppr_hits) or 1.0
+    anchor_score = min(float(r.get("score", 0.0)) for r in results[:5]) * 0.75
+
+    expanded: list[dict] = []
+    for hit in ppr_hits:
+        path = hit["path"]
+        if path in existing_paths:
+            continue
+        text = _load_note_excerpt(vault, path)
+        if not text:
+            continue
+        directory = path.split("/")[0] if "/" in path else ""
+        scaled_score = round(anchor_score * (hit["score"] / top_ppr), 4)
+        expanded.append({
+            "path": path,
+            "title": hit["title"],
+            "directory": directory,
+            "score": scaled_score,
+            "chunk_index": 0,
+            "text": text,
+            "via_graph": True,
+        })
+
+    return results + expanded
