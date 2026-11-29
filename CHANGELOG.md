@@ -3,6 +3,56 @@
 All notable changes to `alaya-mcp`. Versions follow [semantic versioning](https://semver.org/); while
 the major version is 0, a minor bump may break compatibility.
 
+## 0.6.0 — 2026-11-29
+
+### Added
+
+- **Multi-chunk `memory_recall` & per-embedder hybrid defaults**: `memory_recall` now retrieves up
+  to 3 chunks per note with scale-invariant rank diversity (`rank_penalty=3`), grouped document-order
+  rendering, and exposed `rerank: bool = False` on `memory_recall` and `get_memory_context`. On the
+  full 500-question LongMemEval-S benchmark, 4k-token chunk-level `evidence_hit` jumps **+20.4 pp**
+  to **90.4%** (**97.9%** session `recall_all`, **91.7%** `evidence_hit` in 2,406 tokens with
+  `decide-rel-2`). (#235, #236, #241)
+- **Reveal-safe `max_chapter` temporal gating** on `memory_recall` and `/memory/context` so
+  story-world / chronological vaults never leak facts introduced after a specified chapter. (#234)
+- **Modern models & swappable `Reranker` protocol**: registered `qwen3-0.6b`, `qwen3-0.6b-q`, and
+  `arctic-m-long`; unified second-stage reranking behind a `Reranker` protocol supporting ONNX
+  cross-encoders (`jina-v1-turbo`, `jina-v2`, `bge-v2-m3-int8`), ONNX late-interaction MaxSim
+  (`lateon`, `mlateon`, `colbert-small`, `jina-colbert-v2`), remote HTTP `/rerank` endpoints
+  (`ALAYA_RERANKER_URL`), and `sentence-transformers` fallback. (#237)
+- **Pre-computed `float16` token-matrix cache (`LateVectorCache`)** for `LateOn` / ColBERT MaxSim
+  rerankers: passage token matrices are pre-computed during indexing (`upsert_note`) and cached in
+  embedded SQLite (`late_vectors.db`) + an in-memory LRU, eliminating per-query passage re-encoding.
+  (#242)
+- **Modular storage, learned-sparse, and LLM protocols**: added `VectorStore`, `GraphStore`,
+  `SparseEncoder`, and `LLMBackend` protocols; swappable `ALAYA_INDEX_BACKEND` (`lancedb` default,
+  optional embedded `qdrant` local mode); optional tri-modal learned-sparse SQLite inverted index
+  (`ALAYA_SPARSE_MODEL=minicoil/splade/opensearch-v3/bm42`); and `OpenAICompatibleLLM`
+  (`ALAYA_LLM_URL`, defaulting to `inkling-2-mini`). (#238)
+- **Markdown-native bi-temporal knowledge graph & HippoRAG-2 PPR**: added `SqliteGraphStore`
+  (`ALAYA_GRAPH_BACKEND=sqlite`) synced from `relations:` frontmatter + wikilinks, time-gated NumPy
+  Personalized PageRank, `memory_recall(graph_expand=True)` with real note body text, and MCP tools
+  `graph_query` and `graph_add_relations`. (#239)
+- **Pure-ONNX Late Chunking & sleep-time vault consolidation ("dreaming")**: added zero-PyTorch
+  ONNX token-level late chunking (`ALAYA_LATE_CHUNKING`) plus `memory_consolidation_queue`,
+  `memory_commit_consolidation`, and `memory_dream` for both host-agent and local-LLM
+  (Inkling 2 Mini) vault maintenance. (#240)
+
+### Changed
+
+- **Default embedding model promoted to `embeddinggemma-300m`** (with `default_hybrid_weight=0.7`,
+  replacing `nomic-v1.5` as `DEFAULT_MODEL_KEY`). Existing vaults detect the model change and
+  re-embed automatically in the background on next startup; set `ALAYA_EMBEDDING_MODEL=nomic-v1.5`
+  to stay on Nomic. (#242)
+
+### Fixed
+
+- Bounded the multi-chunk cross-encoder rerank pool to ≤60 chunks and added unfiltered backfill when
+  inferred relative temporal queries return too few results. (#236)
+- Fixed a LanceDB `LinearCombinationReranker` edge case where a single (or tied) BM25 keyword hit
+  had its min-max normalized `_score` collapsed to `0.0`, erasing the keyword boost against
+  non-matching chunks. (#242)
+
 ## 0.5.0 — 2026-11-28
 
 ### Added
