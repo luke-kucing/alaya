@@ -1,15 +1,17 @@
 # LongMemEval-S: retrieval results
 
-**alaya `main` @ `908a2db`, 2026-11-28. All 470 non-abstention questions.**
+**alaya `main` after #231 (`daa336c` / `885636e`), 2026-11-29. All 470 answerable questions (+ 30 abstention questions on `nomic-v1.5`).**
 
 LongMemEval-S gives each question a haystack of ~50 chat sessions (107k tokens on
-average) and names the sessions that hold the answer. We load each haystack into a
-fresh vault, index it, call `memory_recall(question, budget_tokens=N)`, and check
-which gold sessions came back.
+average) and names the sessions and turns (`has_answer`) that hold the answer. We
+load each haystack into a fresh vault, index it, call
+`memory_recall(question, budget_tokens=N)`, and score what comes back:
 
-- `recall_all`: every gold session was returned. This is the headline metric,
-  because a multi-session question can't be answered from part of its evidence.
+- `recall_all`: every gold session was returned (session-level headline metric).
 - `recall_any`: at least one gold session was returned.
+- `evidence_hit`: at least one gold `has_answer` turn actually appears inside the
+  recalled chunk text (chunk-level metric; catches cases where 1-chunk-per-session
+  returns the right session file but the wrong chunk within it).
 
 This is a **retrieval** benchmark. It measures whether the evidence reaches the
 model, not whether the model then answers correctly. Don't compare these numbers
@@ -17,206 +19,154 @@ with the QA accuracy figures published for LongMemEval.
 
 ## Headline
 
-| | context per question | recall_all | recall_any |
-|---|---|---|---|
-| Full context (all sessions) | 107,177 tokens | 1.000 by construction | 1.000 |
-| **alaya, 4k budget** | **3,988 tokens (27× less)** | **0.945** | 0.987 |
-| alaya, 2k budget | 1,995 tokens (54× less) | 0.843 | 0.972 |
-| alaya, 1k budget | 996 tokens (108× less) | 0.713 | 0.949 |
+| | context per question | recall_all | recall_any | evidence_hit |
+|---|---|---|---|---|
+| Full context (all sessions) | 106,845 tokens | 1.000 by construction | 1.000 | 1.000 |
+| **alaya, 4k budget (`nomic-v1.5`)** | **3,984 tokens (27× less)** | **0.962** | 0.991 | 0.685 |
+| alaya, 2k budget (`nomic-v1.5`) | 1,992 tokens (54× less) | 0.904 | 0.981 | 0.679 |
+| alaya, 1k budget (`nomic-v1.5`) | 1,000 tokens (107× less) | 0.811 | 0.968 | 0.645 |
+| **alaya, 4k (`embeddinggemma-300m`, `ALAYA_HYBRID_WEIGHT=0.7`)** | **3,984 tokens (27× less)** | **0.987** | 0.998 | **0.700** |
 
-Embedder `nomic-v1.5`, the default.
-
-- **Tokens:** a 4k recall returns every needed session for 94.5% of questions at
-  1/27 of the input tokens. LLM input cost for the recalled context drops by the
-  same factor at any per-token price.
+- **Tokens:** a 4k recall returns every needed session for **96.2%** of questions
+  with the default `nomic-v1.5` embedder (**98.7%** with `embeddinggemma-300m` +
+  `ALAYA_HYBRID_WEIGHT=0.7`) at 1/27 of the input tokens.
 - **Money:** retrieval runs locally. No API key, no LLM calls, $0 per query.
-- **Speed:** median query 113 ms, p95 167 ms, on a 4-vCPU GitHub runner.
-- **Better embedder:** with EmbeddingGemma-300m (one env var, below), recall_all
-  at 4k is **0.966**. With that strong embedder, plain dense retrieval scores
-  0.979, so alaya's fusion doesn't add recall there yet. See below.
+- **Speed (unconfounded):** median query **92 ms** (p95 166 ms) for `nomic-v1.5`,
+  **81 ms** (p95 132 ms) for `embeddinggemma-300m`, and **28 ms** (p95 51 ms) for
+  `potion-retrieval-32m` on a 4-vCPU GitHub runner. Every variant now pays its own
+  query embedding (cache cleared between variants), and the FTS index is built
+  during indexing rather than charged to the first query.
 
-## Compared with standard retrieval
+## Compared with standard retrieval (`nomic-v1.5`)
 
 The baselines run over the same index, the same 20-candidate pool and the same
 budget packing as alaya. Only the ranking differs.
 
 - `bm25`: keyword only.
-- `dense`: vector only.
+- `dense`: cosine vector only.
+- `lcr-0.8`: LanceDB `LinearCombinationReranker(weight=0.8)` (80% cosine, 20% BM25).
+- `rerank`: ONNX 8K cross-encoder (`jinaai/jina-reranker-v1-turbo-en`, via `fastembed`, no PyTorch).
 
-| recall_all | 1k | 2k | 4k | ranked @5 | ranked @10 |
+| variant | 1k recall_all | 2k recall_all | 4k recall_all | 4k evidence_hit | ranked @5 | ranked @10 | median ms |
+|---|---|---|---|---|---|---|---|
+| **alaya base (RRF)** | 0.811 | 0.904 | 0.962 | 0.685 | 0.883 | 0.951 | 92.0 |
+| alaya `lcr-0.8` | 0.794 | 0.889 | 0.960 | 0.651 | 0.868 | 0.943 | 90.8 |
+| alaya + `rerank` (ONNX 8K) | 0.826 | 0.921 | **0.970** | 0.685 | 0.909 | **0.964** | 4703.7 |
+| alaya `decide-rel-4` | **0.830** | **0.928** | 0.964 | 0.687 | **0.913** | 0.960 | 2293.4 |
+| BM25 | 0.766 | 0.866 | 0.915 | **0.745** | 0.857 | 0.911 | 15.8 |
+| Dense (`nomic-v1.5`) | 0.787 | 0.874 | 0.943 | 0.589 | 0.860 | 0.926 | 64.9 |
+
+### Which differences are real (`nomic-v1.5`)
+
+Every comparison is paired over the same 470 questions using an exact two-sided
+sign test on disagreements.
+
+| comparison | budget | metric | wins / losses | p | verdict |
 |---|---|---|---|---|---|
-| **alaya base** | 0.713 | 0.843 | **0.945** | 0.877 | 0.951 |
-| alaya + rerank | **0.745** | **0.857** | **0.951** | **0.881** | **0.953** |
-| BM25 | 0.721 | 0.834 | 0.909 | 0.847 | 0.923 |
-| Dense (nomic) | 0.704 | 0.845 | 0.906 | 0.855 | 0.911 |
-
-### Which differences are real
-
-Every comparison is paired over the same questions, from the per-question
-`rows` in the result files. We count the questions one side
-gets right and the other misses, then run an exact sign test on those
-disagreements. With 470 questions, gaps under about 3 points are usually noise.
-
-| comparison | budget | wins / losses | p | verdict |
-|---|---|---|---|---|
-| base vs BM25 | 4k | 24 / 7 | 0.003 | **alaya better (+3.6)** |
-| base vs dense | 4k | 24 / 6 | 0.001 | **alaya better (+3.9)** |
-| base vs BM25 / dense | 1k, 2k | 24/28, 19/15, 23/19, 14/15 | > 0.6 | tie |
-| rerank vs base | 1k | 19 / 4 | 0.003 | **rerank better (+3.2)** |
-| rerank vs base | 2k, 4k | 12/5, 4/1 | > 0.14 | no clear gain |
-| hyde vs base | 4k | 3 / 13 | 0.02 | **hyde worse (−2.2)** |
+| base vs BM25 | 1k / 2k / 4k | `recall_all` | 34/13, 24/6, 25/3 | ≤ 0.003 | **alaya better (+4.5 / +3.8 / +4.7)** |
+| base vs dense | 1k / 2k / 4k | `recall_all` | 18/7, 23/9, 12/3 | ≤ 0.043 | **alaya better (+2.4 / +3.0 / +1.9)** |
+| base vs dense | 4k | `evidence_hit` | 60 / 15 | 1.6e-7 | **alaya better (+9.6)** |
+| `decide-rel-4` vs base | 2k | `recall_all` | 18 / 7 | 0.043 | **chooser better (+2.4, fewer tokens)** |
+| `rerank` vs base | 1k / 2k / 4k | `recall_all` | 20/13, 18/10, 9/5 | ≥ 0.18 | slight lift, not significant |
 
 **What this means:**
 
-- **At 4k,** alaya's fusion pipeline beats keyword-only and vector-only retrieval
-  by a real margin.
-- **At 1k and 2k,** it ties them.
-- **The cross-encoder reranker** pays off only at the tightest budget, and costs
-  ~3.6 s per query (median; p95 5.0 s) on CPU.
-- **The `hyde` variant** uses template rewriting, not an LLM. It hurts, so don't
-  enable it.
+- **On `nomic-v1.5`, alaya's default RRF hybrid search beats both BM25 and dense-only at every budget (1k, 2k, and 4k)**, and lifts chunk-level `evidence_hit` over dense-only by +9.6 points.
+- **Template `hyde` was measured at `908a2db`** and hurt recall (`3/13`, `p = 0.02`, −2.2 points at 4k); don't enable it.
 
-## Model choice matters
+## Model choice & weighted fusion
 
-Set the embedder with `ALAYA_EMBEDDING_MODEL=<key>`. Changing it triggers a
-re-embed. The indexing figures below are on a 4-vCPU runner for one ~107k-token
-haystack.
+Set the embedder with `ALAYA_EMBEDDING_MODEL=<key>` and optional linear-combination
+vector weight with `ALAYA_HYBRID_WEIGHT=<0..1>`. Indexing figures are on a 4-vCPU
+runner for one ~107k-token haystack (332 chunks).
 
-| embedder | index time | alaya 1k | 2k | 4k | dense-only 4k |
+| embedder | variant | index time | query ms | 1k | 2k | 4k `recall_all` | 4k `evidence_hit` |
+|---|---|---|---|---|---|---|---|
+| `nomic-v1.5` (default) | `base` (RRF) | 219 s | 92 ms | 0.811 | 0.904 | 0.962 | 0.685 |
+| `embeddinggemma-300m` | `base` (RRF) | 178 s | 81 ms | 0.843 | 0.938 | 0.972 | 0.691 |
+| **`embeddinggemma-300m`** | **`lcr-0.7`** | 178 s | 81 ms | **0.851** | 0.953 | **0.987** | **0.700** |
+| `embeddinggemma-300m` | `lcr-0.8` | 178 s | 79 ms | 0.853 | **0.955** | **0.987** | 0.677 |
+| `embeddinggemma-300m` | `dense` | 178 s | 54 ms | 0.855 | 0.955 | **0.987** | 0.598 |
+| `potion-retrieval-32m` | `base` (RRF) | **1.1 s** | **28 ms** | 0.817 | 0.913 | 0.964 | 0.696 |
+| `potion-retrieval-32m` | `dense` | **1.1 s** | **10 ms** | 0.749 | 0.883 | 0.951 | 0.626 |
+
+- **Weighted fusion (`ALAYA_HYBRID_WEIGHT=0.7`) solves the EmbeddingGemma fusion gap.**
+  - Under 50/50 RRF (`base`), `embeddinggemma-300m` trailed plain dense at 4k (`0.972` vs `0.987`, `2/9`, `p = 0.065`).
+  - With `lcr-0.7` (or `lcr-0.8`), hybrid fusion **ties dense's 0.987 session recall** (`1/1`, `p = 1.0`) while lifting chunk-level **`evidence_hit` from `0.598` to `0.700`** (**+10.2 points**, paired `61/13`, `p = 1.4e-8`). Dense-only finds the right session file, but BM25 lexical matching pinpoints the actual chunk holding the answer turn.
+- **EmbeddingGemma beats nomic at 1k and 2k** (`base`: `22/7`, `p = 0.008` at 1k; `17/1`, `p = 1.5e-4` at 2k; `8/3`, `p = 0.23` at 4k) and indexes faster.
+- **Potion (`potion-retrieval-32m`) matches nomic** across every budget (`0.817 / 0.913 / 0.964` vs `0.811 / 0.904 / 0.962`, `p ≥ 0.48`), indexes **200× faster** (1.1 s vs 219 s), and answers queries in **28 ms**. Like nomic, it relies on RRF hybrid fusion (`base` beats `dense` by +6.8 points at 1k, `41/9`, `p = 5.6e-6`, and +7.0 points on `evidence_hit` at 4k, `43/10`, `p = 5.6e-6`).
+
+## Relative-margin chooser & abstention
+
+At `908a2db`, absolute sigmoid thresholds on `ms-marco-MiniLM-L-6-v2` (`decide-0.5 / 0.1 / 0.02`) failed (`recall_all` 0.319–0.532). Replacing the 512-token PyTorch cross-encoder with an 8K ONNX cross-encoder (`jinaai/jina-reranker-v1-turbo-en`) and using a **relative logit margin** (keep hits within *m* logits of the top hit) changes the picture:
+
+| variant (`nomic-v1.5`) | 2k `recall_all` | 2k tokens | 4k `recall_all` | 4k tokens | 30 `_abs` questions (`abstain_rate` / tokens @4k) |
 |---|---|---|---|---|---|
-| `nomic-v1.5` (default) | 197 s | 0.713 | 0.843 | 0.945 | 0.906 |
-| `embeddinggemma-300m` | 177 s | **0.762** | **0.885** | **0.966** | **0.979** |
-| `potion-retrieval-32m` (static) | **1.1 s** | 0.717 | 0.862 | 0.943 | 0.911 |
+| `base` (budget-filled) | 0.904 | 1,992 | 0.962 | 3,984 | 0.000 / 3,979 |
+| `decide-rel-2` | 0.885 | **1,220** | 0.915 | **1,633** | 0.000 / 2,544 |
+| **`decide-rel-4`** | **0.928** | **1,839** | **0.964** | **3,370** | 0.000 / 3,861 |
 
-- **EmbeddingGemma beats nomic at every budget** (paired: 30/7, 25/5 and 12/2;
-  p ≤ 0.013).
-- **Potion matches nomic** (4k: 9/10, p = 1) and indexes **180× faster**.
-  - Potion is a static, model2vec-style embedding with no transformer at query
-    or index time.
-  - It is a candidate for large vaults, laptops on battery, or a fast first
-    pass.
-  - It leans on fusion: its dense-only score is the weakest row, and at 1k
-    alaya-with-potion only ties BM25.
-- **Fusion helps weak embedders and doesn't help strong ones.**
-  - With potion, fusion lifts dense 0.911 to 0.943.
-  - With EmbeddingGemma, plain dense is 0.979 against alaya's 0.966 at 4k
-    (4/10, p = 0.18), and similar at 2k (9/19, p = 0.09).
-  - Neither gap is significant. There is still no evidence that fusion adds
-    anything on top of a strong embedder, and tuning the fusion weights per
-    embedder is the next experiment.
-- Two models were measured on a 120-question pilot and not run at full scale:
-  - Granite-small-r2 roughly matched nomic (pilot only).
-  - Qwen3-Embedding-0.6B indexed ~3.6× slower than nomic and scored lower. We did not
-    investigate whether that came from its prompt format or pooling under
-    fastembed, so it is "not evaluated", not "worse".
+- **`decide-rel-4` beats `base` at 2k** (`0.928` vs `0.904`, `18/7`, `p = 0.043`) while using less context, and trims ~15% of tokens at 4k without losing recall.
+- **Relative margins cannot abstain**: by construction, the top hit is always within `0.0` of itself, so `abstain_rate` on the 30 `*_abs` questions is `0.000` (it never returns 0 sessions). True abstention requires combining a relative margin with a calibrated floor or an LLM verifier.
 
-## By question type
+## By question type & the chunk-selection gap
 
-Base pipeline, nomic, 4k, recall_all:
+`nomic-v1.5` `base`, 4k budget:
 
-| knowledge-update | multi-session | single-session-assistant | single-session-preference | single-session-user | temporal-reasoning |
+| question type | n | `recall_all` (session) | `evidence_hit` (chunk) |
+|---|---|---|---|
+| knowledge-update | 72 | 0.986 | 0.792 |
+| multi-session | 121 | 0.959 | 0.736 |
+| single-session-assistant | 56 | 1.000 | 0.732 |
+| single-session-preference | 30 | 0.967 | 0.467 |
+| single-session-user | 64 | 1.000 | 0.484 |
+| temporal-reasoning | 127 | 0.913 | 0.709 |
+
+The biggest remaining gap is **not session recall** (already 96–99%), it is **chunk recall (`evidence_hit`)**: `memory_recall` currently deduplicates to **1 chunk per note**, and LongMemEval sessions average 6–7 chunks. On `single-session-user` and `single-session-preference`, `memory_recall` finds the right session ~97–100% of the time but surfaces the specific `has_answer` chunk less than half the time. Allowing top-*k* chunks per note (or ±1 adjacent chunk expansion) is the highest-leverage next improvement.
+
+## Progression across fixes
+
+Three milestones on LongMemEval-S (`nomic-v1.5`, `recall_all`):
+
+1. **`bc9e61a` (pre-#224/#225, 423 questions):** native hybrid search silently fell back to vector-only, corrective RAG swapped in cross-query reformulations, temporal filter dropped hits, and oversized chunks OOM'd runners.
+2. **`908a2db` (post-#224/#225, 470 questions):** fixed hybrid search call, corrective retry, temporal fallback, and length-bounded embedding batches.
+3. **`daa336c` (#231, 470 questions):**
+   - Fixed `_dedup_by_path` / `_dedup_by_path_vector` rounding scores to 3 decimals before comparing/sorting (which let worse RRF chunks overwrite rank-1 chunks and collapsed ranks 1–4 into `0.016` ties).
+   - Fixed `keyword_search` reading `_relevance_score` instead of LanceDB's `_score` (which returned `0.000` for every BM25 hit).
+   - Fixed `_vector_search` to use `.metric("cosine")` instead of LanceDB's default squared L2.
+   - Tightened default chunk size from 512 to 384 estimated tokens (splitting oversized prose paragraphs), added `Date:` and working `Section:` prefixes to chunks, and formatted `title:` for EmbeddingGemma.
+   - Switched default cross-encoder to 8K ONNX (`jinaai/jina-reranker-v1-turbo-en`) and sorted by raw logit before sigmoid/rounding.
+   - Fixed benchmark timing (FTS built during indexing, query cache cleared between variants, models warmed before timing).
+
+| `recall_all` (paired on all 470 questions) | `908a2db` | `#231` (`daa336c`) | delta | wins / losses | p |
 |---|---|---|---|---|---|
-| 1.000 | 0.917 | 1.000 | 0.967 | 0.969 | 0.898 |
+| `nomic` `base`, 1k | 0.713 | **0.811** | **+9.8** | 46 / 0 | 2.8e-14 |
+| `nomic` `base`, 2k | 0.843 | **0.904** | **+6.2** | 30 / 1 | 3.0e-8 |
+| `nomic` `base`, 4k | 0.945 | **0.962** | **+1.7** | 10 / 2 | 0.039 |
+| `nomic` `rerank`, 1k / 2k / 4k | 0.745 / 0.857 / 0.951 | **0.826 / 0.921 / 0.970** | **+8.1 / +6.4 / +1.9** | 46/8, 34/4, 13/4 | ≤ 0.049 |
+| `embeddinggemma` `base`, 1k / 2k / 4k | 0.762 / 0.885 / 0.966 | **0.843 / 0.938 / 0.972** | **+8.1 / +5.3 / +0.6** | 41/3, 25/0, 3/0 | ≤ 6e-8 (1k/2k) |
+| `potion` `base`, 1k / 2k / 4k | 0.717 / 0.862 / 0.943 | **0.817 / 0.913 / 0.964** | **+10.0 / +5.1 / +2.1** | 57/10, 27/3, 12/2 | ≤ 0.013 |
 
-Multi-session and temporal-reasoning remain the weak spots at every budget. At 1k
-they are 0.488 and 0.575.
-
-## What changed to get here
-
-The first full run exposed four bugs, and #224 and #225 fixed them. Before the
-fixes, alaya's own pipeline trailed plain dense search over its own index
-(ranked recall_any@5 0.929 vs 0.962).
-
-- **Hybrid search never ran.** LanceDB rejected the query text when it was passed
-  to `search()` alongside `.vector()` and `.text()`. The error was logged at debug
-  level, and every query silently fell back to vector-only search.
-- **Corrective retrieval replaced good queries.**
-  - Its 0.3 top-score bar sat above real scores, so it fired on every query.
-  - It then swapped in a reformulation whenever that scored higher. Scores from
-    different queries aren't comparable, so "Which airline ... in March and
-    April?" could become "March and April?".
-  - It now retries only when the original query finds nothing.
-- **The temporal filter could return nothing.** A relative date window ("last
-  month") with no hits now falls back to an unfiltered search.
-- **Long chunks crashed embedding.** Batches pad to their longest text, so one
-  5k-token chunk pushed peak memory past 30 GB and killed CI runners. Batches are
-  now bounded by length: 413 s and 33.8 GB before, 25 s and 6.7 GB after, on the
-  same input.
-
-The before/after comparison below uses the same 423 questions; the pre-fix run, at
-`bc9e61a` (`tests/eval/results/2026-11-26-bc9e61a-prefix.{json,md}`), lost 47
-questions to the crashes.
-
-| recall_all | before | after | wins / losses | p |
-|---|---|---|---|---|
-| base, 1k | 0.700 | 0.714 | 21 / 15 | 0.41 |
-| base, 2k | 0.823 | 0.842 | 23 / 15 | 0.26 |
-| base, 4k | 0.872 | **0.943** | 35 / 5 | 1e-6 |
-| rerank, 4k | 0.853 | **0.950** | 45 / 4 | 8e-10 |
-
-**Disclosure:** these bugs were found by studying this benchmark's failures.
-
-- Hybrid search and corrective retrieval were generic bugs: the code didn't do
-  what it said, and most queries run through them.
-- The temporal fallback (retry without the date window when it returns nothing)
-  probably helps LongMemEval more than typical use. Its sessions are dated years
-  before "today", so relative dates miss.
-
-## Negative result: a fixed-threshold chooser
-
-We tested whether a "decision model" could pick exactly the needed sessions out of
-the top 20 instead of filling a token budget.
-
-- **Chooser:** the `ms-marco-MiniLM-L-6-v2` cross-encoder.
-- **Rule:** keep a hit if its sigmoid score is at least *t*.
-
-| variant | recall_all | recall_any | sessions returned | tokens |
-|---|---|---|---|---|
-| decide, *t* = 0.02 | 0.532 | 0.734 | 1.1 | 603 |
-| decide, *t* = 0.1 | 0.411 | 0.609 | 0.8 | 449 |
-| decide, *t* = 0.5 | 0.319 | 0.460 | 0.6 | 334 |
-
-It fails: at every threshold it throws away gold sessions, and on 27% of questions
-it keeps nothing relevant. The idea still has headroom:
-
-- On a 48-question subset, every gold session was in the top 20 for 98% of
-  questions.
-- A perfect chooser would reach recall_all ≈ 0.98 at ~710 tokens.
-
-What failed is this narrow setup: an absolute score cutoff on the
-`ms-marco-MiniLM-L-6-v2` cross-encoder. Why it failed is undiagnosed. The same
-model improves *ordering* (the rerank row above), so the scores rank well but
-don't threshold well here. Next to try:
-
-- relative cutoffs (keep hits within *x* of the top score);
-- a cross-encoder tuned for conversations;
-- a small instruction-tuned decision model.
+*(Much of the 1k/2k gain comes from smaller chunks fitting ~3.1 / 5.7 sessions instead of 2.3 / 4.4 into the same token budget, plus fixed RRF deduplication and date prefixes; budget-independent `recall_all@5` and `recall_all@10` also improved across all three embedders.)*
 
 ## Caveats
 
 - **Retrieval only.** No answer generation and no LLM judge.
-- **Single seed and dataset.** One haystack per question, as LongMemEval-S ships
-  it. Results on a real personal vault will differ.
-- **Model counts.**
-  - The full comparison covers three embedders.
-  - The 120-question pilot lost shards to the crash fixed in #225: granite has 114
-    questions and Qwen3 has 108.
-- **Abstention questions are excluded.** They have no gold sessions to retrieve.
-- **Latency comes from shared CI runners.** Laptops are usually faster. The
-  baseline latencies (~10 ms) exclude alaya's tool overhead (formatting, graph
-  expansion, budget packing), so they understate a real deployment.
+- **Single seed and dataset.** One haystack per question, as LongMemEval-S ships it. Results on a real personal vault will differ.
+- **Bugs were diagnosed from this benchmark.** The `#224`, `#225`, and `#231` fixes are generic correctness fixes (RRF precision, FTS `_score`, cosine metric, chunk bounds), not dataset-specific tuning, though chunk size (384) and the temporal fallback interact with LongMemEval's session length and 2023 dates.
+- **Latency comes from shared CI runners.** Local CPUs/Apple Silicon are typically faster. `query_ms` times retrieval (`get_memory_context` / `baseline_context`), excluding Markdown formatting and budget packing.
 
 ## Reproduce
 
 ```bash
-make eval-data                                   # ~280 MB, not committed
-make eval EVAL_ARGS="--variants base,bm25,dense" # all 470 questions, local
+make eval-data                                              # ~280 MB, not committed
+make eval EVAL_ARGS="--variants base,lcr-0.8,bm25,dense"    # all 470 questions, local
 # or on CI, sharded across 20 runners:
-gh workflow run longmemeval.yml -f embedding_model=embeddinggemma-300m -f variants=base,dense
+gh workflow run longmemeval.yml -f embedding_model=embeddinggemma-300m -f variants=base,lcr-0.7,lcr-0.8,lcr-0.9,dense
 ```
 
-Raw results, with per-question rows and ranked session IDs:
+Compact summaries committed in git (full per-question `.json` artifacts live on the linked GitHub Actions runs):
 
-- `tests/eval/results/2026-11-28-908a2db-nomic.{json,md}`
-- `tests/eval/results/2026-11-28-908a2db-gemma.{json,md}`
-- `tests/eval/results/2026-11-28-908a2db-potion.{json,md}`
+- `tests/eval/results/2026-11-29-daa336c-nomic.md` ([run 46202299642](https://github.com/luke-kucing/alaya/actions/runs/46202299642))
+- `tests/eval/results/2026-11-29-daa336c-gemma.md` ([run 46202316272](https://github.com/luke-kucing/alaya/actions/runs/46202316272))
+- `tests/eval/results/2026-11-29-daa336c-potion.md` ([run 46202326616](https://github.com/luke-kucing/alaya/actions/runs/46202326616))
