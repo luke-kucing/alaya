@@ -320,66 +320,134 @@ def _build_filter(
     return " AND ".join(filters) if filters else None
 
 
-def _dedup_by_path(results: list[dict], limit: int) -> list[dict]:
-    """Keep the highest-scoring chunk per note path.
+_DEFAULT_RANK_PENALTY = 3
+
+
+def _select_chunks_by_path(
+    scored_rows: list[tuple[float, dict]],
+    limit: int,
+    max_chunks_per_note: int = 1,
+    rank_penalty: int = _DEFAULT_RANK_PENALTY,
+) -> list[dict]:
+    """Keep up to *max_chunks_per_note* highest-scoring chunks per note path.
+
+    Full floating-point precision is preserved through deduplication and sorting.
+    When *max_chunks_per_note* > 1, extra chunks from the same note are ordered
+    by a scale-invariant effective rank ``distinct_notes + occ * rank_penalty``
+    (where ``distinct_notes`` is the count of distinct notes ranked above the
+    chunk and ``occ`` is its 0-based occurrence within its note). That behaves
+    identically across RRF, linear-combination, cosine, and BM25 score scales:
+    the top ``rank_penalty + 1`` distinct notes always take the leading slots
+    for small budgets, while strong 2nd/3rd chunks interleave behind them.
+    Each returned dict preserves its true raw ``score``.
+    """
+    per_note = max(1, max_chunks_per_note)
+    by_path: dict[str, dict[int, tuple[float, dict]]] = {}
+    for score, row in scored_rows:
+        path = row["path"]
+        chunk_idx = int(row.get("chunk_index", 0))
+        bucket = by_path.setdefault(path, {})
+        if chunk_idx not in bucket or score > bucket[chunk_idx][0]:
+            bucket[chunk_idx] = (score, row)
+
+    unique_chunks = [
+        (score, path, chunk_idx, row)
+        for path, chunk_map in by_path.items()
+        for chunk_idx, (score, row) in chunk_map.items()
+    ]
+    unique_chunks.sort(key=lambda item: item[0], reverse=True)
+
+    seen_per_path: dict[str, int] = {}
+    distinct_notes = 0
+    picked: list[tuple[int, float, dict]] = []
+    for score, path, chunk_idx, row in unique_chunks:
+        occ = seen_per_path.get(path, 0)
+        if occ >= per_note:
+            continue
+        if occ == 0:
+            eff_rank = distinct_notes
+            distinct_notes += 1
+        else:
+            eff_rank = distinct_notes + occ * rank_penalty
+        seen_per_path[path] = occ + 1
+        picked.append((eff_rank, -score, {
+            "path": path,
+            "title": row["title"],
+            "directory": row["directory"],
+            "score": score,
+            "chunk_index": chunk_idx,
+            "text": row["text"],
+        }))
+    picked.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in picked[:limit]]
+
+
+def _dedup_by_path(
+    results: list[dict],
+    limit: int,
+    max_chunks_per_note: int = 1,
+    rank_penalty: int = _DEFAULT_RANK_PENALTY,
+) -> list[dict]:
+    """Keep up to *max_chunks_per_note* highest-scoring chunks per note path.
 
     Hybrid search returns ``_relevance_score`` while FTS returns ``_score``.
-    Full floating-point precision is preserved through deduplication and sorting
-    so tiny RRF score deltas aren't collapsed into ties or overwritten by worse chunks.
     """
-    seen: dict[str, dict] = {}
+    scored = []
     for row in results:
         raw_score = row.get("_relevance_score")
         if raw_score is None:
             raw_score = row.get("_score", 0.0)
-        score = float(raw_score)
-        path = row["path"]
-        if path not in seen or score > seen[path]["score"]:
-            seen[path] = {
-                "path": path,
-                "title": row["title"],
-                "directory": row["directory"],
-                "score": score,
-                "text": row["text"],
-            }
-    output = sorted(seen.values(), key=lambda r: r["score"], reverse=True)
-    return output[:limit]
+        scored.append((float(raw_score), row))
+    return _select_chunks_by_path(scored, limit, max_chunks_per_note, rank_penalty)
 
 
-def _dedup_by_path_vector(results: list[dict], limit: int) -> list[dict]:
-    """Keep the highest-scoring chunk per note path (cosine similarity = 1 - cosine distance)."""
-    seen: dict[str, dict] = {}
-    for row in results:
-        distance = float(row.get("_distance", 1.0))
-        score = max(0.0, 1.0 - distance)
-        path = row["path"]
-        if path not in seen or score > seen[path]["score"]:
-            seen[path] = {
-                "path": path,
-                "title": row["title"],
-                "directory": row["directory"],
-                "score": score,
-                "text": row["text"],
-            }
-    output = sorted(seen.values(), key=lambda r: r["score"], reverse=True)
-    return output[:limit]
+def _dedup_by_path_vector(
+    results: list[dict],
+    limit: int,
+    max_chunks_per_note: int = 1,
+    rank_penalty: int = _DEFAULT_RANK_PENALTY,
+) -> list[dict]:
+    """Keep up to *max_chunks_per_note* highest-scoring chunks per note path (cosine similarity)."""
+    scored = [
+        (max(0.0, 1.0 - float(row.get("_distance", 1.0))), row)
+        for row in results
+    ]
+    return _select_chunks_by_path(scored, limit, max_chunks_per_note, rank_penalty)
 
 
-def _resolve_hybrid_weight(vector_weight: float | None) -> float | None:
-    """Resolve optional LinearCombinationReranker vector weight from arg or ALAYA_HYBRID_WEIGHT."""
-    if vector_weight is not None:
+def _resolve_hybrid_weight(vector_weight: float | str | None) -> float | None:
+    """Resolve LinearCombinationReranker vector weight from arg, env, or model default.
+
+    Pass ``"rrf"`` (or set ``ALAYA_HYBRID_WEIGHT=rrf``) to force RRF even on models
+    whose registry entry sets ``default_hybrid_weight``.
+    """
+    if isinstance(vector_weight, str):
+        if vector_weight.strip().lower() == "rrf":
+            return None
+        try:
+            w = float(vector_weight)
+            if 0.0 <= w <= 1.0:
+                return w
+        except ValueError:
+            pass
+    elif vector_weight is not None:
         return vector_weight
+
     raw = os.environ.get("ALAYA_HYBRID_WEIGHT", "").strip()
-    if not raw:
-        return None
-    try:
-        w = float(raw)
-        if 0.0 <= w <= 1.0:
-            return w
-    except ValueError:
-        pass
-    logger.warning("Ignoring invalid ALAYA_HYBRID_WEIGHT=%r (expected float in 0..1)", raw)
-    return None
+    if raw:
+        if raw.lower() == "rrf":
+            return None
+        try:
+            w = float(raw)
+            if 0.0 <= w <= 1.0:
+                return w
+        except ValueError:
+            pass
+        logger.warning("Ignoring invalid ALAYA_HYBRID_WEIGHT=%r (expected float in 0..1 or 'rrf')", raw)
+
+    from alaya.index.models import get_active_model
+
+    return get_active_model().default_hybrid_weight
 
 
 def hybrid_search(
@@ -393,22 +461,31 @@ def hybrid_search(
     rerank: bool = False,
     include_types: list[str] | None = None,
     exclude_types: list[str] | None = None,
-    vector_weight: float | None = None,
+    vector_weight: float | str | None = None,
+    max_chunks_per_note: int = 1,
 ) -> list[dict]:
     """Search using LanceDB native hybrid search (vector + BM25 FTS).
 
-    Uses RRF by default, or LinearCombinationReranker when *vector_weight* (or
-    ``ALAYA_HYBRID_WEIGHT``) is provided. Falls back to vector-only search if
-    the FTS index is not available. When rerank=True, applies a cross-encoder
-    reranker on the top candidates for higher precision (adds latency).
-    Returns list of {path, title, directory, score, text}.
+    Uses RRF by default, or LinearCombinationReranker when *vector_weight*,
+    ``ALAYA_HYBRID_WEIGHT``, or the active model's ``default_hybrid_weight`` is set.
+    Falls back to vector-only search if the FTS index is not available.
+    When rerank=True, applies a cross-encoder reranker on the top candidates
+    for higher precision (adds latency).
+    Returns list of {path, title, directory, score, chunk_index, text}.
     """
     if store.count() == 0:
         return []
 
     where = _build_filter(directory, tags, since, include_types, exclude_types)
-    # When reranking, fetch more candidates so the cross-encoder has a larger pool
-    candidate_limit = limit * 8 if rerank else limit * 4
+    # When reranking, cap the cross-encoder input pool so multi-chunk recall
+    # (e.g. limit=60) stays fast instead of scoring the whole vault.
+    if rerank:
+        rerank_pool = min(max(limit, 40), 60)
+        candidate_limit = max(rerank_pool * 2, 120)
+        dedup_limit = rerank_pool
+    else:
+        candidate_limit = max(limit * 4, 80)
+        dedup_limit = candidate_limit
 
     # Try native hybrid search (vector + FTS)
     results: list[dict] = []
@@ -418,21 +495,26 @@ def hybrid_search(
                 query, query_embedding, store, where, candidate_limit,
                 vector_weight=_resolve_hybrid_weight(vector_weight),
             )
-            results = _dedup_by_path(raw, candidate_limit)
+            results = _dedup_by_path(raw, dedup_limit, max_chunks_per_note=max_chunks_per_note)
         except _STORE_ERRORS as e:
             logger.debug("Native hybrid search failed, falling back to vector-only: %s", e)
 
     # Fallback: vector-only search
     if not results:
         try:
-            results = _vector_search(query_embedding, store, where, candidate_limit, candidate_limit)
+            results = _vector_search(
+                query_embedding, store, where, candidate_limit, dedup_limit,
+                max_chunks_per_note=max_chunks_per_note,
+            )
         except _STORE_ERRORS as e:
             logger.warning("hybrid_search failed for query %r: %s", query, e)
             return []
 
     # Optional cross-encoder reranking for higher precision
     if rerank and results:
-        results = _cross_encoder_rerank(query, results, limit)
+        results = _cross_encoder_rerank(
+            query, results, limit, max_chunks_per_note=max_chunks_per_note,
+        )
     else:
         results = results[:limit]
 
@@ -476,6 +558,7 @@ def _vector_search(
     where: str | None,
     fetch_limit: int,
     limit: int,
+    max_chunks_per_note: int = 1,
 ) -> list[dict]:
     """Vector-only ANN search using cosine distance so 1 - distance == cosine similarity."""
     table = store._get_table()
@@ -487,7 +570,7 @@ def _vector_search(
     if where:
         q = q.where(where)
     results = q.to_list()
-    return _dedup_by_path_vector(results, limit)
+    return _dedup_by_path_vector(results, limit, max_chunks_per_note=max_chunks_per_note)
 
 
 def vector_search(query_embedding: np.ndarray, store: VaultStore, limit: int = 10) -> list[dict]:
@@ -507,10 +590,11 @@ def keyword_search(
     limit: int = 10,
     include_types: list[str] | None = None,
     exclude_types: list[str] | None = None,
+    max_chunks_per_note: int = 1,
 ) -> list[dict]:
     """FTS-only search using BM25. Best for short exact-term queries.
 
-    Returns list of {path, title, directory, score, text}.
+    Returns list of {path, title, directory, score, chunk_index, text}.
     """
     if store.count() == 0 or not store.ensure_fts_index():
         return []
@@ -518,11 +602,11 @@ def keyword_search(
     where = _build_filter(directory, tags, since, include_types, exclude_types)
     try:
         table = store._get_table()
-        q = table.search(query, query_type="fts").limit(limit * 4)
+        q = table.search(query, query_type="fts").limit(max(limit * 4, 80))
         if where:
             q = q.where(where)
         results = q.to_list()
-        return _dedup_by_path(results, limit)
+        return _dedup_by_path(results, limit, max_chunks_per_note=max_chunks_per_note)
     except _STORE_ERRORS as e:
         logger.debug("keyword_search failed: %s", e)
         return []
@@ -589,8 +673,20 @@ def reset_reranker() -> None:
         _reranker_model_name = None
 
 
-def _cross_encoder_rerank(query: str, results: list[dict], limit: int) -> list[dict]:
-    """Rerank results using a cross-encoder for higher precision."""
+def _cross_encoder_rerank(
+    query: str,
+    results: list[dict],
+    limit: int,
+    max_chunks_per_note: int = 1,
+    rank_penalty: int = _DEFAULT_RANK_PENALTY,
+) -> list[dict]:
+    """Rerank results using a cross-encoder for higher precision.
+
+    When *max_chunks_per_note* > 1 and results carry ``path``, preserves the
+    same scale-invariant per-note rank diversity as ``_select_chunks_by_path``
+    so multiple chunks from one top note do not crowd out distinct notes at
+    small token budgets.
+    """
     try:
         model = _get_cross_encoder()
         pairs = [[query, r["text"]] for r in results]
@@ -599,6 +695,30 @@ def _cross_encoder_rerank(query: str, results: list[dict], limit: int) -> list[d
         logits = np.asarray(model.predict(pairs), dtype=float)
         probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -500.0, 500.0)))
         order = np.argsort(-logits, kind="stable")
+
+        if max_chunks_per_note > 1 and all("path" in r for r in results):
+            seen_per_path: dict[str, int] = {}
+            distinct_notes = 0
+            picked: list[tuple[int, float, dict]] = []
+            for idx in order:
+                i = int(idx)
+                path = results[i]["path"]
+                occ = seen_per_path.get(path, 0)
+                if occ >= max_chunks_per_note:
+                    continue
+                if occ == 0:
+                    eff_rank = distinct_notes
+                    distinct_notes += 1
+                else:
+                    eff_rank = distinct_notes + occ * rank_penalty
+                seen_per_path[path] = occ + 1
+                item = dict(results[i])
+                item["score"] = round(float(probs[i]), 3)
+                item["_logit"] = float(logits[i])
+                picked.append((eff_rank, -float(logits[i]), item))
+            picked.sort(key=lambda t: (t[0], t[1]))
+            return [t[2] for t in picked[:limit]]
+
         ranked = []
         for idx in order[:limit]:
             item = dict(results[int(idx)])
