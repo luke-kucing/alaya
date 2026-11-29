@@ -18,7 +18,6 @@ file; only the summary is printed.
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import logging
 import os
@@ -308,13 +307,10 @@ def decided_context(
 
 
 def _can_rerank() -> bool:
-    """Return True if the configured cross-encoder can be loaded (fastembed ONNX or sentence-transformers)."""
-    from alaya.index.store import DEFAULT_RERANKER_MODEL, _fastembed_reranker_models
+    """Return True if the configured reranker can be loaded (ONNX cross-encoder, late interaction, remote, or ST)."""
+    from alaya.index.reranker import can_rerank
 
-    model_name = os.environ.get("ALAYA_RERANKER_MODEL", DEFAULT_RERANKER_MODEL).strip() or DEFAULT_RERANKER_MODEL
-    if model_name in _fastembed_reranker_models():
-        return True
-    return importlib.util.find_spec("sentence_transformers") is not None
+    return can_rerank()
 
 
 def _warmup_models(variants: dict[str, dict]) -> None:
