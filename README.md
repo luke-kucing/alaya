@@ -280,6 +280,8 @@ updating. Profiles accept either spelling.
 | `get_tags` | All tags with counts |
 | `vault_stats` | Vault overview: note counts, directories, top tags |
 | `vault_graph` | Wikilink graph: orphans, hubs, topology |
+| `graph_query` | Query the bi-temporal knowledge graph neighborhood around a note or entity (with `max_chapter`/`as_of` gating) |
+| `graph_add_relations` | Persist typed bi-temporal entity relations into note frontmatter and the SQLite graph index |
 | `vault_health` | Index lag behind vault edits, reindex in progress, re-embed progress, embedder and store, failed paths |
 
 ### Write & capture

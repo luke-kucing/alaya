@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from alaya.index.embedder import chunk_note, embed_chunks
+from alaya.index.graph_store import get_graph_store, index_note_to_graph
 from alaya.index.store import delete_note_from_index, get_store, upsert_note
 from alaya.tools._locks import atomic_write
 from alaya.vault import iter_vault_md as _iter_vault_md
@@ -37,6 +38,7 @@ def reindex_all(vault_root: Path, store=None) -> ReindexResult:
     """
     if store is None:
         store = get_store(vault_root)
+    graph_store = get_graph_store(vault_root)
 
     start = time.monotonic()
     notes_indexed = 0
@@ -47,6 +49,10 @@ def reindex_all(vault_root: Path, store=None) -> ReindexResult:
         rel = str(md_file.relative_to(vault_root))
         seen_paths.add(rel)
         content = md_file.read_text()
+        try:
+            index_note_to_graph(rel, content, graph_store)
+        except Exception as e:
+            logger.debug("Graph index skipped for %s: %s", rel, e)
         chunks = chunk_note(rel, content)
         if not chunks:
             continue
@@ -65,6 +71,7 @@ def reindex_all(vault_root: Path, store=None) -> ReindexResult:
             if stale_path.startswith("_summaries/"):
                 continue
             delete_note_from_index(stale_path, store)
+            graph_store.delete_note(stale_path)
             notes_deleted += 1
     except Exception as e:
         logger.warning("Failed to clean up stale index entries: %s", e)
@@ -99,6 +106,7 @@ def reindex_incremental(vault_root: Path, store=None, state_path: Path | None = 
 
     if store is None:
         store = get_store(vault_root)
+    graph_store = get_graph_store(vault_root)
 
     state_file = state_path if state_path else vault_root / ".zk" / "index_state.json"
     raw_state: dict = json.loads(state_file.read_text()) if state_file.exists() else {}
@@ -148,6 +156,10 @@ def reindex_incremental(vault_root: Path, store=None, state_path: Path | None = 
             logger.warning("Skipping non-UTF8 file: %s", rel)
             new_state[rel] = {"mtime": mtime, "hash": file_hash}
             continue
+        try:
+            index_note_to_graph(rel, content, graph_store)
+        except Exception as e:
+            logger.debug("Graph index skipped for %s: %s", rel, e)
         chunks = chunk_note(rel, content)
         if chunks:
             embeddings = embed_chunks(chunks)
@@ -162,6 +174,7 @@ def reindex_incremental(vault_root: Path, store=None, state_path: Path | None = 
     deleted = set(prev_files) - set(new_state)
     for old_path in deleted:
         delete_note_from_index(old_path, store)
+        graph_store.delete_note(old_path)
 
     state_file.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(state_file, json.dumps({"_model": active_model, "files": new_state}, indent=2))

@@ -1,0 +1,162 @@
+"""Unit tests for the Markdown-native bi-temporal SQLite graph store and HippoRAG-2 PPR."""
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from alaya.index.graph_store import (
+    SqliteGraphStore,
+    extract_note_graph_data,
+    get_graph_store,
+    index_note_to_graph,
+    reset_graph_store,
+)
+from alaya.index.protocols import GraphStore
+from alaya.tools.graph import graph_add_relations, graph_query
+from alaya.tools.memory import memory_recall
+
+
+def _write(vault: Path, rel: str, content: str) -> Path:
+    p = vault / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    return p
+
+
+class TestSqliteGraphStore:
+    def teardown_method(self) -> None:
+        reset_graph_store()
+
+    def test_implements_graph_store_protocol(self, tmp_path: Path) -> None:
+        store = SqliteGraphStore(tmp_path / "graph.db")
+        assert isinstance(store, GraphStore)
+
+    def test_multihop_ppr_connects_notes_via_shared_entity(self, tmp_path: Path) -> None:
+        store = SqliteGraphStore(tmp_path / "graph.db")
+        # Note A and Note C share no wikilinks directly, only entity "Project Helios" via Note B.
+        index_note_to_graph(
+            "notes/a.md",
+            "---\ntitle: Kickoff\nrelations:\n  - src: Alice\n    relation: leads\n    dst: Project Helios\n---\nAlice kicked off work.\n",
+            store,
+        )
+        index_note_to_graph(
+            "notes/b.md",
+            "---\ntitle: Budget\nrelations:\n  - src: Project Helios\n    relation: funded_by\n    dst: Q4 Reserve\n---\nBudget approved.\n",
+            store,
+        )
+        index_note_to_graph(
+            "notes/unrelated.md",
+            "---\ntitle: Gardening\n---\nTomatoes need sunlight.\n",
+            store,
+        )
+
+        hits = store.ppr_search(["notes/a.md"], seed_terms=["Alice", "Project Helios"], limit=5)
+        paths = [h["path"] for h in hits]
+        assert paths == ["notes/b.md"]
+        assert "notes/unrelated.md" not in paths
+
+    def test_bitemporal_as_of_and_invalidation(self, tmp_path: Path) -> None:
+        store = SqliteGraphStore(tmp_path / "graph.db")
+        store.add_relations("notes/move.md", [
+            {
+                "src": "Luke", "relation": "lives_in", "dst": "Seattle",
+                "valid_from": "2020-01-01", "valid_to": "2024-06-01",
+            },
+            {
+                "src": "Luke", "relation": "lives_in", "dst": "Austin",
+                "valid_from": "2024-06-01",
+            },
+        ])
+
+        past = store.neighbors("Luke", hops=1, as_of="2023-01-01")
+        assert any(e["dst_label"] == "Seattle" for e in past)
+        assert not any(e["dst_label"] == "Austin" for e in past)
+
+        present = store.neighbors("Luke", hops=1, as_of="2025-01-01")
+        assert any(e["dst_label"] == "Austin" for e in present)
+        assert not any(e["dst_label"] == "Seattle" for e in present)
+
+        # Invalidate Austin as of 2026-01-01
+        updated = store.invalidate_edge("Luke", "lives_in", "Austin", valid_to="2026-01-01")
+        assert updated == 1
+        future = store.neighbors("Luke", hops=1, as_of="2026-06-01")
+        assert not any(e["dst_label"] == "Austin" for e in future)
+
+    def test_zero_spoiler_max_chapter_blocks_future_edges_in_ppr_and_recall(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path,
+            "lore/hero.md",
+            "---\ntitle: Hero\nvalid_from_chapter: 1\nrevealed_at_chapter: 1\n---\n"
+            "Hero wears an iron mask. See [[Mentor]].\n",
+        )
+        _write(
+            tmp_path,
+            "lore/mentor.md",
+            "---\ntitle: Mentor\nvalid_from_chapter: 1\nrevealed_at_chapter: 1\n---\n"
+            "Mentor trains the hero in swordplay.\n",
+        )
+        _write(
+            tmp_path,
+            "lore/twist.md",
+            "---\ntitle: Future Twist\nvalid_from_chapter: 1\nsource_chapter: 105\nrevealed_at_chapter: 105\n---\n"
+            "SPOILER_105: [[Mentor]] is secretly the villain.\n",
+        )
+
+        # Direct vector hit returns only hero.md; graph_expand must pull mentor.md at ch 80
+        # and MUST NEVER leak twist.md until ch 105!
+        fake_hits = [
+            {"path": "lore/hero.md", "title": "Hero", "score": 0.9, "chunk_index": 0, "text": "Hero wears an iron mask."}
+        ]
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.tools.search._run_corrective_search", return_value=fake_hits):
+            out80 = memory_recall("Hero", tmp_path, max_chapter=80, graph_expand=True)
+            assert "lore/mentor.md" in out80
+            assert "trains the hero in swordplay" in out80  # real body text loaded!
+            assert "SPOILER_105" not in out80
+            assert "lore/twist.md" not in out80
+
+            out105 = memory_recall("Hero", tmp_path, max_chapter=105, graph_expand=True)
+            assert "lore/twist.md" in out105
+            assert "SPOILER_105" in out105
+
+    def test_graph_add_relations_persists_frontmatter_and_graph_query_reads_it(self, tmp_path: Path) -> None:
+        _write(tmp_path, "projects/alaya.md", "---\ntitle: Alaya\n---\nLocal memory server.\n")
+
+        res = json.loads(graph_add_relations(
+            "projects/alaya.md",
+            [{"src": "Alaya", "relation": "uses", "dst": "LanceDB", "valid_from": "2025-01-01"}],
+            tmp_path,
+        ))
+        assert res["added"] == 1
+        assert "LanceDB" in (tmp_path / "projects/alaya.md").read_text()
+
+        # Deduplicates repeated writes
+        res2 = json.loads(graph_add_relations(
+            "projects/alaya.md",
+            [{"src": "Alaya", "relation": "uses", "dst": "LanceDB", "valid_from": "2025-01-01"}],
+            tmp_path,
+        ))
+        assert res2["added"] == 0
+
+        q = json.loads(graph_query("Alaya", tmp_path, hops=1))
+        assert q["edge_count"] >= 1
+        assert any(e["relation"] == "uses" and e["dst_label"] == "LanceDB" for e in q["edges"])
+
+    def test_extract_note_graph_data_handles_inline_tags_and_tuple_relations(self) -> None:
+        data = extract_note_graph_data(
+            "ideas/x.md",
+            "---\ntitle: X\ntags: [rag]\nrelations:\n  - [A, causes, B]\n---\nLink to [[Other|alias]] #graph\n",
+        )
+        assert data["links"] == ["Other"]
+        assert set(data["tags"]) == {"rag", "graph"}
+        assert data["relations"] == [{"src": "A", "relation": "causes", "dst": "B"}]
+
+    def test_graph_query_rejects_invalid_hops(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="hops"):
+            graph_query("anything", tmp_path, hops=0)
+
+    def test_get_graph_store_singleton(self, tmp_path: Path) -> None:
+        s1 = get_graph_store(tmp_path)
+        s2 = get_graph_store(tmp_path)
+        assert s1 is s2
