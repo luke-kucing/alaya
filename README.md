@@ -124,8 +124,8 @@ beside them; only the summary is printed.
 **Results** (post-#235–#240, all 470 answerable + 30 abstention questions; full
 write-up in [docs/benchmarks/longmemeval.md](docs/benchmarks/longmemeval.md)):
 with multi-chunk `memory_recall` (3 chunks/note, scale-invariant rank diversity)
-and `ALAYA_EMBEDDING_MODEL=embeddinggemma-300m` (defaults to weighted hybrid
-fusion `0.7`), a 4,000-token recall returns every gold session for **97.9%** of
+and the default `embeddinggemma-300m` model (weighted hybrid fusion `0.7`),
+a 4,000-token recall returns every gold session for **97.9%** of
 questions (`recall_all`) and puts the exact gold answer turn into context for
 **90.4%** of questions (`evidence_hit`, **+20.4 pp** over single-chunk recall
 and **+30.6 pp** over dense-only) at 1/27 of the 107k-token haystack, in 105 ms
@@ -183,7 +183,7 @@ indexing 130× faster (1.4 s per haystack, 37 ms query; **97.4%** `recall_all` /
 │                     │                                  │
 │  ┌──────────────────▼──────────────────────────────┐  │
 │  │              index/          providers/          │  │
-│  │  embedder.py (nomic ONNX+LRU)gitlab.py (glab)   │  │
+│  │  embedder.py (Gemma ONNX+LRU)gitlab.py (glab)   │  │
 │  │  store.py    (LanceDB)       github.py (gh)     │  │
 │  │  router.py   (query class.)                     │  │
 │  │  corrective.py (retry RAG)                      │  │
@@ -505,10 +505,10 @@ External issue CRUD (list, close, update) is handled by Claude Code natively via
 
 ### Embedding
 
-- **Model:** nomic-embed-text-v1.5 via fastembed (ONNX, no PyTorch required)
+- **Default model:** `google/embeddinggemma-300m` via fastembed (ONNX, no PyTorch required) with `default_hybrid_weight=0.7`
 - **Dimensions:** 768
-- **Prefixes:** `search_query:` for queries, `search_document:` for chunks
-- **Quantized variant:** `nomic-v1.5-q4` available via `ALAYA_EMBEDDING_MODEL` env var
+- **Prefixes:** `task: search result | query: ` for queries, `title: {title} | text: ` for chunks
+- **Swappable models:** `nomic-v1.5`, `nomic-v1.5-q4`, `potion-retrieval-32m` (130× faster static model), `qwen3-0.6b`, `qwen3-0.6b-q`, `arctic-m-long`, `granite-small-r2`, `jina-v3` via `ALAYA_EMBEDDING_MODEL`
 - **Hot-swap:** Changing the model triggers automatic background re-embedding
 - **Remote endpoint:** set `ALAYA_EMBEDDING_URL` to an OpenAI-compatible base URL (oMLX, vLLM, Ollama,
   OpenAI) to embed there instead of on local CPU. `ALAYA_EMBEDDING_MODEL` still picks the registry
@@ -551,10 +551,10 @@ Directory names are configurable via `alaya.toml` (see Configuration below). Not
 | Package manager | uv |
 | MCP framework | FastMCP |
 | Vault backend | zk CLI or Obsidian (pure Python) |
-| Vector store | LanceDB (local, Apache Arrow) |
-| Embeddings | nomic-embed-text-v1.5 (ONNX, no PyTorch) |
-| Search | Hybrid vector + BM25 via LanceDB with RRF reranking |
-| Reranking | jinaai/jina-reranker-v1-turbo-en (ONNX, optional) |
+| Vector store | LanceDB (local, Apache Arrow) or optional embedded Qdrant |
+| Embeddings | google/embeddinggemma-300m (ONNX, no PyTorch; swappable) |
+| Search | Hybrid vector + BM25 (weighted `0.7` / RRF) + optional learned-sparse & graph PPR |
+| Reranking | jina-reranker-v1-turbo-en, LateOn/ColBERT (cached float16 MaxSim), or HTTP `/rerank` |
 | PDF extraction | pymupdf4llm |
 | Web extraction | trafilatura |
 | File watching | watchdog |
@@ -577,7 +577,7 @@ Directory names are configurable via `alaya.toml` (see Configuration below). Not
 |---|---|---|
 | `ALAYA_VAULT_DIR` | Yes | Path to your vault (e.g. `~/notes`) |
 | `ZK_NOTEBOOK_DIR` | Compat | Backward-compatible alias for `ALAYA_VAULT_DIR` |
-| `ALAYA_EMBEDDING_MODEL` | No | Embedding model key (`nomic-v1.5`, `nomic-v1.5-q4`, `qwen3-0.6b`, `qwen3-0.6b-q`, `embeddinggemma-300m`, `arctic-m-long`, `granite-small-r2`, `potion-retrieval-32m`, `jina-v3`; default: `nomic-v1.5`) |
+| `ALAYA_EMBEDDING_MODEL` | No | Embedding model key (`embeddinggemma-300m`, `nomic-v1.5`, `nomic-v1.5-q4`, `qwen3-0.6b`, `qwen3-0.6b-q`, `arctic-m-long`, `granite-small-r2`, `potion-retrieval-32m`, `jina-v3`; default: `embeddinggemma-300m`) |
 | `ALAYA_INDEX_BACKEND` | No | Vector store backend (`lancedb` default, or optional embedded `qdrant` local mode) |
 | `ALAYA_GRAPH_BACKEND` | No | Bi-temporal knowledge graph backend (`sqlite` default) |
 | `ALAYA_SPARSE_MODEL` | No | Optional ONNX learned-sparse encoder for tri-modal retrieval (`minicoil`, `splade`, `opensearch-v3`, `bm42`) |
@@ -704,7 +704,7 @@ src/alaya/
 │   ├── gitlab.py       # glab CLI wrapper
 │   └── github.py       # gh CLI wrapper
 └── index/
-    ├── embedder.py     # chunk notes, embed via nomic ONNX (LRU-cached queries)
+    ├── embedder.py     # chunk notes, embed via ONNX (embeddinggemma-300m default, LRU-cached queries)
     ├── store.py        # LanceDB: upsert, delete, hybrid/keyword/vector search
     ├── router.py       # adaptive query classification
     ├── corrective.py   # retrieval quality check + query reformulation

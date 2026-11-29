@@ -109,7 +109,7 @@ MODELS: dict[str, EmbeddingModelConfig] = {
     ),
 }
 
-DEFAULT_MODEL_KEY = "nomic-v1.5"
+DEFAULT_MODEL_KEY = "embeddinggemma-300m"
 
 
 def get_active_model() -> EmbeddingModelConfig:

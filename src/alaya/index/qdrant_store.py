@@ -32,6 +32,16 @@ class QdrantLocalStore:
         self._client: Any = None
         self._needs_reindex = False
         self._has_sparse = get_sparse_encoder() is not None
+        self._late_vector_cache: Any = None
+
+    @property
+    def late_vector_cache(self):
+        """Lazy embedded SQLite float16 token-matrix cache for LateOn / ColBERT rerankers."""
+        if self._late_vector_cache is None:
+            from alaya.index.reranker import LateVectorCache
+
+            self._late_vector_cache = LateVectorCache(self.db_path.parent / "late_vectors.db")
+        return self._late_vector_cache
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -99,6 +109,21 @@ class QdrantLocalStore:
                     },
                 ))
             self._get_client().upsert(collection_name=_COLLECTION, points=points)
+
+        from alaya.index.reranker import (
+            LateInteractionReranker,
+            get_reranker,
+            is_late_interaction_active,
+        )
+
+        if is_late_interaction_active():
+            try:
+                reranker = get_reranker()
+                if isinstance(reranker, LateInteractionReranker):
+                    reranker.set_cache(self.late_vector_cache)
+                    reranker.precompute_documents([c.text for c in chunks])
+            except Exception as e:
+                logger.warning("Failed to precompute late-interaction vectors for %s: %s", path, e)
 
     def delete_note(self, path: str) -> None:
         from qdrant_client.models import FieldCondition, Filter, MatchValue
@@ -196,7 +221,9 @@ class QdrantLocalStore:
         dedup_limit = min(max(limit, 40), 60) if rerank else candidate_limit
         results = _dedup_by_path(raw, dedup_limit, max_chunks_per_note=max_chunks_per_note)
         if rerank and results:
-            return _cross_encoder_rerank(query, results, limit, max_chunks_per_note=max_chunks_per_note)
+            return _cross_encoder_rerank(
+                query, results, limit, max_chunks_per_note=max_chunks_per_note, store=self,
+            )
         return results[:limit]
 
     def vector_search(self, query_embedding: np.ndarray, limit: int = 10) -> list[dict]:
