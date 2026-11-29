@@ -114,19 +114,24 @@ make eval EVAL_ARGS="--per-type 10"         # ~30 min on a laptop CPU
 make eval                                   # all 470 questions, ~3 h
 ```
 
-It sweeps `budget_tokens` (1000/2000/4000) and the `base`, `hyde` and `rerank`
-pipeline variants plus `bm25` / `dense` baselines (`rerank` needs `uv sync --extra rerank`, else it is skipped).
+It sweeps `budget_tokens` (1000/2000/4000) and pipeline variants (`base`, `lcr-0.7/0.8/0.9`,
+`rerank`, `decide-rel-2/4`, `hyde`) plus `bm25` / `dense` baselines (`rerank` uses
+`fastembed`'s 8K ONNX cross-encoder by default, no PyTorch needed). Pass
+`--include-abstention` to also score the 30 `*_abs` abstention questions.
 Results go to `tests/eval/results/<date>-<sha>.{json,md}`, with the full log
 beside them; only the summary is printed.
 
-**Results** (`main` @ `908a2db`, all 470 questions; full write-up in
+**Results** (post-#231, all 470 answerable questions; full write-up in
 [docs/benchmarks/longmemeval.md](docs/benchmarks/longmemeval.md)): a 4000-token
-recall returns every gold session for 94.5% of questions (`recall_all`) at 1/27 of
-the 107k-token haystack, with the default `nomic-v1.5` embedder. That beats BM25
-(0.909) and dense-only (0.906) retrieval on the same index at 4k; at 1k and 2k
-they tie. Median query is 113 ms with no LLM calls. With
-`ALAYA_EMBEDDING_MODEL=embeddinggemma-300m` it reaches 0.966, though plain dense
-search with that embedder scores 0.979.
+recall returns every gold session for **96.2%** of questions (`recall_all`,
+`0.904` at 2k, `0.811` at 1k) at 1/27 of the 107k-token haystack with the default
+`nomic-v1.5` embedder—beating BM25 (`0.915`) and dense-only (`0.943`) at every
+budget, with 92 ms median query latency and no LLM calls. With
+`ALAYA_EMBEDDING_MODEL=embeddinggemma-300m` and `ALAYA_HYBRID_WEIGHT=0.7` it
+reaches **0.987** session `recall_all` (matching dense-only) while lifting
+chunk-level `evidence_hit` by +10.2 points (`0.700` vs `0.598`).
+`ALAYA_EMBEDDING_MODEL=potion-retrieval-32m` matches `nomic-v1.5` (`0.964` at 4k)
+while indexing 200× faster (1.1 s per haystack, 28 ms query).
 
 ## Philosophy
 
