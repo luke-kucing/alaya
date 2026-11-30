@@ -25,9 +25,10 @@ from typing import Any
 import numpy as np
 import yaml
 
+from alaya.vault import extract_wikilinks
+
 logger = logging.getLogger(__name__)
 
-_WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
 _INLINE_TAG_RE = re.compile(r"(?<!\w)#([A-Za-z][A-Za-z0-9_/-]*)")
 _FM_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
 
@@ -75,12 +76,11 @@ def extract_note_graph_data(rel_path: str, content: str) -> dict[str, Any]:
     meta, body = _parse_frontmatter_full(content)
     title = _parse_str(meta.get("title")) or Path(rel_path).stem
 
-    # Wikilinks across body (plus any wikilinks inside frontmatter string values)
+    # Wikilinks across body
     links: list[str] = []
     seen_links: set[str] = set()
-    for m in _WIKILINK_RE.finditer(body):
-        target = m.group(1).strip()
-        if target and target not in seen_links:
+    for target in extract_wikilinks(body):
+        if target not in seen_links:
             seen_links.add(target)
             links.append(target)
 

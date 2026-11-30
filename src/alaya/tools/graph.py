@@ -1,16 +1,18 @@
 """Graph tool: vault_graph."""
 import json
-import re
 from collections import Counter
 from pathlib import Path
 
 from fastmcp import FastMCP
-from alaya.vault import parse_note
-from alaya.vault import iter_vault_md as _iter_vault_md
+from alaya.vault import (
+    extract_wikilinks,
+    iter_vault_md as _iter_vault_md,
+    parse_frontmatter,
+    parse_note,
+    resolve_note_path,
+    set_frontmatter_field,
+)
 from alaya.backend.protocol import LinkResolution
-
-# Matches [[Title]] and [[Title|alias]]
-_WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
 
 
 def _build_key_to_path(
@@ -71,8 +73,9 @@ def vault_graph(
                 "directory": top_dir,
             }
 
-            for match in _WIKILINK_RE.finditer(content):
-                edges.append((rel, match.group(1).strip()))
+            strip_folder = link_resolution == LinkResolution.FILENAME
+            for target in extract_wikilinks(content, strip_folder=strip_folder):
+                edges.append((rel, target))
 
     # Build key -> path lookup based on link resolution strategy
     key_to_path = _build_key_to_path(nodes, link_resolution)
@@ -157,11 +160,8 @@ def graph_add_relations(
     ``valid_from``, ``valid_to``, ``valid_from_chapter``, ``valid_to_chapter``,
     ``revealed_at_chapter``, and ``confidence``.
     """
-    import yaml
-
-    from alaya.index.graph_store import _FM_RE, get_graph_store, index_note_to_graph
-    from alaya.tools._locks import atomic_write
-    from alaya.vault import resolve_note_path
+    from alaya.index.graph_store import get_graph_store, index_note_to_graph
+    from alaya.tools._locks import atomic_write, get_path_lock
 
     if not relations:
         raise ValueError("relations must be a non-empty list")
@@ -172,42 +172,36 @@ def graph_add_relations(
         cleaned.append(dict(item))
 
     note_file = resolve_note_path(source_path, vault)
-    if not note_file.exists():
-        raise FileNotFoundError(f"Note not found: {source_path}")
-
     rel_path = str(note_file.relative_to(vault.resolve()))
-    content = note_file.read_text()
-    match = _FM_RE.match(content)
-    if match:
-        meta = yaml.safe_load(match.group(1)) or {}
-        if not isinstance(meta, dict):
-            meta = {}
-        body = content[match.end():]
-    else:
-        meta = {}
-        body = content
 
-    existing = meta.get("relations")
-    if not isinstance(existing, list):
-        existing = []
-    # Deduplicate exact (src, relation, dst, valid_from, valid_to) entries
-    seen = {
-        (r.get("src"), r.get("relation"), r.get("dst"), r.get("valid_from"), r.get("valid_to"))
-        for r in existing
-        if isinstance(r, dict)
-    }
-    added = 0
-    for item in cleaned:
-        sig = (item.get("src"), item.get("relation"), item.get("dst"), item.get("valid_from"), item.get("valid_to"))
-        if sig not in seen:
-            existing.append(item)
-            seen.add(sig)
-            added += 1
-    meta["relations"] = existing
+    with get_path_lock(note_file):
+        if not note_file.exists():
+            raise FileNotFoundError(f"Note not found: {source_path}")
 
-    fm_text = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True).strip()
-    updated = f"---\n{fm_text}\n---\n\n{body.lstrip()}"
-    atomic_write(note_file, updated)
+        content = note_file.read_text()
+        meta, _ = parse_frontmatter(content)
+
+        existing = meta.get("relations")
+        if not isinstance(existing, list):
+            existing = []
+        else:
+            existing = list(existing)
+        # Deduplicate exact (src, relation, dst, valid_from, valid_to) entries
+        seen = {
+            (r.get("src"), r.get("relation"), r.get("dst"), r.get("valid_from"), r.get("valid_to"))
+            for r in existing
+            if isinstance(r, dict)
+        }
+        added = 0
+        for item in cleaned:
+            sig = (item.get("src"), item.get("relation"), item.get("dst"), item.get("valid_from"), item.get("valid_to"))
+            if sig not in seen:
+                existing.append(item)
+                seen.add(sig)
+                added += 1
+
+        updated = set_frontmatter_field(content, "relations", existing)
+        atomic_write(note_file, updated)
 
     graph_store = get_graph_store(vault)
     index_note_to_graph(rel_path, updated, graph_store)

@@ -105,10 +105,13 @@ class TestDeleteNote:
         assert result == "archives/voice-capture.md"
 
     def test_reason_written_to_frontmatter(self, vault: Path) -> None:
+        from alaya.vault import parse_frontmatter
+
         delete_note("ideas/voice-capture.md", vault, reason="superseded by voice-pipeline project")
         content = (vault / "archives/voice-capture.md").read_text()
+        meta, _ = parse_frontmatter(content)
         # reason must be in frontmatter, not appended to body
-        assert "archived_reason: superseded by voice-pipeline project" in content
+        assert meta["archived_reason"] == "superseded by voice-pipeline project"
         # frontmatter closes before body content
         fm_end = content.index("---", 4)  # second --- (first is at 0)
         reason_pos = content.index("archived_reason")

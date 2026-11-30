@@ -27,6 +27,14 @@ class ReindexResult:
     notes_deleted: int = 0
 
 
+def _iter_indexable_md(vault_root: Path):
+    """Yield vault .md notes, excluding raw/ drop-in staging files (persisted on ingest)."""
+    for md_file in _iter_vault_md(vault_root):
+        if "raw" in md_file.relative_to(vault_root).parts:
+            continue
+        yield md_file
+
+
 def _bytes_hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -46,7 +54,7 @@ def reindex_all(vault_root: Path, store=None) -> ReindexResult:
     chunks_created = 0
     seen_paths: set[str] = set()
 
-    for md_file in _iter_vault_md(vault_root):
+    for md_file in _iter_indexable_md(vault_root):
         rel = str(md_file.relative_to(vault_root))
         seen_paths.add(rel)
         content = md_file.read_text()
@@ -126,7 +134,7 @@ def reindex_incremental(vault_root: Path, store=None, state_path: Path | None = 
     notes_skipped = 0
     start = time.monotonic()
 
-    for md_file in _iter_vault_md(vault_root):
+    for md_file in _iter_indexable_md(vault_root):
         rel = str(md_file.relative_to(vault_root))
         try:
             mtime = md_file.stat().st_mtime
@@ -212,7 +220,7 @@ def reembed_background(vault_root: Path, from_model: str, to_model: str, store=N
     if store is None:
         store = get_store(vault_root)
 
-    md_files = list(_iter_vault_md(vault_root))
+    md_files = list(_iter_indexable_md(vault_root))
     total = len(md_files)
     health.start_migration(from_model, to_model, total)
     logger.info("Background re-embed started: %s -> %s (%d notes)", from_model, to_model, total)

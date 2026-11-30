@@ -26,10 +26,16 @@ import yaml
 from fastmcp import FastMCP
 
 from alaya.events import EventType, NoteEvent, emit
-from alaya.index.graph_store import _FM_RE, get_graph_store, index_note_to_graph
+from alaya.index.graph_store import get_graph_store, index_note_to_graph
 from alaya.tokens import count_tokens
-from alaya.tools._locks import atomic_write
-from alaya.vault import iter_vault_md, resolve_note_path
+from alaya.tools._locks import atomic_write, get_path_lock
+from alaya.vault import (
+    iter_vault_md,
+    parse_frontmatter,
+    resolve_note_path,
+    set_frontmatter_field,
+    slugify,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,22 +66,8 @@ Rules:
 - Return valid JSON only."""
 
 
-def _slugify(text: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
-    return slug[:64] or "entry"
-
-
 def _parse_fm(content: str) -> tuple[dict[str, Any], str]:
-    match = _FM_RE.match(content)
-    if not match:
-        return {}, content
-    try:
-        meta = yaml.safe_load(match.group(1))
-        if not isinstance(meta, dict):
-            meta = {}
-    except yaml.YAMLError:
-        meta = {}
-    return meta, content[match.end():]
+    return parse_frontmatter(content)
 
 
 def _needs_consolidation(path: Path, meta: dict[str, Any]) -> bool:
@@ -193,14 +185,12 @@ def memory_consolidation_queue(
 
 def _stamp_consolidated(vault: Path, rel_path: str, timestamp: str) -> bool:
     note_file = resolve_note_path(rel_path, vault)
-    if not note_file.exists():
-        return False
-    content = note_file.read_text()
-    meta, body = _parse_fm(content)
-    meta["consolidated_at"] = timestamp
-    fm_text = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True).strip()
-    updated = f"---\n{fm_text}\n---\n\n{body.lstrip()}"
-    atomic_write(note_file, updated)
+    with get_path_lock(note_file):
+        if not note_file.exists():
+            return False
+        content = note_file.read_text()
+        updated = set_frontmatter_field(content, "consolidated_at", timestamp)
+        atomic_write(note_file, updated)
     return True
 
 
@@ -228,7 +218,7 @@ def _write_memory_card(
     ]
 
     subdir = "memory/preferences" if kind == "preference" else "memory/facts"
-    rel_path = f"{subdir}/{_slugify(title)}.md"
+    rel_path = f"{subdir}/{slugify(title, default='entry')}.md"
     target = resolve_note_path(rel_path, vault)
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -252,8 +242,9 @@ def _write_memory_card(
     if source_links:
         source_section = "\n\n## Provenance\n" + "\n".join(f"- {lnk}" for lnk in source_links) + "\n"
     content = f"---\n{fm_text}\n---\n\n{statement}{source_section}"
-    existed = target.exists()
-    atomic_write(target, content)
+    with get_path_lock(target):
+        existed = target.exists()
+        atomic_write(target, content)
 
     emit(NoteEvent(EventType.MODIFIED if existed else EventType.CREATED, rel_path))
     index_note_to_graph(rel_path, content, get_graph_store(vault))

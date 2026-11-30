@@ -362,9 +362,7 @@ def main(argv: list[str] | None = None) -> None:
     profile_name = get_profile_name(args.profile)
     import asyncio
     try:
-        asyncio.get_event_loop().run_until_complete(
-            apply_profile(mcp, profile_name, vault_root)
-        )
+        asyncio.run(apply_profile(mcp, profile_name, vault_root))
     except ProfileError as e:
         logger.error("Tool profile error: %s", e)
         raise SystemExit(1)

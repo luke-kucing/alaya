@@ -94,6 +94,8 @@ class VaultEventHandler(FileSystemEventHandler):
 
     def _debounced_upsert(self, src_path: str) -> None:
         """Schedule a debounced NoteEvent emission — resets on rapid saves."""
+        if "raw" in Path(self._relative(src_path)).parts:
+            return
         with self._lock:
             if src_path in self._timers:
                 self._timers[src_path].cancel()

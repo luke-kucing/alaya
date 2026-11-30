@@ -1,7 +1,6 @@
 """ObsidianBackend: pure-Python vault backend for Obsidian vaults."""
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 import yaml
@@ -12,9 +11,7 @@ from alaya.backend.protocol import (
     TagEntry,
     VaultConfig,
 )
-from alaya.vault import _yaml_quote, iter_vault_md
-
-_WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
+from alaya.vault import _yaml_quote, extract_wikilinks, iter_vault_md
 
 
 class ObsidianBackend:
@@ -122,13 +119,10 @@ class ObsidianBackend:
             except OSError:
                 continue
 
-            for match in _WIKILINK_RE.finditer(content):
-                link_text = match.group(1).strip()
-                if link_text == target_stem:
-                    meta = self.parse_frontmatter(content)
-                    title = meta.get("title", "") or md_file.stem
-                    entries.append(LinkEntry(path=rel, title=title))
-                    break
+            if target_stem in extract_wikilinks(content, strip_folder=True):
+                meta = self.parse_frontmatter(content)
+                title = meta.get("title", "") or md_file.stem
+                entries.append(LinkEntry(path=rel, title=title))
 
         return entries
 
@@ -153,7 +147,7 @@ class ObsidianBackend:
         except OSError:
             return []
 
-        # Build stem -> (path, title) lookup
+        # Build stem -> (path, title) lookup (shortest path wins, matching Obsidian)
         stem_to_note: dict[str, tuple[str, str]] = {}
         for md_file in iter_vault_md(self.config.root):
             rel = str(md_file.relative_to(self.config.root))
@@ -163,12 +157,13 @@ class ObsidianBackend:
                 continue
             meta = self.parse_frontmatter(c)
             title = meta.get("title", "") or md_file.stem
-            stem_to_note[md_file.stem] = (rel, title)
+            existing = stem_to_note.get(md_file.stem)
+            if existing is None or (len(rel), rel) < (len(existing[0]), existing[0]):
+                stem_to_note[md_file.stem] = (rel, title)
 
         entries: list[LinkEntry] = []
         seen = set()
-        for match in _WIKILINK_RE.finditer(content):
-            link_text = match.group(1).strip()
+        for link_text in extract_wikilinks(content, strip_folder=True):
             if link_text in seen:
                 continue
             seen.add(link_text)
@@ -275,21 +270,27 @@ class ObsidianBackend:
 
     def resolve_wikilink(self, link_text: str) -> Path | None:
         """Resolve a filename-based wikilink to a file path (shortest path wins)."""
+        clean = link_text.split("|", 1)[0].split("#", 1)[0].strip()
+        if "/" in clean:
+            clean = clean.rsplit("/", 1)[-1].strip()
+        if not clean:
+            return None
+
         if self.cache:
-            rel = self.cache.stem_to_path(link_text)
+            rel = self.cache.stem_to_path(clean)
             return (self.config.root / rel) if rel else None
 
         candidates: list[Path] = []
 
         for md_file in iter_vault_md(self.config.root):
-            if md_file.stem == link_text:
+            if md_file.stem == clean:
                 candidates.append(md_file)
 
         if not candidates:
             return None
 
         # Obsidian uses shortest-path resolution when multiple files share a stem
-        candidates.sort(key=lambda p: len(str(p.relative_to(self.config.root))))
+        candidates.sort(key=lambda p: (len(str(p.relative_to(self.config.root))), str(p.relative_to(self.config.root))))
         return candidates[0]
 
     def parse_frontmatter(self, content: str) -> dict:

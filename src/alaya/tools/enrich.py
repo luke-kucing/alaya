@@ -10,6 +10,7 @@ from pathlib import Path
 from fastmcp import FastMCP
 
 from alaya.errors import INVALID_ARGUMENT, error
+from alaya.vault import slugify as _slugify
 
 logger = logging.getLogger(__name__)
 
@@ -243,13 +244,6 @@ def store_summary(
         return error(INVALID_ARGUMENT, f"Failed to store summary: {e}")
 
     return f"Stored summary `{summary_title}` covering {len(paths)} notes."
-
-
-def _slugify(text: str) -> str:
-    """Simple slug: lowercase, replace spaces with hyphens, drop non-alnum."""
-    import re
-    slug = re.sub(r"[^\w\s-]", "", text.lower())
-    return re.sub(r"[\s_]+", "-", slug).strip("-")
 
 
 # --- FastMCP tool registration ---

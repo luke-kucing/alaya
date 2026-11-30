@@ -255,7 +255,7 @@ def create_task(
     title: str, vault: Path, body: str = "", blocked_by: list[str] | None = None, backend=None,
 ) -> dict:
     """Create an open task note. Fails if a task of that name exists."""
-    from alaya.tools.write import _slugify
+    from alaya.vault import slugify as _slugify
 
     name = _task_name(_slugify(title))
     blockers = [f"[[{_task_name(b)}]]" for b in blocked_by or []]
