@@ -6,6 +6,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Protocol
 
+from alaya.vault import _SKIP_DIRS
+
 
 class LinkResolution(Enum):
     """How wikilinks are resolved to note files."""
@@ -40,7 +42,7 @@ class VaultConfig:
     default_external_dir: str = "projects"
 
     # Directories to skip during full-vault scans
-    skip_dirs: frozenset[str] = frozenset({".zk", ".obsidian", ".git", ".venv", "__pycache__", ".trash"})
+    skip_dirs: frozenset[str] = _SKIP_DIRS
 
     @property
     def data_dir(self) -> Path:

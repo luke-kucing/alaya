@@ -100,8 +100,9 @@ def move_note(relative_path: str, destination_dir: str, vault: Path) -> str:
         if dest.exists():
             raise FileExistsError(f"A note already exists at {dest.relative_to(vault)}")
         shutil.move(str(src), str(dest))
-    new_relative = str(dest.relative_to(vault))
-    emit(NoteEvent(EventType.MOVED, new_relative, old_path=relative_path))
+    old_relative = str(src.relative_to(vault.resolve()))
+    new_relative = str(dest.relative_to(vault.resolve()))
+    emit(NoteEvent(EventType.MOVED, new_relative, old_path=old_relative))
     return new_relative
 
 
@@ -140,10 +141,11 @@ def rename_note(relative_path: str, new_title: str, vault: Path, backend=None) -
 
     # MOVED before the rewrite: the rewrite emits MODIFIED for linking notes,
     # which may include dest itself, and must land after the index path moves
-    new_relative = str(dest.relative_to(vault))
-    emit(NoteEvent(EventType.MOVED, new_relative, old_path=relative_path))
-    # MOVED only rewrites the path in the index; re-embed so the new title
-    # (and the "From note: <title>" chunk prefix) replaces the old one
+    old_relative = str(src.relative_to(vault.resolve()))
+    new_relative = str(dest.relative_to(vault.resolve()))
+    emit(NoteEvent(EventType.MOVED, new_relative, old_path=old_relative))
+    # MOVED re-indexes the note cleanly in server._register_index_listener;
+    # keep MODIFIED for any listener that handles title updates on MODIFIED.
     emit(NoteEvent(EventType.MODIFIED, new_relative))
 
     # update all [[old_key]] -> [[new_key]] across vault
@@ -183,8 +185,9 @@ def delete_note(relative_path: str, vault: Path, reason: str | None = None, arch
                 counter += 1
         shutil.move(str(src), str(dest))
 
+    old_relative = str(src.relative_to(vault.resolve()))
     archive_relative = str(dest.relative_to(vault.resolve()))
-    emit(NoteEvent(EventType.DELETED, relative_path))
+    emit(NoteEvent(EventType.DELETED, old_relative))
     return archive_relative
 
 

@@ -649,7 +649,7 @@ def memory_stale(
 
     if budget_tokens <= 0 or limit <= 0:
         raise ValueError("budget_tokens and limit must be positive")
-    root = resolve_note_path(scope, vault) if scope else vault.resolve()
+    root = resolve_note_path(scope, vault, allow_dir=True) if scope else vault.resolve()
     link_re = re.compile(r"\[\[([^\]|#]+)")
 
     now = datetime.now(UTC)

@@ -775,7 +775,12 @@ def get_graph_store(vault: Path, data_dir: Path | None = None) -> Any:
         return _graph_cache[resolved]
     with _graph_lock:
         if resolved not in _graph_cache:
-            base_dir = data_dir if data_dir else resolved / ".zk"
+            if data_dir is not None:
+                base_dir = data_dir
+            else:
+                from alaya.backend.config import resolve_data_dir
+
+                base_dir = resolve_data_dir(resolved)
             db_path = base_dir / "graph.db"
             backend = os.environ.get("ALAYA_GRAPH_BACKEND", "sqlite").strip().lower() or "sqlite"
             if backend in _graph_backends:

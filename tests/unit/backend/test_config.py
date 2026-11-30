@@ -24,8 +24,14 @@ class TestDetectVaultType:
 
     def test_zk_wins_when_both_exist(self, tmp_path: Path) -> None:
         (tmp_path / ".zk").mkdir()
+        (tmp_path / ".zk" / "config.toml").write_text("[note]\n")
         (tmp_path / ".obsidian").mkdir()
         assert detect_vault_type(tmp_path) == "zk"
+
+    def test_obsidian_rescued_when_stray_zk_vectors_exists(self, tmp_path: Path) -> None:
+        (tmp_path / ".obsidian").mkdir()
+        (tmp_path / ".zk" / "vectors").mkdir(parents=True)
+        assert detect_vault_type(tmp_path) == "obsidian"
 
     def test_raises_when_neither(self, tmp_path: Path) -> None:
         with pytest.raises(ConfigError, match="Cannot detect"):

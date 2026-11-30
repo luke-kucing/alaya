@@ -1,48 +1,82 @@
 """Unit tests for the file watcher — filesystem events are simulated."""
+import os
+import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-
+from alaya.events import EventType
 from alaya.watcher import VaultEventHandler
 
 
 class TestVaultEventHandler:
     def _make_handler(self, vault: Path) -> VaultEventHandler:
-        mock_store = MagicMock()
-        return VaultEventHandler(vault=vault, store=mock_store)
+        return VaultEventHandler(vault=vault, store=MagicMock())
 
-    def test_md_file_created_triggers_upsert(self, vault: Path) -> None:
+    def test_md_file_created_emits_modified_event(self, vault: Path) -> None:
         handler = self._make_handler(vault)
         src_path = str(vault / "projects/new-note.md")
         (vault / "projects/new-note.md").write_text("---\ntitle: new-note\ndate: 2026-02-28\n---\n\nContent.\n")
 
-        # bypass debounce by calling _do_upsert directly
-        with patch("alaya.watcher.upsert_note") as mock_upsert, \
-             patch("alaya.watcher.chunk_note", return_value=[MagicMock()]), \
-             patch("alaya.watcher.embed_chunks", return_value=[MagicMock()]):
+        with patch("alaya.watcher.emit") as mock_emit:
             handler._do_upsert(src_path)
-            mock_upsert.assert_called_once()
+            mock_emit.assert_called_once()
+            ev = mock_emit.call_args.args[0]
+            assert ev.event_type == EventType.MODIFIED
+            assert ev.path == "projects/new-note.md"
 
-    def test_md_file_modified_triggers_upsert(self, vault: Path) -> None:
+    def test_md_file_modified_emits_modified_event(self, vault: Path) -> None:
         handler = self._make_handler(vault)
         src_path = str(vault / "projects/second-brain.md")
 
-        # bypass debounce by calling _do_upsert directly
-        with patch("alaya.watcher.upsert_note") as mock_upsert, \
-             patch("alaya.watcher.chunk_note", return_value=[MagicMock()]), \
-             patch("alaya.watcher.embed_chunks", return_value=[MagicMock()]):
+        with patch("alaya.watcher.emit") as mock_emit:
             handler._do_upsert(src_path)
-            mock_upsert.assert_called_once()
+            mock_emit.assert_called_once()
+            ev = mock_emit.call_args.args[0]
+            assert ev.event_type == EventType.MODIFIED
+            assert ev.path == "projects/second-brain.md"
 
-    def test_md_file_deleted_triggers_delete(self, vault: Path) -> None:
+    def test_md_file_deleted_emits_deleted_event(self, vault: Path) -> None:
         handler = self._make_handler(vault)
         event = MagicMock()
         event.is_directory = False
         event.src_path = str(vault / "projects/second-brain.md")
 
-        with patch("alaya.watcher.delete_note_from_index") as mock_delete:
+        with patch("alaya.watcher.emit") as mock_emit:
             handler.on_deleted(event)
-            mock_delete.assert_called_once()
+            mock_emit.assert_called_once()
+            ev = mock_emit.call_args.args[0]
+            assert ev.event_type == EventType.DELETED
+            assert ev.path == "projects/second-brain.md"
+
+    def test_md_file_moved_emits_moved_event(self, vault: Path) -> None:
+        handler = self._make_handler(vault)
+        event = MagicMock()
+        event.is_directory = False
+        event.src_path = str(vault / "projects/second-brain.md")
+        event.dest_path = str(vault / "projects/renamed.md")
+
+        with patch("alaya.watcher.emit") as mock_emit:
+            handler.on_moved(event)
+            mock_emit.assert_called_once()
+            ev = mock_emit.call_args.args[0]
+            assert ev.event_type == EventType.MOVED
+            assert ev.old_path == "projects/second-brain.md"
+            assert ev.path == "projects/renamed.md"
+
+    def test_atomic_temp_rename_to_md_triggers_upsert(self, vault: Path, wait_until) -> None:
+        handler = VaultEventHandler(vault=vault, store=MagicMock(), debounce_seconds=0.02)
+        event = MagicMock()
+        event.is_directory = False
+        event.src_path = str(vault / "projects/second-brain.md.tmp")
+        event.dest_path = str(vault / "projects/second-brain.md")
+
+        with patch("alaya.watcher.emit") as mock_emit:
+            handler.on_moved(event)
+            wait_until(lambda: mock_emit.called, settle=0.05)
+            ev = mock_emit.call_args.args[0]
+            assert ev.event_type == EventType.MODIFIED
+            assert ev.path == "projects/second-brain.md"
 
     def test_non_md_file_ignored(self, vault: Path) -> None:
         handler = self._make_handler(vault)
@@ -50,9 +84,9 @@ class TestVaultEventHandler:
         event.is_directory = False
         event.src_path = str(vault / "raw/image.png")
 
-        with patch("alaya.watcher.upsert_note") as mock_upsert:
+        with patch("alaya.watcher.emit") as mock_emit:
             handler.on_created(event)
-            mock_upsert.assert_not_called()
+            mock_emit.assert_not_called()
 
     def test_zk_dir_ignored(self, vault: Path) -> None:
         handler = self._make_handler(vault)
@@ -60,29 +94,22 @@ class TestVaultEventHandler:
         event.is_directory = False
         event.src_path = str(vault / ".zk/notebook.db")
 
-        with patch("alaya.watcher.upsert_note") as mock_upsert:
+        with patch("alaya.watcher.emit") as mock_emit:
             handler.on_modified(event)
-            mock_upsert.assert_not_called()
+            mock_emit.assert_not_called()
 
     def test_pdf_in_raw_triggers_ingest(self, vault: Path, wait_until) -> None:
         handler = self._make_handler(vault)
-        event = MagicMock()
-        event.is_directory = False
         src_path = str(vault / "raw/paper.pdf")
-        event.src_path = src_path
         (vault / "raw").mkdir(exist_ok=True)
         (vault / "raw/paper.pdf").write_bytes(b"%PDF-1.4 fake")
 
-        # patch ingest at the module level where watcher imported it
         with patch("alaya.watcher.ingest") as mock_ingest:
-            # call _trigger_ingest directly to avoid thread timing issues
             handler._trigger_ingest(src_path)
-            wait_until(lambda: mock_ingest.called, settle=0.05)  # daemon thread
+            wait_until(lambda: mock_ingest.called, settle=0.05)
             mock_ingest.assert_called_once()
 
     def test_stop_waits_for_ingest_threads(self, vault: Path) -> None:
-        """stop() must join all in-flight ingest threads before returning."""
-        import time
         handler = self._make_handler(vault)
         completed = []
 
@@ -96,15 +123,11 @@ class TestVaultEventHandler:
 
         with patch("alaya.watcher.ingest", side_effect=slow_ingest):
             handler._trigger_ingest(src_path)
-            # thread is running — completed is still empty
             assert completed == []
             handler.stop(timeout=5.0)
-            # after stop(), the thread must have finished
             assert completed == [src_path]
 
     def test_stop_warns_on_slow_thread(self, vault: Path) -> None:
-        """stop() logs a warning if a thread exceeds the timeout."""
-        import time
         handler = self._make_handler(vault)
 
         def hung_ingest(src, vault):
@@ -117,9 +140,8 @@ class TestVaultEventHandler:
         with patch("alaya.watcher.ingest", side_effect=hung_ingest), \
              patch("alaya.watcher.logger") as mock_log:
             handler._trigger_ingest(src_path)
-            handler.stop(timeout=0.05)  # expire immediately
+            handler.stop(timeout=0.05)
             mock_log.warning.assert_called_once()
-            # cleanup: thread is daemon so it won't block test exit
 
     def test_directory_events_ignored(self, vault: Path) -> None:
         handler = self._make_handler(vault)
@@ -127,17 +149,16 @@ class TestVaultEventHandler:
         event.is_directory = True
         event.src_path = str(vault / "projects/new-dir")
 
-        with patch("alaya.watcher.upsert_note") as mock_upsert:
+        with patch("alaya.watcher.emit") as mock_emit:
             handler.on_created(event)
-            mock_upsert.assert_not_called()
+            mock_emit.assert_not_called()
 
-    def test_upsert_error_is_logged_not_raised(self, vault: Path) -> None:
+    def test_emit_error_is_logged_not_raised(self, vault: Path) -> None:
         handler = self._make_handler(vault)
         src_path = str(vault / "projects/second-brain.md")
 
-        with patch("alaya.watcher.chunk_note", side_effect=RuntimeError("embed failed")), \
+        with patch("alaya.watcher.emit", side_effect=RuntimeError("dispatch failed")), \
              patch("alaya.watcher.logger") as mock_log:
-            # Must not raise — watcher must stay alive
             handler._do_upsert(src_path)
             mock_log.warning.assert_called_once()
 
@@ -155,111 +176,98 @@ class TestVaultEventHandler:
 
 
 class TestDebounce:
-    """Tests for debounce logic — uses a very short interval to keep tests fast."""
+    def _make_handler(self, vault: Path) -> VaultEventHandler:
+        return VaultEventHandler(vault=vault, store=MagicMock(), debounce_seconds=0.05)
 
-    def _make_handler(self, vault: Path) -> "VaultEventHandler":
-        mock_store = MagicMock()
-        return VaultEventHandler(vault=vault, store=mock_store, debounce_seconds=0.05)
-
-    def test_single_event_fires_upsert_once(self, vault: Path, wait_until) -> None:
+    def test_single_event_fires_once(self, vault: Path, wait_until) -> None:
         handler = self._make_handler(vault)
         src_path = str(vault / "projects/second-brain.md")
 
-        with patch("alaya.watcher.upsert_note") as mock_upsert, \
-             patch("alaya.watcher.chunk_note", return_value=[MagicMock()]), \
-             patch("alaya.watcher.embed_chunks", return_value=[MagicMock()]):
+        with patch("alaya.watcher.emit") as mock_emit:
             handler._debounced_upsert(src_path)
-            wait_until(lambda: mock_upsert.called, settle=0.1)  # past debounce
-            mock_upsert.assert_called_once()
+            wait_until(lambda: mock_emit.called, settle=0.1)
+            mock_emit.assert_called_once()
 
-    def test_rapid_events_fire_upsert_once(self, vault: Path, wait_until) -> None:
+    def test_rapid_events_fire_once(self, vault: Path, wait_until) -> None:
         handler = self._make_handler(vault)
         src_path = str(vault / "projects/second-brain.md")
 
-        with patch("alaya.watcher.upsert_note") as mock_upsert, \
-             patch("alaya.watcher.chunk_note", return_value=[MagicMock()]), \
-             patch("alaya.watcher.embed_chunks", return_value=[MagicMock()]):
-            # rapid-fire 5 events — debounce resets each time
+        with patch("alaya.watcher.emit") as mock_emit:
             for _ in range(5):
                 handler._debounced_upsert(src_path)
-            wait_until(lambda: mock_upsert.called, settle=0.1)  # past debounce
-            mock_upsert.assert_called_once()
+            wait_until(lambda: mock_emit.called, settle=0.1)
+            mock_emit.assert_called_once()
 
     def test_different_files_have_independent_debounce(self, vault: Path, wait_until) -> None:
         handler = self._make_handler(vault)
         path_a = str(vault / "projects/second-brain.md")
         path_b = str(vault / "resources/kubernetes-notes.md")
 
-        with patch("alaya.watcher.upsert_note") as mock_upsert, \
-             patch("alaya.watcher.chunk_note", return_value=[MagicMock()]), \
-             patch("alaya.watcher.embed_chunks", return_value=[MagicMock()]):
+        with patch("alaya.watcher.emit") as mock_emit:
             handler._debounced_upsert(path_a)
             handler._debounced_upsert(path_b)
-            wait_until(lambda: mock_upsert.call_count >= 2, settle=0.1)
-            assert mock_upsert.call_count == 2
+            wait_until(lambda: mock_emit.call_count >= 2, settle=0.1)
+            assert mock_emit.call_count == 2
 
     def test_timer_cleaned_up_after_firing(self, vault: Path, wait_until) -> None:
         handler = self._make_handler(vault)
         src_path = str(vault / "projects/second-brain.md")
 
-        with patch("alaya.watcher.upsert_note"), \
-             patch("alaya.watcher.chunk_note", return_value=[MagicMock()]), \
-             patch("alaya.watcher.embed_chunks", return_value=[MagicMock()]):
+        with patch("alaya.watcher.emit"):
             handler._debounced_upsert(src_path)
             assert src_path in handler._timers
-            # timer entry removed after firing
             assert wait_until(lambda: src_path not in handler._timers)
 
 
-class TestRecentlyIndexed:
-    """Tests for the mark_indexed / _was_recently_indexed race-condition fix."""
+class TestMtimeDedup:
+    """Tests for mtime-based watcher deduplication."""
 
     def _make_handler(self, vault: Path) -> VaultEventHandler:
-        mock_store = MagicMock()
-        return VaultEventHandler(vault=vault, store=mock_store)
+        return VaultEventHandler(vault=vault, store=MagicMock())
 
-    def test_mark_then_check_returns_true(self, vault: Path) -> None:
+    def test_mark_then_check_returns_true_while_mtime_unchanged(self, vault: Path) -> None:
         handler = self._make_handler(vault)
-        handler.mark_indexed("projects/foo.md")
-        assert handler._was_recently_indexed("projects/foo.md") is True
+        handler.mark_indexed("projects/second-brain.md")
+        assert handler._was_recently_indexed("projects/second-brain.md") is True
+
+    def test_human_edit_changes_mtime_and_is_not_skipped(self, vault: Path) -> None:
+        handler = self._make_handler(vault)
+        note = vault / "projects/second-brain.md"
+        handler.mark_indexed("projects/second-brain.md")
+        assert handler._was_recently_indexed("projects/second-brain.md") is True
+
+        # Simulate a human editing the file right after Claude's tool write
+        note.write_text(note.read_text() + "\nHuman edit!\n")
+        st = note.stat()
+        os.utime(note, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        assert handler._was_recently_indexed("projects/second-brain.md") is False
+
+        with patch("alaya.watcher.emit") as mock_emit:
+            handler._do_upsert(str(note))
+            mock_emit.assert_called_once()
 
     def test_unknown_path_returns_false(self, vault: Path) -> None:
         handler = self._make_handler(vault)
         assert handler._was_recently_indexed("projects/unknown.md") is False
 
-    def test_expired_entry_returns_false_and_is_removed(self, vault: Path) -> None:
-        import time
-        from alaya import watcher as watcher_mod
-        handler = self._make_handler(vault)
-        # manually insert an expired timestamp
-        with handler._lock:
-            handler._recently_indexed["projects/old.md"] = time.monotonic() - (watcher_mod._SKIP_WINDOW + 1)
-        assert handler._was_recently_indexed("projects/old.md") is False
-        # expired entry must be cleaned up
-        with handler._lock:
-            assert "projects/old.md" not in handler._recently_indexed
-
     def test_concurrent_mark_and_check_no_lost_update(self, vault: Path) -> None:
-        """mark_indexed from thread B must not be lost when thread A is mid-check."""
-        import threading
         handler = self._make_handler(vault)
-        handler.mark_indexed("projects/foo.md")
+        handler.mark_indexed("projects/second-brain.md")
 
         results = []
         barrier = threading.Barrier(2)
 
         def checker():
             barrier.wait()
-            results.append(handler._was_recently_indexed("projects/foo.md"))
+            results.append(handler._was_recently_indexed("projects/second-brain.md"))
 
         def re_marker():
             barrier.wait()
-            handler.mark_indexed("projects/foo.md")
+            handler.mark_indexed("projects/second-brain.md")
 
         t1 = threading.Thread(target=checker)
         t2 = threading.Thread(target=re_marker)
         t1.start(); t2.start()
         t1.join(); t2.join()
 
-        # after re-marking, a subsequent check must see the path as recent
-        assert handler._was_recently_indexed("projects/foo.md") is True
+        assert handler._was_recently_indexed("projects/second-brain.md") is True

@@ -287,6 +287,21 @@ def get_index_model(store: VaultStore) -> str | None:
     return None
 
 
+_upsert_locks: dict[tuple[Path, str], threading.Lock] = {}
+_upsert_locks_guard = threading.Lock()
+
+
+def _get_upsert_lock(store: VaultStore, path: str) -> threading.Lock:
+    """Return a per-(store, path) lock serializing delete+add in upsert_note."""
+    key = (store.db_path, path)
+    with _upsert_locks_guard:
+        lock = _upsert_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _upsert_locks[key] = lock
+        return lock
+
+
 def upsert_note(
     path: str,
     chunks: list,
@@ -299,65 +314,65 @@ def upsert_note(
         return
 
     from alaya.index.models import get_active_model
+    from alaya.index.reranker import LateInteractionReranker, is_late_interaction_active
     from alaya.index.sparse import get_sparse_encoder
 
     active_model = get_active_model().key
 
-    table = store._get_table()
+    with _get_upsert_lock(store, path):
+        table = store._get_table()
 
-    try:
-        table.delete(f"path = '{_sq(path)}'")
-    except _STORE_ERRORS as e:
-        logger.warning("Failed to delete existing chunks for %s before upsert: %s", path, e)
+        try:
+            table.delete(f"path = '{_sq(path)}'")
+        except _STORE_ERRORS as e:
+            logger.warning("Failed to delete existing chunks for %s before upsert: %s", path, e)
 
-    sparse_encoder = get_sparse_encoder()
-    if not chunks:
+        sparse_encoder = get_sparse_encoder()
+        if not chunks:
+            if sparse_encoder is not None:
+                store.sparse_index.delete_note(path)
+            return
+
+        # Check if the table has the embedding_model column (absent on old schemas)
+        columns = {f.name for f in table.schema}
+        has_model_col = "embedding_model" in columns
+        has_type_col = "note_type" in columns
+
+        rows = []
+        for chunk, embedding in zip(chunks, embeddings):
+            row = {
+                "path": chunk.path,
+                "title": chunk.title,
+                "directory": chunk.directory,
+                "tags": "," + ",".join(chunk.tags) + "," if chunk.tags else "",
+                "modified_date": chunk.modified_date,
+                "chunk_index": chunk.chunk_index,
+                "text": chunk.text,
+                "vector": embedding.tolist(),
+            }
+            if has_model_col:
+                row["embedding_model"] = active_model
+            if has_type_col:
+                row["note_type"] = getattr(chunk, "note_type", "") or ""
+            rows.append(row)
+
+        table.add(rows)
+
         if sparse_encoder is not None:
-            store.sparse_index.delete_note(path)
-        return
+            try:
+                sparse_vecs = sparse_encoder.encode_documents([c.text for c in chunks])
+                store.sparse_index.upsert_note(path, chunks, sparse_vecs)
+            except Exception as e:
+                logger.warning("Failed to update sparse index for %s: %s", path, e)
 
-    # Check if the table has the embedding_model column (absent on old schemas)
-    columns = {f.name for f in table.schema}
-    has_model_col = "embedding_model" in columns
-    has_type_col = "note_type" in columns
-
-    rows = []
-    for chunk, embedding in zip(chunks, embeddings):
-        row = {
-            "path": chunk.path,
-            "title": chunk.title,
-            "directory": chunk.directory,
-            "tags": "," + ",".join(chunk.tags) + "," if chunk.tags else "",
-            "modified_date": chunk.modified_date,
-            "chunk_index": chunk.chunk_index,
-            "text": chunk.text,
-            "vector": embedding.tolist(),
-        }
-        if has_model_col:
-            row["embedding_model"] = active_model
-        if has_type_col:
-            row["note_type"] = getattr(chunk, "note_type", "") or ""
-        rows.append(row)
-
-    table.add(rows)
-
-    if sparse_encoder is not None:
-        try:
-            sparse_vecs = sparse_encoder.encode_documents([c.text for c in chunks])
-            store.sparse_index.upsert_note(path, chunks, sparse_vecs)
-        except Exception as e:
-            logger.warning("Failed to update sparse index for %s: %s", path, e)
-
-    from alaya.index.reranker import LateInteractionReranker, is_late_interaction_active
-
-    if is_late_interaction_active():
-        try:
-            reranker = _get_cross_encoder()
-            if isinstance(reranker, LateInteractionReranker):
-                reranker.set_cache(store.late_vector_cache)
-                reranker.precompute_documents([c.text for c in chunks])
-        except Exception as e:
-            logger.warning("Failed to precompute late-interaction vectors for %s: %s", path, e)
+        if is_late_interaction_active():
+            try:
+                reranker = _get_cross_encoder()
+                if isinstance(reranker, LateInteractionReranker):
+                    reranker.set_cache(store.late_vector_cache)
+                    reranker.precompute_documents([c.text for c in chunks])
+            except Exception as e:
+                logger.warning("Failed to precompute late-interaction vectors for %s: %s", path, e)
 
 
 def delete_note_from_index(path: str, store: VaultStore) -> None:
@@ -925,7 +940,12 @@ def get_store(vault: Path, data_dir: Path | None = None) -> Any:
         return _store_cache[resolved]
     with _store_lock:
         if resolved not in _store_cache:
-            vectors_path = data_dir if data_dir else resolved / ".zk" / "vectors"
+            if data_dir is not None:
+                vectors_path = data_dir
+            else:
+                from alaya.backend.config import resolve_data_dir
+
+                vectors_path = resolve_data_dir(resolved) / "vectors"
             _store_cache[resolved] = _create_store(vectors_path)
         return _store_cache[resolved]
 
