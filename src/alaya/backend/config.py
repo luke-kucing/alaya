@@ -34,8 +34,11 @@ def get_vault_root() -> Path:
 def detect_vault_type(vault_root: Path) -> str:
     """Detect whether the vault is zk or Obsidian based on directory markers.
 
-    Checks alaya.toml first for an explicit override, then falls back to
-    directory detection (.zk/ or .obsidian/).
+    Checks alaya.toml first for an explicit override, then checks for an
+    initialized zk vault (``.zk/config.toml``), then ``.obsidian/``, and
+    finally falls back to a bare ``.zk/`` directory. Checking ``.zk/config.toml``
+    before ``.obsidian/`` prevents a stray ``.zk/vectors`` directory from
+    misclassifying an Obsidian vault as zk.
     """
     toml_config = _load_toml(vault_root)
     if toml_config:
@@ -43,15 +46,30 @@ def detect_vault_type(vault_root: Path) -> str:
         if explicit in ("zk", "obsidian"):
             return explicit
 
-    if (vault_root / ".zk").is_dir():
+    if (vault_root / ".zk" / "config.toml").is_file():
         return "zk"
     if (vault_root / ".obsidian").is_dir():
         return "obsidian"
+    if (vault_root / ".zk").is_dir():
+        return "zk"
 
     raise ConfigError(
         f"Cannot detect vault type at {vault_root}. "
         "Expected .zk/ or .obsidian/ directory, or an alaya.toml with [vault] type."
     )
+
+
+def resolve_data_dir(vault_root: Path) -> Path:
+    """Return the backend data directory (``.obsidian`` or ``.zk``) for *vault_root*.
+
+    Uses ``detect_vault_type`` when markers are present and falls back to ``.zk``
+    for bare temporary vaults (e.g. unit tests and benchmarks).
+    """
+    try:
+        vtype = detect_vault_type(vault_root)
+    except ConfigError:
+        return vault_root / ".zk"
+    return vault_root / (".obsidian" if vtype == "obsidian" else ".zk")
 
 
 def load_vault_config(vault_root: Path) -> VaultConfig:

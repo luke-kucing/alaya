@@ -121,35 +121,35 @@ It sweeps `budget_tokens` (1000/2000/4000) and pipeline variants (`base`, `lcr-0
 Results go to `tests/eval/results/<date>-<sha>.{json,md}`, with the full log
 beside them; only the summary is printed.
 
-**Results** (post-#235–#240, all 470 answerable + 30 abstention questions; full
-write-up in [docs/benchmarks/longmemeval.md](docs/benchmarks/longmemeval.md)):
-with multi-chunk `memory_recall` (3 chunks/note, scale-invariant rank diversity)
+**Results** (all 470 answerable + 30 abstention questions; full write-up and caveats in
+[docs/benchmarks/longmemeval.md](docs/benchmarks/longmemeval.md)):
+with multi-chunk `memory_recall` (3 chunks/note, `rank_penalty=3`)
 and the default `embeddinggemma-300m` model (weighted hybrid fusion `0.7`),
 a 4,000-token recall returns every gold session for **97.9%** of
 questions (`recall_all`) and puts the exact gold answer turn into context for
 **90.4%** of questions (`evidence_hit`, **+20.4 pp** over single-chunk recall
 and **+30.6 pp** over dense-only) at 1/27 of the 107k-token haystack, in 105 ms
 with zero LLM calls (**91.7%** `evidence_hit` in 2,406 tokens with `relevance_margin=2.0`,
-or **83.8%** `evidence_hit` in just **1,190 tokens / 90× compression** at **99.8 ms**
-with zero-reranker `relevance_margin=0.25`, beating 2k `base` by +4.4 pp in 40% fewer tokens).
+or **83.8%** `evidence_hit` in **1,190 tokens / 90× compression** at **99.8 ms**
+with zero-reranker `relevance_margin=0.25`, trading multi-session `recall_all` for tight-budget density).
 `nomic-v1.5` reaches **86.4%** `evidence_hit` (**90.9%** with ONNX `jina-v1-turbo`
 reranking), and `potion-retrieval-32m` hits **88.1%** `evidence_hit` while
-indexing 130× faster (1.4 s per haystack, 37 ms query; **97.4%** `recall_all` /
-**88.5%** `evidence_hit` in **79.3 ms** with cached `ALAYA_RERANKER_MODEL=lateon`).
+indexing 130× faster (1.4 s per haystack, 37 ms query; uncached `LateOn` reaches **97.4%**
+`recall_all` / **88.5%** `evidence_hit` at 25.6 s, while `LateVectorCache` drops `LateOn` query
+latency to **79.3 ms** on a 60-question slice).
 
-**LoCoMo (10 conversations, 1,540 QA pairs; full write-up in [docs/benchmarks/locomo.md](docs/benchmarks/locomo.md)):**
-at 4,000 tokens, default `embeddinggemma-300m` reaches **95.6%** `evidence_hit_any` /
-**86.4%** `evidence_hit_all` (**99.8%** single-hop session recall, **17.9 ms** median,
-$0 LLM cost) — beating 4k dense-only (+7.5 / +10.6 pp) and 4k BM25 (+7.9 / +11.3 pp).
-With fast zero-reranker adaptive trimming (`relevance_margin=0.25`), `memory_recall`
-hits **91.2%** `evidence_hit_any` in just **1,341 tokens (16.6× compression, 66% fewer tokens)** —
-still beating full 4,000-token BM25 and dense search in **17.8 ms**.
+**LoCoMo untouched holdout (10 conversations, 1,540 QA pairs; full write-up in [docs/benchmarks/locomo.md](docs/benchmarks/locomo.md)):**
+defaults above were tuned on LongMemEval; on LoCoMo as an untouched holdout, 4,000-token
+`embeddinggemma-300m` reaches **95.6%** `evidence_hit_any` / **86.4%** `evidence_hit_all` /
+**91.3%** `session_recall_all` (**17.9 ms** median, $0 LLM cost) — beating 4k dense-only
+(+7.5 / +10.6 pp) and 4k BM25 (+7.9 / +11.3 pp). With zero-reranker `relevance_margin=0.25`,
+`memory_recall` keeps **91.2%** `evidence_hit_any` in **1,341 tokens (16.6× compression, 66% fewer tokens)**
+at **17.8 ms**, trading multi-hop `evidence_hit_all` (`0.543 → 0.259`) and session recall (`0.913 → 0.808`).
 
-**Bi-Temporal Graph PPR & Sleep-Time Dreaming (`make eval-graph-dream`):**
-`graph_expand=True` lifts 2-hop multi-hop `evidence_hit` from **66.7% → 100.0%** (+33.3 pp,
-0% future-chapter spoiler leaks, 19.6 ms), while sleep-time consolidation (`memory_dream`)
-plus `relevance_margin=0.25` eliminates outdated superseded facts (**100% → 0% stale leaks**)
-and cuts context from **1,000 → 86 tokens (-91.4%)**.
+**Graph PPR & Dreaming smoke/regression eval (`make eval-graph-dream`):**
+a controlled 6-question-per-suite regression check confirming `graph_expand=True` resolves
+2-hop links (`4/6 → 6/6`, 0% future-chapter leaks) and `memory_commit_consolidation` +
+`relevance_margin=0.25` filters superseded decisions and trims recalled cards (`1,000 → 86 tokens`).
 
 ## Philosophy
 

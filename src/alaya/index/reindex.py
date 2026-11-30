@@ -66,8 +66,7 @@ def reindex_all(vault_root: Path, store=None) -> ReindexResult:
     notes_deleted = 0
     cleanup_ok = True
     try:
-        table = store._get_table()
-        all_paths = {r["path"] for r in table.search().select(["path"]).limit(100000).to_list()}
+        all_paths = store.get_indexed_paths()
         for stale_path in all_paths - seen_paths:
             if stale_path.startswith("_summaries/"):
                 continue
@@ -109,7 +108,9 @@ def reindex_incremental(vault_root: Path, store=None, state_path: Path | None = 
         store = get_store(vault_root)
     graph_store = get_graph_store(vault_root)
 
-    state_file = state_path if state_path else vault_root / ".zk" / "index_state.json"
+    from alaya.backend.config import resolve_data_dir
+
+    state_file = state_path if state_path else resolve_data_dir(vault_root) / "index_state.json"
     raw_state: dict = json.loads(state_file.read_text()) if state_file.exists() else {}
 
     # State file format: {"_model": "...", "files": {rel_path: {mtime, hash}}}
@@ -241,7 +242,9 @@ def reembed_background(vault_root: Path, from_model: str, to_model: str, store=N
             time.sleep(_REEMBED_SLEEP)
 
     # Write updated state file
-    state_file = state_path if state_path else vault_root / ".zk" / "index_state.json"
+    from alaya.backend.config import resolve_data_dir
+
+    state_file = state_path if state_path else resolve_data_dir(vault_root) / "index_state.json"
     state_file.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(state_file, json.dumps({"_model": to_model, "files": new_state}, indent=2))
 

@@ -33,14 +33,11 @@ def _check_duplicates(title: str, body: str, vault: Path, threshold: float = _DE
 
 
 def _validate_directory(directory: str, vault: Path) -> Path:
-    """Resolve directory inside vault and reject path traversal."""
-    # nosemgrep: semgrep.alaya-path-traversal — this function IS the traversal validator
-    target = (vault / directory).resolve()
+    """Resolve directory inside vault and reject traversal or protected directories."""
     try:
-        target.relative_to(vault.resolve())
-    except ValueError:
-        raise ValueError(f"Directory '{directory}' escapes vault root")
-    return target
+        return resolve_note_path(directory, vault, allow_dir=True)
+    except ValueError as exc:
+        raise ValueError(f"Directory '{directory}' {str(exc).split(repr(directory), 1)[-1].strip()}") from exc
 
 
 def _slugify(title: str) -> str:
@@ -188,7 +185,7 @@ def append_to_note(
         if section_header is None:
             separator = "\n" if existing.endswith("\n") else "\n\n"
             atomic_write(path, existing + separator + text + "\n")
-            emit(NoteEvent(EventType.MODIFIED, relative_path))
+            emit(NoteEvent(EventType.MODIFIED, str(path.relative_to(vault.resolve()))))
             return
 
         # Insert under the named section, before the next ## heading or EOF
@@ -213,7 +210,7 @@ def append_to_note(
         new_lines = lines[:insert_at] + ["\n", text + "\n"] + lines[insert_at:]
         atomic_write(path, "".join(new_lines))
 
-    emit(NoteEvent(EventType.MODIFIED, relative_path))
+    emit(NoteEvent(EventType.MODIFIED, str(path.relative_to(vault.resolve()))))
 
 
 def update_tags(relative_path: str, add: list[str], remove: list[str], vault: Path) -> None:
@@ -275,7 +272,7 @@ def update_tags(relative_path: str, add: list[str], remove: list[str], vault: Pa
 
         atomic_write(path, "\n".join(lines) + "\n")
 
-    emit(NoteEvent(EventType.MODIFIED, relative_path))
+    emit(NoteEvent(EventType.MODIFIED, str(path.relative_to(vault.resolve()))))
 
 
 # --- FastMCP tool registration ---

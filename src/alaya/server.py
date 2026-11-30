@@ -136,7 +136,7 @@ def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> N
     If cache is provided, keeps the metadata cache in sync with write events.
     """
     from alaya.events import NoteEvent, EventType, on_note_change
-    from alaya.index.store import get_store, upsert_note, delete_note_from_index, update_metadata
+    from alaya.index.store import get_store, upsert_note, delete_note_from_index
     from alaya.index.graph_store import get_graph_store, index_note_to_graph
     from alaya.index.embedder import chunk_note, embed_chunks
     from alaya.index.late_chunking import supports_late_chunking
@@ -180,10 +180,26 @@ def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> N
                     health.record_success(event.path)
                     logger.debug("Index entry removed for %s", event.path)
                 case EventType.MOVED:
-                    update_metadata(
-                        event.old_path, event.path,
-                        new_title=None, new_tags=None, store=store,
-                    )
+                    if event.old_path:
+                        delete_note_from_index(event.old_path, store)
+                        try:
+                            graph_store.delete_note(event.old_path)
+                        except Exception as ge:
+                            logger.debug("Graph delete skipped for %s: %s", event.old_path, ge)
+                    dest_file = vault / event.path
+                    if dest_file.exists():
+                        content = dest_file.read_text()
+                        chunks = chunk_note(event.path, content)
+                        embeddings = (
+                            embed_chunks(chunks, full_text=content)
+                            if supports_late_chunking()
+                            else embed_chunks(chunks)
+                        )
+                        upsert_note(event.path, chunks, embeddings, store)
+                        try:
+                            index_note_to_graph(event.path, content, graph_store)
+                        except Exception as ge:
+                            logger.debug("Graph update skipped for %s: %s", event.path, ge)
                     if watcher_handler:
                         watcher_handler.mark_indexed(event.path)
                         if event.old_path:
@@ -193,7 +209,7 @@ def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> N
                             cache.remove(event.old_path)
                         cache.invalidate(event.path)
                     health.record_success(event.path)
-                    logger.debug("Index metadata updated: %s -> %s", event.old_path, event.path)
+                    logger.debug("Index moved: %s -> %s", event.old_path, event.path)
                 case _ as unhandled:
                     _unreachable(unhandled)
         except Exception as e:
@@ -203,12 +219,13 @@ def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> N
     on_note_change(_handle)
 
 
-def _register_health_tool(vault: Path) -> None:
+def _register_health_tool(vault: Path, store=None) -> None:
     """Register a vault_health tool that exposes index sync status."""
     from alaya.index import health
     from alaya.index.store import get_store
 
-    store = get_store(vault)
+    if store is None:
+        store = get_store(vault)
 
     @mcp.tool()
     def vault_health() -> str:
@@ -219,7 +236,7 @@ def _register_health_tool(vault: Path) -> None:
         return health.report(vault, store)
 
 
-def _maybe_start_reembed(vault_root, store) -> None:
+def _maybe_start_reembed(vault_root, store, state_path: Path | None = None) -> None:
     """Start background re-embed if the active embedding model differs from the index."""
     import threading
     from alaya.index.store import get_index_model
@@ -237,6 +254,7 @@ def _maybe_start_reembed(vault_root, store) -> None:
     t = threading.Thread(
         target=reembed_background,
         args=(vault_root, stored, active, store),
+        kwargs={"state_path": state_path},
         daemon=True,
         name="alaya-reembed",
     )
@@ -320,6 +338,15 @@ def main(argv: list[str] | None = None) -> None:
 
     logger.info("alaya starting -- vault root: %s (backend: %s)", vault_root, backend.config.vault_type)
 
+    # Initialize vector and graph stores with the backend's data_dir FIRST so
+    # Obsidian vaults always store indexes under .obsidian/ (never creating .zk/).
+    from alaya.index.graph_store import get_graph_store
+    from alaya.index.store import get_store
+    from alaya.watcher import start_watcher
+
+    store = get_store(vault_root, data_dir=backend.config.vectors_dir)
+    get_graph_store(vault_root, data_dir=backend.config.data_dir)
+
     # Build metadata cache for Obsidian backends (pure-Python vault scans)
     from alaya.cache import VaultMetadataCache
     cache = VaultMetadataCache(vault_root, skip_dirs=backend.config.skip_dirs)
@@ -327,7 +354,7 @@ def main(argv: list[str] | None = None) -> None:
         backend.cache = cache
 
     _register_all(vault_root, backend=backend, cache=cache)
-    _register_health_tool(vault_root)
+    _register_health_tool(vault_root, store=store)
 
     # Trim to the active profile before instrumenting, so removed tools are
     # never wrapped and never reach a client's schema list.
@@ -344,10 +371,6 @@ def main(argv: list[str] | None = None) -> None:
 
     _instrument_tools(vault_root, backend=backend)
 
-    from alaya.index.store import get_store
-    from alaya.watcher import start_watcher
-
-    store = get_store(vault_root, data_dir=backend.config.vectors_dir)
     # Force table init now so schema-mismatch reindex starts before serving requests
     store._get_table()
     if store.take_needs_reindex():
@@ -362,7 +385,7 @@ def main(argv: list[str] | None = None) -> None:
     _register_index_listener(vault_root, watcher_handler=handler, cache=cache)
     logger.info("File watcher started")
 
-    _maybe_start_reembed(vault_root, store)
+    _maybe_start_reembed(vault_root, store, state_path=backend.config.index_state_path)
 
     try:
         if args.http:

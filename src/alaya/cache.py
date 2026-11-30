@@ -12,14 +12,11 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
+from alaya.vault import _SKIP_DIRS, parse_frontmatter
 
 logger = logging.getLogger(__name__)
 
 _WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
-
-# Directories to skip during vault scans (matches vault.py _SKIP_DIRS).
-_SKIP_DIRS = frozenset({".zk", ".obsidian", ".git", ".venv", "__pycache__", ".trash"})
 
 
 @dataclass(slots=True)
@@ -212,29 +209,8 @@ class VaultMetadataCache:
 
 def _parse_frontmatter(content: str) -> dict:
     """Parse YAML frontmatter from note content."""
-    if not content.startswith("---"):
-        return {}
-    end = content.find("\n---", 3)
-    if end == -1:
-        return {}
-    fm_block = content[3:end].strip()
-    if not fm_block:
-        return {}
-    try:
-        parsed = yaml.safe_load(fm_block)
-        if isinstance(parsed, dict):
-            result = {}
-            for key, val in parsed.items():
-                if isinstance(val, list):
-                    result[key] = val
-                elif val is None:
-                    result[key] = ""
-                else:
-                    result[key] = str(val)
-            return result
-        return {}
-    except yaml.YAMLError:
-        return {}
+    meta, _ = parse_frontmatter(content)
+    return meta
 
 
 def _extract_tags(meta: dict, content: str) -> list[str]:

@@ -1,85 +1,99 @@
-"""Watchdog file watcher: debounce vault changes, sync LanceDB, trigger raw/ ingestion."""
+"""Watchdog file watcher: debounce external vault edits and emit NoteEvents."""
 from __future__ import annotations
 
 import logging
 import threading
-import time
 from pathlib import Path
-
-logger = logging.getLogger(__name__)
 
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
-from alaya.index.embedder import chunk_note, embed_chunks
-from alaya.index.store import upsert_note, delete_note_from_index, VaultStore
+from alaya.events import EventType, NoteEvent, emit
+from alaya.index.store import VaultStore
 from alaya.tools.ingest import ingest
+from alaya.vault import _INGESTIBLE_SUFFIXES, _SKIP_DIRS
 
-_IGNORED_DIRS = {".zk", ".obsidian", ".git", ".venv", ".trash"}
-_INGESTIBLE_SUFFIXES = {".pdf", ".md", ".txt"}
+logger = logging.getLogger(__name__)
+
 _DEBOUNCE_SECONDS = 2.0
-# How long (seconds) a path is considered "recently indexed" by the event system.
-# 30s is conservative — covers slow embedding runs on large files.
-_SKIP_WINDOW = 30.0
 
 
 class VaultEventHandler(FileSystemEventHandler):
-    """Handle file system events in the vault.
+    """Translate filesystem events into unified ``NoteEvent`` emissions.
 
-    - .md file created/modified -> upsert into LanceDB
-    - .md file deleted -> remove from LanceDB
-    - file created in raw/ -> trigger ingest
-    - directories and non-text files -> ignored
+    - ``.md`` created/modified -> debounced ``EventType.MODIFIED``
+    - ``.md`` deleted -> ``EventType.DELETED``
+    - ``.md`` moved/renamed (or atomic temp-file save) -> ``EventType.MOVED`` / ``MODIFIED``
+    - file created in ``raw/`` -> background ``ingest``
+    - protected directories (``_SKIP_DIRS``) and non-text files -> ignored
 
-    Paths recently indexed by the write-through event system are skipped
-    to avoid redundant re-indexing.
+    Uses file ``mtime_ns`` comparison (not a wall-clock skip window) so tool
+    writes are not re-indexed while human edits made moments later are always
+    picked up.
     """
 
-    def __init__(self, vault: Path, store: VaultStore, debounce_seconds: float = _DEBOUNCE_SECONDS, cache=None) -> None:
+    def __init__(
+        self,
+        vault: Path,
+        store: VaultStore | None = None,
+        debounce_seconds: float = _DEBOUNCE_SECONDS,
+        cache=None,
+    ) -> None:
         super().__init__()
-        self.vault = vault
+        self.vault = vault.resolve()
         self.store = store
         self._debounce_seconds = debounce_seconds
         self._timers: dict[str, threading.Timer] = {}
-        self._recently_indexed: dict[str, float] = {}
+        # Maps relative_path -> mtime_ns recorded at index time, or None if deleted.
+        self._indexed_mtimes: dict[str, int | None] = {}
         self._lock = threading.Lock()
         self._ingest_threads: list[threading.Thread] = []
         self._cache = cache
 
     def mark_indexed(self, relative_path: str) -> None:
-        """Mark a path as recently indexed by the event system."""
+        """Record the file's current mtime_ns (or None if deleted) after indexing."""
+        full = self.vault / relative_path
+        try:
+            mtime_ns: int | None = full.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = None
         with self._lock:
-            self._recently_indexed[relative_path] = time.monotonic()
+            self._indexed_mtimes[relative_path] = mtime_ns
 
     def _was_recently_indexed(self, relative_path: str) -> bool:
-        """Check if the event system already indexed this path recently.
+        """Return True if *relative_path* on disk still matches its indexed mtime_ns."""
+        return self._is_already_indexed(relative_path, self.vault / relative_path)
 
-        The read and age-check are both performed inside the lock so that a
-        concurrent mark_indexed() call cannot slip in between them.
-        Expired entries are removed inside the lock to keep the dict tidy.
-        """
-        with self._lock:
-            ts = self._recently_indexed.get(relative_path)
-            if ts is None:
-                return False
-            if (time.monotonic() - ts) < _SKIP_WINDOW:
-                return True
-            # expired — remove and let the watcher proceed
-            del self._recently_indexed[relative_path]
+    def _is_already_indexed(self, relative_path: str, path: Path) -> bool:
+        """Return True only when *path* still has the exact mtime_ns already indexed."""
+        try:
+            current_mtime = path.stat().st_mtime_ns
+        except OSError:
             return False
+        with self._lock:
+            recorded = self._indexed_mtimes.get(relative_path, -1)
+        return recorded == current_mtime
+
+    def _consume_deleted_marker(self, relative_path: str) -> bool:
+        """Return True if *relative_path* was already marked deleted by a tool event."""
+        with self._lock:
+            if relative_path in self._indexed_mtimes and self._indexed_mtimes[relative_path] is None:
+                del self._indexed_mtimes[relative_path]
+                return True
+        return False
 
     def _is_ignored(self, path: str) -> bool:
         try:
-            rel = Path(path).relative_to(self.vault)
+            rel = Path(path).resolve().relative_to(self.vault)
         except ValueError:
             return True
-        return any(d in rel.parts for d in _IGNORED_DIRS)
+        return any(d in rel.parts for d in _SKIP_DIRS)
 
     def _relative(self, path: str) -> str:
-        return str(Path(path).relative_to(self.vault))
+        return str(Path(path).resolve().relative_to(self.vault))
 
     def _debounced_upsert(self, src_path: str) -> None:
-        """Schedule an upsert with debounce — resets the timer on repeated events."""
+        """Schedule a debounced NoteEvent emission — resets on rapid saves."""
         with self._lock:
             if src_path in self._timers:
                 self._timers[src_path].cancel()
@@ -94,19 +108,14 @@ class VaultEventHandler(FileSystemEventHandler):
             if not path.exists():
                 return
             rel = self._relative(src_path)
-            if self._was_recently_indexed(rel):
-                logger.debug("Skipping watcher upsert for %s (already indexed by event)", rel)
+            if self._is_already_indexed(rel, path):
+                logger.debug("Skipping watcher emit for %s (mtime matches indexed version)", rel)
                 return
             if self._cache:
                 self._cache.invalidate(rel)
-            content = path.read_text()
-            chunks = chunk_note(rel, content)
-            if not chunks:
-                return
-            embeddings = embed_chunks(chunks)
-            upsert_note(rel, chunks, embeddings, self.store)
+            emit(NoteEvent(EventType.MODIFIED, rel))
         except Exception as e:
-            logger.warning("Failed to upsert %s into index: %s", src_path, e)
+            logger.warning("Failed to dispatch watcher update for %s: %s", src_path, e)
 
     def on_created(self, event) -> None:
         if event.is_directory:
@@ -117,7 +126,7 @@ class VaultEventHandler(FileSystemEventHandler):
 
         path = Path(src)
         suffix = path.suffix.lower()
-        rel = path.relative_to(self.vault)
+        rel = Path(self._relative(src))
 
         # raw/ drop-in: trigger ingest for supported types
         if "raw" in rel.parts and suffix in _INGESTIBLE_SUFFIXES:
@@ -146,21 +155,47 @@ class VaultEventHandler(FileSystemEventHandler):
             rel = self._relative(src)
             if self._cache:
                 self._cache.remove(rel)
-            if not self._was_recently_indexed(rel):
-                delete_note_from_index(rel, self.store)
+            if not self._consume_deleted_marker(rel):
+                emit(NoteEvent(EventType.DELETED, rel))
+
+    def on_moved(self, event) -> None:
+        """Handle renames in Obsidian/Finder and atomic temp-file saves."""
+        if event.is_directory:
+            return
+        src = event.src_path
+        dest = event.dest_path
+
+        src_md = not self._is_ignored(src) and Path(src).suffix.lower() == ".md"
+        dest_md = not self._is_ignored(dest) and Path(dest).suffix.lower() == ".md"
+
+        if src_md and dest_md:
+            old_rel = self._relative(src)
+            new_rel = self._relative(dest)
+            dest_path = Path(dest)
+            if self._is_already_indexed(new_rel, dest_path) and self._consume_deleted_marker(old_rel):
+                return
+            if self._cache:
+                self._cache.remove(old_rel)
+                self._cache.invalidate(new_rel)
+            emit(NoteEvent(EventType.MOVED, new_rel, old_path=old_rel))
+        elif src_md:
+            old_rel = self._relative(src)
+            if self._cache:
+                self._cache.remove(old_rel)
+            if not self._consume_deleted_marker(old_rel):
+                emit(NoteEvent(EventType.DELETED, old_rel))
+        elif dest_md:
+            # Atomic editor save (e.g. .tmp -> note.md) or moved into vault
+            self._debounced_upsert(dest)
 
     def _trigger_ingest(self, src_path: str) -> None:
-        """Spawn an ingest thread for a file dropped into raw/.
-
-        Threads are tracked so stop() can wait for them to finish before shutdown.
-        """
+        """Spawn an ingest thread for a file dropped into raw/."""
         def _run():
             try:
                 ingest(src_path, vault=self.vault)
             except Exception as e:
                 logger.warning("Failed to ingest %s: %s", src_path, e)
 
-        # Prune completed threads before adding a new one
         with self._lock:
             self._ingest_threads = [t for t in self._ingest_threads if t.is_alive()]
 
@@ -170,11 +205,11 @@ class VaultEventHandler(FileSystemEventHandler):
         thread.start()
 
     def stop(self, timeout: float = 30.0) -> None:
-        """Wait for all in-flight ingest threads to finish.
-
-        Called during server shutdown to avoid cutting off active ingestion.
-        """
+        """Wait for all in-flight ingest threads and cancel pending debounce timers."""
         with self._lock:
+            for timer in self._timers.values():
+                timer.cancel()
+            self._timers.clear()
             threads = list(self._ingest_threads)
         for thread in threads:
             thread.join(timeout=timeout)

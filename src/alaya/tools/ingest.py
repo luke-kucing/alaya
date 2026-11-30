@@ -1,18 +1,22 @@
 """Ingest tool: PDF, URL, and markdown file ingestion into LanceDB."""
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
 
 from fastmcp import FastMCP
-from alaya.config import get_vault_root
-from alaya.vault import _yaml_quote
+from alaya.backend.config import get_vault_root
+from alaya.tools._locks import atomic_write
+from alaya.vault import _SKIP_DIRS, _yaml_quote
 
-_INGESTIBLE_SUFFIXES = {".pdf", ".md", ".txt"}
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
+_MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
 _BLOCKED_HOSTNAMES = frozenset({
@@ -81,7 +85,9 @@ class IngestResult:
 def _fetch_url(url: str, _retries: int = 3, _backoff: float = 1.0) -> tuple[str, str]:
     """Fetch a URL and return (title, html_content).
 
-    Validates the URL before fetching and after any redirect to block SSRF.
+    Validates the URL *before* every request and every redirect hop
+    (``follow_redirects=False``, up to 5 hops) so open redirects to private or
+    link-local addresses are blocked before any packet is sent.
     Retries up to _retries times with exponential backoff on transient errors
     (network failures and 5xx / 429 responses). 4xx client errors are not
     retried — they indicate a deterministic failure.
@@ -94,8 +100,23 @@ def _fetch_url(url: str, _retries: int = 3, _backoff: float = 1.0) -> tuple[str,
     last_exc: Exception | None = None
     for attempt in range(_retries):
         try:
-            response = httpx.get(url, timeout=30, follow_redirects=True)
-            # validate the final URL after any redirects
+            current_url = url
+            response = None
+            for hop in range(_MAX_REDIRECTS + 1):
+                _validate_url(current_url)
+                response = httpx.get(current_url, timeout=30, follow_redirects=False)
+                if response.status_code in _REDIRECT_STATUSES:
+                    location = response.headers.get("location")
+                    if not location:
+                        break
+                    if hop == _MAX_REDIRECTS:
+                        raise ValueError(f"Too many redirects fetching {url}")
+                    current_url = str(httpx.URL(current_url).join(location))
+                    continue
+                break
+
+            assert response is not None
+            # Defensive final URL check for mocked/custom transports
             _validate_url(str(response.url))
             if response.status_code in {429, 500, 502, 503, 504} and attempt < _retries - 1:
                 time.sleep(_backoff * (2 ** attempt))
@@ -110,6 +131,77 @@ def _fetch_url(url: str, _retries: int = 3, _backoff: float = 1.0) -> tuple[str,
                 time.sleep(_backoff * (2 ** attempt))
 
     raise last_exc or httpx.HTTPError(f"Failed to fetch {url} after {_retries} attempts")
+
+
+def _slugify_ingest(title: str) -> str:
+    slug = re.sub(r"[^\w\s-]", "", title.lower().strip())
+    slug = re.sub(r"[\s_]+", "-", slug).strip("-")
+    return slug[:80] or "ingested-note"
+
+
+def _persist_ingested_note(
+    source: str,
+    title: str,
+    tags: list[str],
+    text: str,
+    vault: Path,
+) -> tuple[str, str]:
+    """Ensure ingested content is backed by a real ``.md`` note on disk.
+
+    Existing vault Markdown notes (outside ``raw/``) are indexed in-place.
+    External URLs, PDFs, and ``.txt``/``raw/`` drops are persisted as Markdown
+    notes in the configured external directory (default ``resources``) so
+    ``reindex_all`` and model re-embeds never wipe ingested material.
+    """
+    vault_root = vault.resolve()
+    if not (source.startswith("http://") or source.startswith("https://")):
+        candidate = Path(source)
+        if not candidate.is_absolute():
+            candidate = vault_root / source
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(vault_root) and resolved.exists():
+            rel = resolved.relative_to(vault_root)
+            if resolved.suffix.lower() == ".md" and "raw" not in rel.parts and not any(
+                p in _SKIP_DIRS for p in rel.parts
+            ):
+                return str(rel), resolved.read_text()
+
+    try:
+        from alaya.backend.config import load_vault_config
+
+        target_dir = load_vault_config(vault_root).default_external_dir or "resources"
+    except Exception:
+        target_dir = "resources"
+
+    dest_dir = (vault_root / target_dir).resolve()
+    if not dest_dir.is_relative_to(vault_root) or any(
+        p in _SKIP_DIRS for p in dest_dir.relative_to(vault_root).parts
+    ):
+        dest_dir = vault_root / "resources"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    slug = _slugify_ingest(title)
+    dest = dest_dir / f"{slug}.md"
+    if dest.exists():
+        # Avoid clobbering an unrelated note that happens to share the title slug.
+        existing = dest.read_text()
+        if f"source: {_yaml_quote(source)}" not in existing and f"source: {source}" not in existing:
+            suffix = hashlib.sha256(source.encode("utf-8")).hexdigest()[:6]
+            dest = dest_dir / f"{slug}-{suffix}.md"
+
+    tag_line = " ".join(f"#{t}" for t in tags) if tags else ""
+    note_text = (
+        f"---\n"
+        f"title: {_yaml_quote(title)}\n"
+        f"date: {date.today().isoformat()}\n"
+        f"source: {_yaml_quote(source)}\n"
+        f"---\n"
+    )
+    if tag_line:
+        note_text += f"{tag_line}\n\n"
+    note_text += text.rstrip() + "\n"
+    atomic_write(dest, note_text)
+    return str(dest.relative_to(vault_root)), note_text
 
 
 def _extract_text_from_html(html: str, url: str = "") -> str:
@@ -132,25 +224,28 @@ def _index_content(
     text: str,
     vault: Path,
 ) -> int:
-    """Chunk and embed content into LanceDB. Returns number of chunks indexed."""
+    """Persist (if external) and index content into vector and graph stores."""
     from alaya.index.embedder import chunk_note, embed_chunks
+    from alaya.index.graph_store import get_graph_store, index_note_to_graph
+    from alaya.index.late_chunking import supports_late_chunking
     from alaya.index.store import get_store, upsert_note
 
-    # build a synthetic note-like string for chunking
-    tag_line = " ".join(f"#{t}" for t in tags) if tags else ""
-    synthetic = f"---\ntitle: {_yaml_quote(title)}\ndate: {date.today().isoformat()}\n---\n"
-    if tag_line:
-        synthetic += f"{tag_line}\n\n"
-    synthetic += text
-
-    rel = path if not path.startswith("/") else str(Path(path).relative_to(vault)) if path.startswith(str(vault)) else path
-    chunks = chunk_note(rel, synthetic)
+    rel, note_text = _persist_ingested_note(path, title, tags, text, vault)
+    chunks = chunk_note(rel, note_text)
     if not chunks:
         return 0
 
-    embeddings = embed_chunks(chunks)
+    embeddings = (
+        embed_chunks(chunks, full_text=note_text)
+        if supports_late_chunking()
+        else embed_chunks(chunks)
+    )
     store = get_store(vault)
     upsert_note(rel, chunks, embeddings, store)
+    try:
+        index_note_to_graph(rel, note_text, get_graph_store(vault))
+    except Exception:
+        pass
     return len(chunks)
 
 

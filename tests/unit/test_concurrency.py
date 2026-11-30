@@ -43,19 +43,16 @@ class TestWatcherConcurrency:
         assert not errors, f"Concurrent access raised: {errors}"
 
     def test_debounce_rapid_events_single_upsert(self, vault: Path, wait_until) -> None:
-        """10 rapid on_modified events on the same file must result in exactly 1 upsert."""
+        """10 rapid on_modified events on the same file must result in exactly 1 emit."""
         handler = VaultEventHandler(vault=vault, store=MagicMock(), debounce_seconds=0.05)
         src_path = str(vault / "projects/second-brain.md")
 
-        with patch("alaya.watcher.upsert_note") as mock_upsert, \
-             patch("alaya.watcher.chunk_note", return_value=[MagicMock()]), \
-             patch("alaya.watcher.embed_chunks", return_value=[MagicMock()]):
-
+        with patch("alaya.watcher.emit") as mock_emit:
             for _ in range(10):
                 handler._debounced_upsert(src_path)
 
-            wait_until(lambda: mock_upsert.called, settle=0.1)
-            assert mock_upsert.call_count == 1
+            wait_until(lambda: mock_emit.called, settle=0.1)
+            assert mock_emit.call_count == 1
 
     def test_concurrent_debounce_different_files(self, vault: Path, wait_until) -> None:
         """Concurrent debounced upserts on different files must each fire exactly once."""
@@ -66,10 +63,7 @@ class TestWatcherConcurrency:
             str(vault / "ideas/voice-capture.md"),
         ]
 
-        with patch("alaya.watcher.upsert_note") as mock_upsert, \
-             patch("alaya.watcher.chunk_note", return_value=[MagicMock()]), \
-             patch("alaya.watcher.embed_chunks", return_value=[MagicMock()]):
-
+        with patch("alaya.watcher.emit") as mock_emit:
             barrier = threading.Barrier(len(paths))
 
             def trigger(p):
@@ -82,8 +76,8 @@ class TestWatcherConcurrency:
             for t in threads:
                 t.join()
 
-            wait_until(lambda: mock_upsert.call_count >= len(paths), settle=0.1)
-            assert mock_upsert.call_count == len(paths)
+            wait_until(lambda: mock_emit.call_count >= len(paths), settle=0.1)
+            assert mock_emit.call_count == len(paths)
 
 
 # --- Write tool concurrency ---
