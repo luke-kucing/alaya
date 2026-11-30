@@ -3,6 +3,48 @@
 All notable changes to `alaya-mcp`. Versions follow [semantic versioning](https://semver.org/); while
 the major version is 0, a minor bump may break compatibility.
 
+## 0.6.2 — 2026-11-30
+
+### Security
+
+- **Hardened `resolve_note_path`** (`vault.py`, `write.py`, `memory.py`) to reject paths traversing
+  protected vault directories (`.git`, `.zk`, `.obsidian`, `.venv`, `__pycache__`, `.trash`) and
+  require a `.md` extension unless `allow_dir=True`, preventing note tools from writing `.git/config`
+  or non-Markdown files. (#248)
+- **Fixed SSRF redirect bypass** in `ingest._fetch_url`: switched to `follow_redirects=False` and
+  manually validates every `Location` hop (up to 5 hops) with `_validate_url()` *before* sending
+  each request. (#248)
+
+### Fixed
+
+- **Fixed Obsidian vaults flipping to `zk` on second launch**: initialized vector & graph stores with
+  `backend.config.vectors_dir` / `backend.config.data_dir` before `_register_health_tool`, added
+  `resolve_data_dir()` fallback, and updated `detect_vault_type()` to check `.zk/config.toml` before
+  `.obsidian/` (rescuing any Obsidian vault with a stray `.zk/vectors/`). (#248)
+- **Fixed Obsidian YAML tags not being indexed**: unified `parse_note()` on `yaml.safe_load` via
+  shared `parse_frontmatter()` so YAML block lists (`tags:\n  - k8s`) and flow lists
+  (`tags: [k8s, infra]`) are properly indexed for `search_notes(tags=[...])`. (#248)
+- **Normalized emitted `NoteEvent` paths** across `write.py` and `structure.py` so caller paths like
+  `./ideas/x.md` no longer leave ghost or duplicate index rows. (#248)
+- **Unified file watcher through `NoteEvent` + added `on_moved` + mtime deduplication**: deleted
+  duplicate watcher indexing code (so external edits now update the graph store and honor late
+  chunking), added rename & atomic-save handling via `on_moved`, and replaced the 30-second skip
+  window with `mtime_ns` comparison so human edits right after tool writes are never dropped. (#248)
+- **Made `ingest` durable across reindexes**: URLs, PDFs, and `.txt`/`raw/` drops now persist as
+  Markdown notes in `default_external_dir` with `source:` frontmatter and index into both vector
+  and graph stores so `reindex_all` and model re-embeds never wipe them. (#248)
+- **Fixed concurrent `upsert_note` chunk duplication** with a per-`(store, path)` lock, updated
+  `EventType.MOVED` to sync both vector/sparse and SQLite graph stores, deduplicated `_SKIP_DIRS`
+  into `vault.py`, and replaced `reindex_all`'s 100k cleanup cap with `store.get_indexed_paths()`. (#248)
+
+### Docs
+
+- Tightened benchmark reporting across `README.md`, `docs/benchmarks/longmemeval.md`, and
+  `docs/benchmarks/locomo.md`: disclosed LongMemEval tuning vs LoCoMo holdout, separated 470q
+  uncached vs 60q cached `LateOn` & `minicoil` slice tables, documented `trim-0.25`'s multi-hop
+  tradeoff, added the 2k `recall_all` sign test, and labeled `make eval-graph-dream` accurately as
+  a 6-question-per-suite smoke/regression eval. (#248)
+
 ## 0.6.1 — 2026-11-29
 
 ### Added
