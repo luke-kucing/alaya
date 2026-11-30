@@ -1,0 +1,172 @@
+"""Architectural invariant tests that prevent recurring audit bug classes.
+
+These fast AST and registration checks enforce single-source-of-truth primitives
+in ``alaya.vault``, cross-process locking on note writes, confirmation guards on
+irreversible tools, Python 3.14 asyncio compatibility, and Obsidian data-dir
+isolation.
+"""
+from __future__ import annotations
+
+import ast
+import asyncio
+import inspect
+from pathlib import Path
+
+from fastmcp import FastMCP
+
+_SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "alaya"
+_VAULT_PY = _SRC_ROOT / "vault.py"
+
+
+def _iter_src_py() -> list[Path]:
+    return sorted(_SRC_ROOT.rglob("*.py"))
+
+
+def _parse_ast(path: Path) -> ast.Module:
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+class TestSingleSourceOfTruthPrimitives:
+    """Block copy-paste drift of vault helpers outside src/alaya/vault.py."""
+
+    def test_no_duplicate_slugify_helpers(self) -> None:
+        offenders: list[str] = []
+        for path in _iter_src_py():
+            if path == _VAULT_PY:
+                continue
+            tree = _parse_ast(path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and "slugify" in node.name:
+                    offenders.append(f"{path.relative_to(_SRC_ROOT)}:{node.lineno} def {node.name}")
+        assert offenders == [], f"Use alaya.vault.slugify instead of local copies: {offenders}"
+
+    def test_no_duplicate_frontmatter_field_writers(self) -> None:
+        forbidden = {
+            "_insert_frontmatter_field",
+            "_set_frontmatter_field",
+            "set_frontmatter_field",
+        }
+        offenders: list[str] = []
+        for path in _iter_src_py():
+            if path == _VAULT_PY:
+                continue
+            tree = _parse_ast(path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name in forbidden:
+                    offenders.append(f"{path.relative_to(_SRC_ROOT)}:{node.lineno} def {node.name}")
+        assert offenders == [], f"Use alaya.vault.set_frontmatter_field instead: {offenders}"
+
+    def test_no_duplicate_wikilink_regex_or_skip_dirs(self) -> None:
+        offenders: list[str] = []
+        for path in _iter_src_py():
+            if path == _VAULT_PY:
+                continue
+            tree = _parse_ast(path)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for tgt in targets:
+                        if isinstance(tgt, ast.Name) and tgt.id in {"_WIKILINK_RE", "WIKILINK_RE", "_SKIP_DIRS"}:
+                            offenders.append(f"{path.relative_to(_SRC_ROOT)}:{node.lineno} {tgt.id}")
+        assert offenders == [], f"Import wikilink helpers and _SKIP_DIRS from alaya.vault: {offenders}"
+
+
+class TestConcurrencyAndLockingInvariants:
+    """Every tool function that writes notes via atomic_write must hold a lock."""
+
+    def test_every_tool_atomic_write_holds_a_lock(self) -> None:
+        tools_dir = _SRC_ROOT / "tools"
+        # Internal helper whose callers hold _ledger_lock
+        allowed_delegated = {("tasks.py", "_write_task")}
+        offenders: list[str] = []
+
+        for path in sorted(tools_dir.glob("*.py")):
+            if path.name == "_locks.py":
+                continue
+            tree = _parse_ast(path)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.FunctionDef):
+                    continue
+                if (path.name, node.name) in allowed_delegated:
+                    continue
+                calls_atomic_write = any(
+                    isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Name)
+                    and child.func.id == "atomic_write"
+                    for child in ast.walk(node)
+                )
+                if not calls_atomic_write:
+                    continue
+                acquires_lock = any(
+                    isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Name)
+                    and child.func.id in {"get_path_lock", "_ledger_lock"}
+                    for child in ast.walk(node)
+                )
+                if not acquires_lock:
+                    offenders.append(f"tools/{path.name}:{node.lineno} def {node.name}")
+
+        assert offenders == [], f"Tool writes missing get_path_lock/_ledger_lock: {offenders}"
+
+
+class TestSecurityAndCompatibilityInvariants:
+    """Enforce confirmation guards, Python 3.14 compatibility, and Obsidian isolation."""
+
+    def test_no_deprecated_asyncio_get_event_loop(self) -> None:
+        offenders: list[str] = []
+        for path in _iter_src_py():
+            tree = _parse_ast(path)
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "get_event_loop"
+                ):
+                    offenders.append(f"{path.relative_to(_SRC_ROOT)}:{node.lineno}")
+        assert offenders == [], f"Replace get_event_loop() with asyncio.run(): {offenders}"
+
+    def test_no_hardcoded_dot_zk_outside_backend_config_and_vault(self) -> None:
+        allowed_files = {
+            _SRC_ROOT / "backend" / "config.py",
+            _SRC_ROOT / "backend" / "protocol.py",
+            _SRC_ROOT / "vault.py",
+        }
+        offenders: list[str] = []
+        for path in _iter_src_py():
+            if path in allowed_files:
+                continue
+            tree = _parse_ast(path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and node.value == ".zk":
+                    offenders.append(f"{path.relative_to(_SRC_ROOT)}:{node.lineno}")
+        assert offenders == [], f"Use backend.config.resolve_data_dir instead of hardcoded '.zk': {offenders}"
+
+    def test_irreversible_mcp_tools_expose_confirm_token(self, tmp_path: Path) -> None:
+        from alaya.backend.config import get_backend
+        from alaya.tools import edit, external, inbox, read, structure
+
+        (tmp_path / ".obsidian").mkdir()
+        mcp = FastMCP(name="alaya-invariants")
+        backend = get_backend(tmp_path)
+        structure._register(mcp, tmp_path, backend=backend)
+        edit._register(mcp, tmp_path, backend=backend)
+        inbox._register(mcp, tmp_path)
+        read._register(mcp, tmp_path, backend=backend)
+        external._register(mcp, tmp_path, backend=backend)
+
+        tools = {t.name: t.fn for t in asyncio.run(mcp.list_tools())}
+        required = {
+            "move_note",
+            "rename_note",
+            "delete_note",
+            "replace_section",
+            "clear_inbox_item",
+            "reindex_vault",
+            "push_external",
+        }
+        missing: list[str] = []
+        for name in sorted(required):
+            fn = tools.get(name)
+            if fn is None or "confirm_token" not in inspect.signature(fn).parameters:
+                missing.append(name)
+        assert missing == [], f"Irreversible MCP tools missing confirm_token guard: {missing}"

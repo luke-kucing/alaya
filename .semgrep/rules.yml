@@ -22,8 +22,9 @@ rules:
       - pattern-not: $ROOT / "..."
       # .name extracts only the filename component — no traversal possible
       - pattern-not: $ROOT / $X.name
-      # _slugify() returns only alphanumeric + hyphens
+      # slugify() / _slugify() returns only alphanumeric + hyphens
       - pattern-not: $ROOT / f"...{_slugify($X)}..."
+      - pattern-not: $ROOT / f"...{slugify($X, ...)}..."
     message: >
       Path constructed from user-controlled input. Use resolve_note_path()
       to validate that the resolved path stays within the vault root.
@@ -85,3 +86,98 @@ rules:
     severity: WARNING
     metadata:
       category: reliability
+
+  # Prevent Python 3.14 startup crashes (get_event_loop raises with no running loop)
+  - id: alaya-no-get-event-loop
+    pattern: asyncio.get_event_loop()
+    message: >
+      asyncio.get_event_loop() raises RuntimeError on Python 3.14+ when no loop
+      is running. Use asyncio.run(...) or asyncio.get_running_loop() instead.
+    languages: [python]
+    severity: ERROR
+    paths:
+      include:
+        - "**/src/alaya/"
+    metadata:
+      category: correctness
+
+  # Enforce single source of truth for slug generation in vault.py (80-char cap)
+  - id: alaya-no-duplicate-slugify
+    pattern-either:
+      - pattern: |
+          def _slugify(...):
+            ...
+      - pattern: |
+          def slugify(...):
+            ...
+    message: >
+      Do not define a local slugify helper. Import slugify from alaya.vault so
+      filename sanitization and the 80-character cap stay consistent everywhere.
+    languages: [python]
+    severity: ERROR
+    paths:
+      include:
+        - "**/src/alaya/"
+      exclude:
+        - "**/src/alaya/vault.py"
+    metadata:
+      category: maintainability
+
+  # Enforce single source of truth for wikilink parsing in vault.py
+  - id: alaya-no-duplicate-wikilink-regex
+    pattern-either:
+      - pattern: _WIKILINK_RE = re.compile(...)
+      - pattern: WIKILINK_RE = re.compile(...)
+    message: >
+      Do not define a local wikilink regex. Import WIKILINK_RE, extract_wikilinks,
+      or wikilink_prefix_pattern from alaya.vault so #heading, |alias, and folder/
+      handling stays consistent across zk and Obsidian backends.
+    languages: [python]
+    severity: ERROR
+    paths:
+      include:
+        - "**/src/alaya/"
+      exclude:
+        - "**/src/alaya/vault.py"
+    metadata:
+      category: maintainability
+
+  # Enforce single source of truth for surgical frontmatter updates in vault.py
+  - id: alaya-no-duplicate-frontmatter-setter
+    pattern-either:
+      - pattern: |
+          def _insert_frontmatter_field(...):
+            ...
+      - pattern: |
+          def _set_frontmatter_field(...):
+            ...
+      - pattern: |
+          def set_frontmatter_field(...):
+            ...
+    message: >
+      Do not define a local frontmatter field writer. Import set_frontmatter_field
+      from alaya.vault so malformed YAML is never wiped and values are safely quoted.
+    languages: [python]
+    severity: ERROR
+    paths:
+      include:
+        - "**/src/alaya/"
+      exclude:
+        - "**/src/alaya/vault.py"
+    metadata:
+      category: correctness
+
+  # Enforce is_global in SSRF IP checks so CGNAT/Tailscale (100.64.0.0/10) is blocked
+  - id: alaya-ssrf-require-is-global
+    pattern: $ADDR.is_private
+    message: >
+      Do not rely on addr.is_private for SSRF filtering — it permits CGNAT /
+      Tailscale (100.64.0.0/10). Use `not addr.is_global` instead.
+    languages: [python]
+    severity: ERROR
+    paths:
+      include:
+        - "**/src/alaya/tools/ingest.py"
+    metadata:
+      category: security
+      cwe: CWE-918

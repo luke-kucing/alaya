@@ -52,7 +52,9 @@ def log_tool_call(
         entry["confirm_id"] = confirm_id
 
     if audit_path is None:
-        audit_dir = vault / ".zk"
+        from alaya.backend.config import resolve_data_dir
+
+        audit_dir = resolve_data_dir(vault)
         audit_dir.mkdir(parents=True, exist_ok=True)
         audit_path = audit_dir / "audit.jsonl"
     else:

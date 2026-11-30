@@ -3,6 +3,55 @@
 All notable changes to `alaya-mcp`. Versions follow [semantic versioning](https://semver.org/); while
 the major version is 0, a minor bump may break compatibility.
 
+## 0.6.3 — 2026-11-30
+
+### Security
+
+- **Two-phase confirmation on `push_external`** (`tools/external.py`): wrapped `push_external` in
+  `guard()` with a preview of the note title, labels, target provider, and body snippet so
+  irreversible external publishing requires an explicit `confirm_token` just like `move_note`,
+  `rename_note`, and `delete_note`. (#250)
+- **Blocked Tailscale / CGNAT SSRF range (`100.64.0.0/10`)** (`tools/ingest.py`): switched
+  `_validate_url` IP filtering from `is_private`/`is_loopback`/`is_link_local`/`is_reserved` to
+  `not addr.is_global`, closing Tailscale and IPv4-mapped IPv6 bypasses. (#250)
+
+### Fixed
+
+- **Preserved hand-written frontmatter on single-field edits** (`vault.py`, `tools/consolidate.py`,
+  `tools/structure.py`, `tools/graph.py`, `tools/memory.py`): moved `set_frontmatter_field()` into
+  `vault.py` and used it across consolidation stamping, `delete_note(reason=...)`,
+  `graph_add_relations`, and `memory_supersede` so malformed YAML (e.g. `title: Meeting: Q3 plan`)
+  is never wiped or crashed and values containing `:` or newlines stay valid YAML. (#250)
+- **Fixed aliased, heading, and folder wikilinks across rename and Obsidian backlinks** (`vault.py`,
+  `tools/structure.py`, `cache.py`, `backend/obsidian.py`, `tools/graph.py`, `index/graph_rag.py`,
+  `index/graph_store.py`): centralized `WIKILINK_RE` / `extract_wikilinks` / `wikilink_prefix_pattern`
+  in `vault.py` so `rename_note` and previews update `[[Old|alias]]` and `[[Old#Heading]]`, Obsidian
+  backlinks resolve `#Heading` and `folder/` links, `cache.warm()` picks the shortest path on stem
+  collisions (matching Obsidian), and `preview_delete` passes `backend` to link-key resolution. (#250)
+- **Fixed `update_tags` on Obsidian YAML-tag notes and mid-body horizontal rules** (`tools/write.py`):
+  edits the YAML `tags` list in-place when present in frontmatter and only treats `---` on line 0
+  as frontmatter. (#250)
+- **Rejected punctuation-only rename titles & capped slugs at 80 chars** (`vault.py`,
+  `tools/structure.py`, `tools/write.py`, `tools/ingest.py`, `tools/consolidate.py`,
+  `tools/enrich.py`): consolidated `slugify()` into `vault.py` with an 80-character cap and rejected
+  titles like `"???"` in `rename_note` / `preview_rename` before creating hidden `.md` files. (#250)
+- **Upgraded per-path locking to cross-process POSIX `fcntl.flock` and locked all write paths**
+  (`tools/_locks.py`, `tools/consolidate.py`, `tools/graph.py`, `tools/ingest.py`): combined
+  thread-reentrant `RLock` with per-path temp lockfiles so multiple stdio server processes sharing a
+  vault cannot lose concurrent writes, and wrapped the 4 previously unlocked write paths. (#250)
+- **Eliminated `raw/*.md` double-indexing** (`watcher.py`, `index/reindex.py`): skipped `raw/`
+  drop-in staging files in `_debounced_upsert` and all `reindex.py` scans. (#250)
+- **Python 3.14 startup compatibility & cleanup** (`server.py`, `audit.py`): replaced
+  `asyncio.get_event_loop().run_until_complete(...)` with `asyncio.run(...)`, removed hardcoded
+  `.zk` fallback in `audit.py`, and deleted the unused `src/alaya/config.py` shim. (#250)
+
+### Engineering Guardrails
+
+- Added mechanical CI Semgrep rules (`.semgrep/rules.yml`), AST/registration architectural invariant
+  tests (`tests/unit/test_invariants.py`), and `AGENTS.md` / `CLAUDE.md` checklists preventing
+  duplicate vault helpers, unlocked tool writes, missing confirmation tokens, `get_event_loop()`,
+  and `is_private` SSRF checks from regressing.
+
 ## 0.6.2 — 2026-11-30
 
 ### Security
