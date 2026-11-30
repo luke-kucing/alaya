@@ -9,47 +9,36 @@ logger = logging.getLogger(__name__)
 from fastmcp import FastMCP
 from alaya.errors import error, NOT_FOUND, OUTSIDE_VAULT, INVALID_ARGUMENT, ALREADY_EXISTS
 from alaya.events import emit, NoteEvent, EventType
-from alaya.vault import _yaml_quote, _yaml_unquote, resolve_note_path, iter_vault_md as _iter_vault_md
-from alaya.tools.write import _validate_directory, _slugify
+from alaya.vault import (
+    _yaml_quote,
+    _yaml_unquote,
+    iter_vault_md as _iter_vault_md,
+    resolve_note_path,
+    set_frontmatter_field,
+    slugify as _slugify,
+    wikilink_prefix_pattern,
+)
+from alaya.tools.write import _validate_directory
 from alaya.tools._locks import get_path_lock, atomic_write
 from alaya.confirm import ConfirmError, guard
 
 _DEFAULT_ARCHIVES_DIR = "archives"
 
 
-def _insert_frontmatter_field(content: str, key: str, value: str) -> str:
-    """Insert a key: value field before the closing --- of the frontmatter block.
-
-    If no frontmatter block exists, the content is returned unchanged.
-    """
-    lines = content.splitlines(keepends=True)
-    # find the closing ---
-    in_fm = False
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped == "---":
-            if not in_fm:
-                in_fm = True
-            else:
-                # insert just before the closing ---
-                lines.insert(i, f"{key}: {value}\n")
-                return "".join(lines)
-    return content  # no frontmatter found
-
-
 def find_and_replace_wikilinks(old_key: str, new_key: str, vault: Path) -> list[str]:
-    """Replace [[old_key]] with [[new_key]] across all markdown files.
+    """Replace [[old_key]] (including [[old_key|alias]] and [[old_key#Heading]])
+    with [[new_key...]] across all markdown files.
 
     Returns list of relative paths of files that were updated.
     Skips unreadable files with a warning rather than aborting.
     """
-    pattern = re.compile(r"\[\[" + re.escape(old_key) + r"\]\]")
+    pattern = wikilink_prefix_pattern(old_key)
     updated = []
     for md_file in _iter_vault_md(vault):
         try:
             with get_path_lock(md_file):
                 content = md_file.read_text()
-                replacement = f"[[{new_key}]]"
+                replacement = f"[[{new_key}"
                 new_content, count = pattern.subn(lambda _m, r=replacement: r, content)
                 if count:
                     atomic_write(md_file, new_content)
@@ -67,7 +56,7 @@ def find_references(
     include_text_mentions: bool = False,
 ) -> list[dict]:
     """Return all notes that reference `title` as a wikilink or text mention."""
-    wikilink_pattern = re.compile(r"\[\[" + re.escape(title) + r"\]\]")
+    wikilink_pattern = wikilink_prefix_pattern(title)
     text_pattern = re.compile(re.escape(title)) if include_text_mentions else None
 
     results = []
@@ -122,6 +111,8 @@ def rename_note(relative_path: str, new_title: str, vault: Path, backend=None) -
         old_key = _wikilink_key_for(src, content, backend)
 
         new_slug = _slugify(new_title)
+        if not new_slug.strip("-"):
+            raise ValueError("Title must contain at least one alphanumeric character")
         # nosemgrep: semgrep.alaya-path-traversal -- src from resolve_note_path(), slug from _slugify()
         dest = src.parent / f"{new_slug}.md"
         if dest.exists() and dest != src:
@@ -174,7 +165,7 @@ def delete_note(relative_path: str, vault: Path, reason: str | None = None, arch
 
         if reason:
             existing = src.read_text()
-            atomic_write(src, _insert_frontmatter_field(existing, "archived_reason", reason))
+            atomic_write(src, set_frontmatter_field(existing, "archived_reason", reason))
 
         dest = archive_path / src.name
         if dest.exists():
@@ -221,7 +212,10 @@ def preview_rename(relative_path: str, new_title: str, vault: Path, backend=None
 
     content = src.read_text()
     old_key = _wikilink_key_for(src, content, backend)
-    dest = src.parent / f"{_slugify(new_title)}.md"
+    new_slug = _slugify(new_title)
+    if not new_slug.strip("-"):
+        raise ValueError("Title must contain at least one alphanumeric character")
+    dest = src.parent / f"{new_slug}.md"
 
     lines = [
         f"Rename `{relative_path}` -> `{dest.relative_to(vault)}`",
@@ -231,7 +225,7 @@ def preview_rename(relative_path: str, new_title: str, vault: Path, backend=None
         lines.append("WARNING: a note already exists at that path; the rename will fail.")
 
     # Every note whose wikilinks this rewrites.
-    pattern = re.compile(r"\[\[" + re.escape(old_key) + r"\]\]")
+    pattern = wikilink_prefix_pattern(old_key)
     affected = []
     for md_file in _iter_vault_md(vault):
         try:
@@ -252,13 +246,13 @@ def preview_rename(relative_path: str, new_title: str, vault: Path, backend=None
 
 
 def preview_delete(relative_path: str, vault: Path, reason: str | None = None,
-                   archives_dir: str = _DEFAULT_ARCHIVES_DIR) -> str:
+                   archives_dir: str = _DEFAULT_ARCHIVES_DIR, backend=None) -> str:
     src = resolve_note_path(relative_path, vault)
     if not src.exists():
         raise FileNotFoundError(f"Note not found: {relative_path}")
 
     content = src.read_text()
-    key = _wikilink_key_for(src, content)
+    key = _wikilink_key_for(src, content, backend)
     lines = [
         f"Archive `{relative_path}` -> `{archives_dir}/{src.name}` (soft delete, the file is moved not erased)",
     ]
@@ -337,7 +331,9 @@ def _register(mcp: FastMCP, vault: Path, backend=None) -> None:
         try:
             proposal = guard(
                 "delete_note", {"path": path, "reason": reason}, confirm_token,
-                lambda: preview_delete(path, vault, reason=reason or None, archives_dir=_archives),
+                lambda: preview_delete(
+                    path, vault, reason=reason or None, archives_dir=_archives, backend=backend
+                ),
             )
             if proposal:
                 return proposal

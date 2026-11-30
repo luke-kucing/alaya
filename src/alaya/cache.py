@@ -7,16 +7,13 @@ invalidatable per-file for use with the file watcher.
 from __future__ import annotations
 
 import logging
-import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from alaya.vault import _SKIP_DIRS, parse_frontmatter
+from alaya.vault import _SKIP_DIRS, extract_wikilinks, parse_frontmatter
 
 logger = logging.getLogger(__name__)
-
-_WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
 
 
 @dataclass(slots=True)
@@ -72,7 +69,9 @@ class VaultMetadataCache:
                 continue
             notes[rel] = entry
             title_idx[entry.title.lower()] = rel
-            stem_idx[entry.stem] = rel
+            existing_stem = stem_idx.get(entry.stem)
+            if existing_stem is None or (len(rel), rel) < (len(existing_stem), existing_stem):
+                stem_idx[entry.stem] = rel
 
         with self._lock:
             self._notes = notes
@@ -95,7 +94,9 @@ class VaultMetadataCache:
                 if entry is not None:
                     self._notes[relative_path] = entry
                     self._title_index[entry.title.lower()] = relative_path
-                    self._stem_index[entry.stem] = relative_path
+                    existing_stem = self._stem_index.get(entry.stem)
+                    if existing_stem is None or (len(relative_path), relative_path) < (len(existing_stem), existing_stem):
+                        self._stem_index[entry.stem] = relative_path
 
     def remove(self, relative_path: str) -> None:
         """Remove a file from the cache."""
@@ -190,9 +191,7 @@ class VaultMetadataCache:
         title = meta.get("title", "") or md_file.stem
         date = meta.get("date", "")
         tags = _extract_tags(meta, content)
-        outlinks = set()
-        for match in _WIKILINK_RE.finditer(content):
-            outlinks.add(match.group(1).strip())
+        outlinks = set(extract_wikilinks(content, strip_folder=True))
 
         return CachedNote(
             path=rel,

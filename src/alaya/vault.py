@@ -1,12 +1,87 @@
 """Vault path utilities, frontmatter parsing, and shared scan constants."""
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+# Canonical wikilink regex: captures note target, stripping optional #heading and |alias.
+WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
+_FM_OPEN_RE = re.compile(r"\A---[ \t]*\r?\n")
+_FM_CLOSE_RE = re.compile(r"\r?\n---[ \t]*(?=\r?\n|\Z)")
+
+
+def extract_wikilinks(content: str, *, strip_folder: bool = False) -> list[str]:
+    """Extract normalized wikilink targets from Markdown *content*.
+
+    Strips ``#heading`` anchors and ``|alias`` display text. When *strip_folder*
+    is True (Obsidian filename-based links), also strips any leading ``folder/``
+    path prefix so ``[[sub/Target#Sec|alias]]`` yields ``Target``.
+    """
+    targets: list[str] = []
+    for match in WIKILINK_RE.finditer(content):
+        target = match.group(1).strip()
+        if strip_folder and "/" in target:
+            target = target.rsplit("/", 1)[-1].strip()
+        if target:
+            targets.append(target)
+    return targets
+
+
+def wikilink_prefix_pattern(key: str) -> re.Pattern[str]:
+    """Match the ``[[<key>`` prefix of exact, aliased, and heading wikilinks."""
+    return re.compile(r"\[\[" + re.escape(key) + r"(?=[|#\]])")
+
+
+def slugify(text: str, *, max_length: int = 80, default: str = "") -> str:
+    """Convert *text* to a filename-safe slug capped at *max_length* characters."""
+    slug = text.lower().strip()
+    slug = re.sub(r"[^\w\s-]", "", slug)
+    slug = re.sub(r"[\s_]+", "-", slug)
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")
+    if max_length > 0:
+        slug = slug[:max_length].rstrip("-")
+    return slug or default
+
+
+def set_frontmatter_field(content: str, key: str, value: Any) -> str:
+    """Set *key* in YAML frontmatter without re-parsing or clobbering other lines.
+
+    Serializes *value* as JSON (valid YAML flow syntax for scalars, lists, and
+    dicts) so colons, quotes, and newlines never corrupt frontmatter or inject
+    keys. Preserves all other frontmatter lines verbatim, even if malformed.
+    """
+    line = f"{key}: {json.dumps(value, ensure_ascii=False)}\n"
+    open_m = _FM_OPEN_RE.match(content)
+    if not open_m:
+        return f"---\n{line}---\n\n{content}"
+
+    close_m = _FM_CLOSE_RE.search(content, open_m.end() - 1)
+    if not close_m:
+        return f"---\n{line}---\n\n{content}"
+
+    if close_m.start() < open_m.end():
+        # Empty frontmatter block: ---\n---
+        return f"---\n{line}{content[open_m.end():]}"
+
+    fm_lines = content[open_m.end():close_m.start() + 1].splitlines(keepends=True)
+    after = content[close_m.start() + 1:]
+    kept: list[str] = []
+    skipping = False
+    for existing in fm_lines:
+        if existing.startswith(f"{key}:"):
+            skipping = True
+            continue
+        # A replaced block value continues on indented or "- " list lines.
+        if skipping and existing[:1] in (" ", "\t", "-"):
+            continue
+        skipping = False
+        kept.append(existing)
+    return "---\n" + "".join(kept) + line + after
 
 
 @dataclass

@@ -234,3 +234,287 @@ class TestConcurrentUpsertAndMovedGraphSync:
             assert "projects/one.md" in store.get_indexed_paths()
             assert not graph.neighbors("note:ideas/one.md")
             assert graph.neighbors("note:projects/one.md")
+
+
+# =========================================================================
+# Audit round 2 (v0.6.3 hardening) — findings #1–#16
+# =========================================================================
+
+
+class TestRound2FrontmatterSafety:
+    """Findings #1, #2, #13: surgical frontmatter updates never wipe or corrupt YAML."""
+
+    def test_consolidate_stamp_preserves_malformed_frontmatter(self, tmp_path: Path) -> None:
+        from alaya.tools.consolidate import _stamp_consolidated
+
+        note = tmp_path / "ideas" / "meeting.md"
+        note.parent.mkdir(parents=True)
+        note.write_text(
+            "---\n"
+            "title: Meeting: Q3 plan\n"
+            "tags: [work, planning]\n"
+            "status: active\n"
+            "---\n\n"
+            "Notes about Q3.\n"
+        )
+
+        assert _stamp_consolidated(tmp_path, "ideas/meeting.md", "2026-04-01T00:00:00+00:00")
+        updated = note.read_text()
+        assert "title: Meeting: Q3 plan" in updated
+        assert "tags: [work, planning]" in updated
+        assert "status: active" in updated
+        assert 'consolidated_at: "2026-04-01T00:00:00+00:00"' in updated
+
+    def test_delete_note_reason_with_colon_and_newline_stays_valid_yaml(self, tmp_path: Path) -> None:
+        import yaml
+
+        from alaya.tools.structure import delete_note
+
+        note = tmp_path / "ideas" / "old.md"
+        note.parent.mkdir(parents=True)
+        note.write_text("---\ntitle: Old Note\n---\n\nBody.\n")
+
+        archived = delete_note(
+            "ideas/old.md",
+            tmp_path,
+            reason="duplicate: see B\ninjected: bad\n---\nbody",
+        )
+        content = (tmp_path / archived).read_text()
+        fm_block = content.split("---\n", 2)[1]
+        parsed = yaml.safe_load(fm_block)
+        assert parsed["title"] == "Old Note"
+        assert parsed["archived_reason"] == "duplicate: see B\ninjected: bad\n---\nbody"
+        assert "injected" not in parsed
+
+    def test_graph_add_relations_preserves_malformed_frontmatter(self, tmp_path: Path) -> None:
+        from alaya.tools.graph import graph_add_relations
+
+        (tmp_path / ".obsidian").mkdir()
+        note = tmp_path / "ideas" / "rel.md"
+        note.parent.mkdir(parents=True)
+        note.write_text("---\ntitle: Meeting: Q3 plan\n---\n\nBody.\n")
+
+        graph_add_relations(
+            "ideas/rel.md",
+            [{"src": "Alice", "relation": "leads", "dst": "Q3"}],
+            tmp_path,
+        )
+        updated = note.read_text()
+        assert "title: Meeting: Q3 plan" in updated
+        assert '"relation": "leads"' in updated
+
+
+class TestRound2RenameAndWikilinks:
+    """Findings #3, #6, #7, #14: aliased/heading links, empty slugs, shortest-path stem."""
+
+    def test_rename_updates_exact_aliased_and_heading_links(self, tmp_path: Path) -> None:
+        from alaya.tools.structure import find_references, preview_rename, rename_note
+
+        (tmp_path / "ideas").mkdir()
+        (tmp_path / "ideas" / "old.md").write_text("---\ntitle: Old\n---\n\nTarget.\n")
+        linker = tmp_path / "ideas" / "linker.md"
+        linker.write_text(
+            "---\ntitle: Linker\n---\n\n"
+            "See [[Old]], [[Old|my alias]], [[Old#Sec]], [[Old#Sec|sec alias]], and [[Oldest]].\n"
+        )
+
+        refs = find_references("Old", tmp_path)
+        assert [r["path"] for r in refs] == ["ideas/linker.md"]
+
+        preview = preview_rename("ideas/old.md", "New", tmp_path)
+        assert "4 links" in preview
+
+        rename_note("ideas/old.md", "New", tmp_path)
+        updated = linker.read_text()
+        assert "[[New]]" in updated
+        assert "[[New|my alias]]" in updated
+        assert "[[New#Sec]]" in updated
+        assert "[[New#Sec|sec alias]]" in updated
+        assert "[[Oldest]]" in updated
+        assert "[[Old]" not in updated and "[[Old|" not in updated and "[[Old#" not in updated
+
+    def test_rename_rejects_punctuation_only_title(self, tmp_path: Path) -> None:
+        from alaya.tools.structure import preview_rename, rename_note
+
+        note = tmp_path / "a.md"
+        note.write_text("---\ntitle: A\n---\n\nBody.\n")
+
+        with pytest.raises(ValueError, match="alphanumeric"):
+            preview_rename("a.md", "???", tmp_path)
+        with pytest.raises(ValueError, match="alphanumeric"):
+            rename_note("a.md", "???", tmp_path)
+        assert note.exists()
+        assert not (tmp_path / ".md").exists()
+
+    def test_obsidian_backlinks_match_heading_and_folder_links_and_shortest_path(
+        self, tmp_path: Path
+    ) -> None:
+        from alaya.backend.config import load_vault_config
+        from alaya.backend.obsidian import ObsidianBackend
+        from alaya.cache import VaultMetadataCache
+
+        vault_dir = tmp_path / "obs_vault"
+        (vault_dir / ".obsidian").mkdir(parents=True)
+        (vault_dir / "target.md").write_text("---\ntitle: Target\n---\n\nRoot.\n")
+        (vault_dir / "deep" / "nested").mkdir(parents=True)
+        (vault_dir / "deep" / "nested" / "target.md").write_text("---\ntitle: Deep Target\n---\n\nDeep.\n")
+        (vault_dir / "linker.md").write_text(
+            "---\ntitle: Linker\n---\n\nSee [[target#Section]] and [[deep/nested/target#Intro|alias]].\n"
+        )
+
+        cache = VaultMetadataCache(vault_dir)
+        cache.warm()
+        # Shortest path wins on stem collision (Obsidian rule)
+        assert cache.stem_to_path("target") == "target.md"
+        assert "linker.md" in cache.get_inlinks("target.md")
+
+        cfg = load_vault_config(vault_dir)
+        backend_uncached = ObsidianBackend(cfg, cache=None)
+        backend_cached = ObsidianBackend(cfg, cache=cache)
+
+        assert [e.path for e in backend_uncached.get_backlinks("target.md")] == ["linker.md"]
+        assert [e.path for e in backend_cached.get_backlinks("target.md")] == ["linker.md"]
+        assert backend_uncached.resolve_wikilink("target#Section") == vault_dir / "target.md"
+        assert backend_cached.resolve_wikilink("target#Section") == vault_dir / "target.md"
+
+
+class TestRound2UpdateTagsAndSlugify:
+    """Findings #4 and #15: Obsidian YAML tags, horizontal rules, and 80-char slug cap."""
+
+    def test_update_tags_edits_yaml_frontmatter_tags(self, tmp_path: Path) -> None:
+        from alaya.tools.write import update_tags
+        from alaya.vault import parse_note
+
+        note = tmp_path / "obs.md"
+        note.write_text("---\ntitle: Obsidian Note\ntags: [x]\n---\n\nBody.\n")
+
+        update_tags("obs.md", add=["y"], remove=[], vault=tmp_path)
+        assert parse_note(note.read_text()).tags == ["x", "y"]
+
+        update_tags("obs.md", add=[], remove=["x"], vault=tmp_path)
+        assert parse_note(note.read_text()).tags == ["y"]
+
+    def test_update_tags_ignores_mid_body_horizontal_rules(self, tmp_path: Path) -> None:
+        from alaya.tools.write import update_tags
+
+        note = tmp_path / "plain.md"
+        note.write_text("# Heading\n\n---\nMiddle section\n---\n\nEnd.\n")
+
+        update_tags("plain.md", add=["alpha"], remove=[], vault=tmp_path)
+        lines = note.read_text().splitlines()
+        assert lines[0] == "#alpha"
+        assert lines[1] == "# Heading"
+
+    def test_long_title_slug_is_capped_at_80_chars(self, tmp_path: Path) -> None:
+        from alaya.tools.write import create_note
+
+        long_title = "very long title word " * 20
+        rel = create_note(long_title, "ideas", [], "Body", tmp_path)
+        stem = Path(rel).stem
+        assert 1 <= len(stem) <= 80
+        assert (tmp_path / rel).exists()
+
+
+class TestRound2SecurityConfirmAndWatcher:
+    """Findings #5, #8, #9, #11, #12, #16."""
+
+    def test_push_external_tool_requires_confirmation(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import asyncio
+        from unittest.mock import patch
+
+        from fastmcp import FastMCP
+
+        from alaya.tools import external
+
+        monkeypatch.delenv("ALAYA_CONFIRM_MODE", raising=False)
+        note = tmp_path / "projects" / "secret.md"
+        note.parent.mkdir(parents=True)
+        note.write_text("---\ntitle: Private Note\n---\n\nTop secret body.\n")
+
+        mcp = FastMCP(name="alaya-test-external")
+        external._register(mcp, tmp_path)
+        push_tool = {t.name: t.fn for t in asyncio.run(mcp.list_tools())}["push_external"]
+
+        with patch("alaya.tools.providers.github.GitHubProvider.create_item", return_value="https://github.com/o/r/issues/1") as mock_create:
+            proposal = push_tool(note_path="projects/secret.md", target="github")
+            assert "CONFIRM REQUIRED" in proposal
+            assert "Private Note" in proposal
+            mock_create.assert_not_called()
+
+            token = proposal.split('confirm_token="')[1].split('"')[0]
+            url = push_tool(note_path="projects/secret.md", target="github", confirm_token=token)
+            assert url == "https://github.com/o/r/issues/1"
+            mock_create.assert_called_once()
+
+    def test_ssrf_blocks_tailscale_cgnat_range(self) -> None:
+        from alaya.tools.ingest import _validate_url
+
+        for url in (
+            "http://100.64.0.1/secret",
+            "http://100.100.100.100/magicdns",
+            "http://100.127.255.254/",
+            "http://[::ffff:100.64.0.1]/",
+        ):
+            with pytest.raises(ValueError, match="Blocked private/internal IP"):
+                _validate_url(url)
+
+    def test_raw_md_skipped_by_watcher_and_reindex(self, tmp_path: Path) -> None:
+        from unittest.mock import MagicMock
+
+        from alaya.index.reindex import _iter_indexable_md
+        from alaya.watcher import VaultEventHandler
+
+        vault_dir = tmp_path / "raw_vault"
+        (vault_dir / "raw").mkdir(parents=True)
+        raw_md = vault_dir / "raw" / "dropped.md"
+        raw_md.write_text("# Dropped\n")
+        normal_md = vault_dir / "ideas" / "real.md"
+        normal_md.parent.mkdir()
+        normal_md.write_text("# Real\n")
+
+        indexed = [str(p.relative_to(vault_dir)) for p in _iter_indexable_md(vault_dir)]
+        assert indexed == ["ideas/real.md"]
+
+        handler = VaultEventHandler(vault_dir, MagicMock(), debounce_seconds=0.05)
+        event = MagicMock(is_directory=False, src_path=str(raw_md))
+        handler.on_modified(event)
+        assert handler._timers == {}
+        handler.stop()
+
+    def test_path_lock_is_reentrant_and_supports_nested_distinct_paths(self, tmp_path: Path) -> None:
+        import subprocess
+        import sys
+
+        from alaya.tools._locks import get_path_lock
+
+        a = tmp_path / "a.md"
+        b = tmp_path / "b.md"
+        with get_path_lock(a):
+            with get_path_lock(a):
+                with get_path_lock(b):
+                    a.write_text("ok")
+        assert a.read_text() == "ok"
+
+        # Cross-process exclusion: two processes appending concurrently lose zero lines
+        shared = tmp_path / "shared.md"
+        shared.write_text("---\ntitle: Shared\n---\n")
+        script = (
+            "from pathlib import Path; "
+            "from alaya.tools.write import append_to_note; "
+            f"v = Path({str(tmp_path)!r}); "
+            "import sys; tag = sys.argv[1]; "
+            "[append_to_note('shared.md', f'{tag}-{i}', v) for i in range(15)]"
+        )
+        p1 = subprocess.Popen([sys.executable, "-c", script, "p1"])
+        p2 = subprocess.Popen([sys.executable, "-c", script, "p2"])
+        assert p1.wait(timeout=30) == 0
+        assert p2.wait(timeout=30) == 0
+        lines = shared.read_text().splitlines()
+        for i in range(15):
+            assert f"p1-{i}" in lines
+            assert f"p2-{i}" in lines
+
+    def test_dead_config_shim_removed(self) -> None:
+        import importlib.util
+
+        assert importlib.util.find_spec("alaya.config") is None

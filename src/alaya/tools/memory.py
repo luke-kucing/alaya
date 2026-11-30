@@ -12,7 +12,6 @@ Notes written here carry frontmatter ``type: agent-memory`` so that
 from __future__ import annotations
 
 import hmac
-import json
 import logging
 import os
 from datetime import UTC, datetime, timedelta
@@ -25,7 +24,7 @@ from alaya.events import emit, NoteEvent, EventType
 from alaya.tokens import count_tokens, truncate_to_tokens
 from alaya.tools._locks import get_path_lock, atomic_write
 from alaya.tools.search import AGENT_MEMORY_TYPE
-from alaya.vault import _yaml_quote, resolve_note_path
+from alaya.vault import _yaml_quote, resolve_note_path, set_frontmatter_field as _set_frontmatter_field
 
 logger = logging.getLogger(__name__)
 
@@ -527,29 +526,6 @@ def _note_path(ref: str, vault: Path, backend=None) -> Path:
 def _link(path: Path, backend=None) -> str:
     key = backend.note_link_key(path, path.read_text()) if backend else path.stem
     return f"[[{key}]]"
-
-
-def _set_frontmatter_field(content: str, key: str, value) -> str:
-    """Set *key* to *value* (written as a JSON scalar or flow list, which is YAML),
-    replacing any existing value, leaving the rest of the frontmatter as written."""
-    line = f"{key}: {json.dumps(value, ensure_ascii=False)}\n"
-    if not content.startswith("---\n"):
-        return f"---\n{line}---\n\n{content}"
-    end = content.find("\n---", 3)
-    if end == -1:
-        return f"---\n{line}---\n\n{content}"
-    lines = content[4:end + 1].splitlines(keepends=True)
-    kept, skipping = [], False
-    for existing in lines:
-        if existing.startswith(f"{key}:"):
-            skipping = True
-            continue
-        # A replaced block value continues on indented or "- " lines.
-        if skipping and existing[:1] in (" ", "\t", "-"):
-            continue
-        skipping = False
-        kept.append(existing)
-    return "---\n" + "".join(kept) + line + content[end + 1:]
 
 
 def memory_supersede(old: str, new: str, vault: Path, reason: str = "", backend=None) -> str:

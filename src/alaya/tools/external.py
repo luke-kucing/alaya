@@ -5,6 +5,9 @@ from pathlib import Path
 
 from fastmcp import FastMCP
 
+from alaya.confirm import ConfirmError, guard
+from alaya.errors import INVALID_ARGUMENT, error
+
 
 def pull_external(
     source: str,
@@ -76,8 +79,8 @@ def pull_external(
             created_paths.append(path)
         except FileExistsError:
             # slug collision — return the existing path
-            from alaya.tools.write import _slugify
-            slug = _slugify(item.title)
+            from alaya.vault import slugify
+            slug = slugify(item.title)
             fallback = f"{directory}/{slug}.md"
             created_paths.append(fallback)
 
@@ -146,6 +149,35 @@ def _find_note_by_url(url: str, vault: Path) -> str | None:
     return None
 
 
+def preview_push_external(
+    note_path: str,
+    target: str,
+    vault: Path,
+    title: str = "",
+    labels: list[str] | None = None,
+) -> str:
+    """Build a human-readable confirmation preview before publishing a note externally."""
+    from alaya.tools.providers import get_provider
+    from alaya.vault import parse_note, resolve_note_path
+
+    path = resolve_note_path(note_path, vault)
+    if not path.exists():
+        raise FileNotFoundError(f"Note not found: {note_path}")
+    get_provider(target)
+
+    note = parse_note(path.read_text())
+    issue_title = title or note.title or path.stem
+    issue_body = note.body.strip()
+    snippet = issue_body[:200] + ("..." if len(issue_body) > 200 else "")
+    label_text = ", ".join(labels) if labels else "none"
+    return "\n".join([
+        f"Publish `{note_path}` to **{target}** (external, cannot be undone automatically):",
+        f"  Title: {issue_title}",
+        f"  Labels: {label_text}",
+        f"  Body ({len(issue_body)} chars): {snippet or '(empty)'}",
+    ])
+
+
 # --- FastMCP tool registration ---
 
 def _register(mcp: FastMCP, vault: Path, backend=None) -> None:
@@ -169,9 +201,28 @@ def _register(mcp: FastMCP, vault: Path, backend=None) -> None:
         target: str,
         title: str = "",
         labels: list[str] | None = None,
+        confirm_token: str = "",
     ) -> str:
         """Push a vault note to an external provider (gitlab, github) as an issue.
 
-        Returns the created item's URL.
+        Call without confirm_token to preview what will be published and receive
+        a token, then call again with the token to publish. Returns the created
+        item's URL.
         """
-        return push_external(note_path, target, vault, title=title, labels=labels or [])
+        label_list = list(labels or [])
+        try:
+            proposal = guard(
+                "push_external",
+                {"note_path": note_path, "target": target, "title": title, "labels": label_list},
+                confirm_token,
+                lambda: preview_push_external(
+                    note_path, target, vault, title=title, labels=label_list
+                ),
+            )
+            if proposal:
+                return proposal
+        except ConfirmError as e:
+            return error(INVALID_ARGUMENT, str(e))
+        except (FileNotFoundError, ValueError) as e:
+            return f"[error] {e}"
+        return push_external(note_path, target, vault, title=title, labels=label_list)

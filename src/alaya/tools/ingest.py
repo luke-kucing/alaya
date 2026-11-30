@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
-import re
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -11,8 +10,8 @@ from urllib.parse import urlparse
 
 from fastmcp import FastMCP
 from alaya.backend.config import get_vault_root
-from alaya.tools._locks import atomic_write
-from alaya.vault import _SKIP_DIRS, _yaml_quote
+from alaya.tools._locks import atomic_write, get_path_lock
+from alaya.vault import _SKIP_DIRS, _yaml_quote, slugify
 
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _MAX_REDIRECTS = 5
@@ -49,23 +48,23 @@ def _validate_url(url: str) -> None:
     if lower_host in _BLOCKED_HOSTNAMES or lower_host.endswith(".internal"):
         raise ValueError(f"Blocked internal hostname: {hostname}")
 
-    # Block private/loopback/link-local IP addresses
+    # Block non-global IP addresses (loopback, RFC1918, link-local, CGNAT/Tailscale 100.64.0.0/10, etc.)
     import socket
     try:
         addr = ipaddress.ip_address(hostname)
     except ValueError:
-        # hostname is a DNS name — resolve it and check the IP
+        # hostname is a DNS name — resolve it and check every returned IP
         try:
             resolved = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
             for _family, _, _, _, sockaddr in resolved:
                 addr = ipaddress.ip_address(sockaddr[0])
-                if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
+                if not addr.is_global:
                     raise ValueError(f"Blocked private/internal IP address: {hostname} resolves to {addr}")
         except socket.gaierror:
             pass  # DNS resolution failed — let httpx handle the error
         return
 
-    if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
+    if not addr.is_global:
         raise ValueError(f"Blocked private/internal IP address: {hostname}")
 # Minimum extracted characters before a PDF is considered scanned.
 # 250 chars is conservative (~2 short sentences) and avoids false-positives
@@ -133,12 +132,6 @@ def _fetch_url(url: str, _retries: int = 3, _backoff: float = 1.0) -> tuple[str,
     raise last_exc or httpx.HTTPError(f"Failed to fetch {url} after {_retries} attempts")
 
 
-def _slugify_ingest(title: str) -> str:
-    slug = re.sub(r"[^\w\s-]", "", title.lower().strip())
-    slug = re.sub(r"[\s_]+", "-", slug).strip("-")
-    return slug[:80] or "ingested-note"
-
-
 def _persist_ingested_note(
     source: str,
     title: str,
@@ -180,14 +173,8 @@ def _persist_ingested_note(
         dest_dir = vault_root / "resources"
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    slug = _slugify_ingest(title)
-    dest = dest_dir / f"{slug}.md"
-    if dest.exists():
-        # Avoid clobbering an unrelated note that happens to share the title slug.
-        existing = dest.read_text()
-        if f"source: {_yaml_quote(source)}" not in existing and f"source: {source}" not in existing:
-            suffix = hashlib.sha256(source.encode("utf-8")).hexdigest()[:6]
-            dest = dest_dir / f"{slug}-{suffix}.md"
+    slug = slugify(title, default="ingested-note")
+    base_dest = dest_dir / f"{slug}.md"
 
     tag_line = " ".join(f"#{t}" for t in tags) if tags else ""
     note_text = (
@@ -200,7 +187,20 @@ def _persist_ingested_note(
     if tag_line:
         note_text += f"{tag_line}\n\n"
     note_text += text.rstrip() + "\n"
-    atomic_write(dest, note_text)
+
+    with get_path_lock(base_dest):
+        dest = base_dest
+        if base_dest.exists():
+            # Avoid clobbering an unrelated note that happens to share the title slug.
+            existing = base_dest.read_text()
+            if f"source: {_yaml_quote(source)}" not in existing and f"source: {source}" not in existing:
+                suffix = hashlib.sha256(source.encode("utf-8")).hexdigest()[:6]
+                dest = dest_dir / f"{slug}-{suffix}.md"
+        if dest == base_dest:
+            atomic_write(dest, note_text)
+        else:
+            with get_path_lock(dest):
+                atomic_write(dest, note_text)
     return str(dest.relative_to(vault_root)), note_text
 
 

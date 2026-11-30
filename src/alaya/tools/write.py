@@ -7,7 +7,13 @@ from alaya.errors import SECTION_NOT_FOUND
 from fastmcp import FastMCP
 from alaya.errors import error, NOT_FOUND, ALREADY_EXISTS, OUTSIDE_VAULT, INVALID_ARGUMENT
 from alaya.events import emit, NoteEvent, EventType
-from alaya.vault import _yaml_quote, resolve_note_path
+from alaya.vault import (
+    _yaml_quote,
+    parse_frontmatter,
+    resolve_note_path,
+    set_frontmatter_field,
+    slugify as _slugify,
+)
 from alaya.tools._locks import get_path_lock, atomic_write
 
 _DEDUP_THRESHOLD = 0.85
@@ -38,14 +44,6 @@ def _validate_directory(directory: str, vault: Path) -> Path:
         return resolve_note_path(directory, vault, allow_dir=True)
     except ValueError as exc:
         raise ValueError(f"Directory '{directory}' {str(exc).split(repr(directory), 1)[-1].strip()}") from exc
-
-
-def _slugify(title: str) -> str:
-    """Convert title to a filename-safe slug."""
-    slug = title.lower().strip()
-    slug = re.sub(r"[^\w\s-]", "", slug)
-    slug = re.sub(r"[\s_]+", "-", slug)
-    return slug
 
 
 _VALID_TAG_RE = re.compile(r"^[\w-]+$")
@@ -214,10 +212,11 @@ def append_to_note(
 
 
 def update_tags(relative_path: str, add: list[str], remove: list[str], vault: Path) -> None:
-    """Add or remove inline #tags from a note.
+    """Add or remove tags from a note.
 
-    Tags are expected on a single line after the frontmatter block.
-    If the tag line doesn't exist, a new one is created after the closing ---.
+    If the note defines ``tags`` in YAML frontmatter (Obsidian style), edits
+    that frontmatter list in-place so readers see the change. Otherwise edits
+    (or creates) the inline ``#tag`` line immediately after frontmatter.
     """
     path = resolve_note_path(relative_path, vault)
 
@@ -226,51 +225,64 @@ def update_tags(relative_path: str, add: list[str], remove: list[str], vault: Pa
             raise FileNotFoundError(f"Note not found: {relative_path}")
 
         content = path.read_text()
+        meta, _ = parse_frontmatter(content)
 
-        # find existing inline tag line (first non-empty line after closing ---)
-        lines = content.splitlines()
-        fm_end = -1
-        in_fm = False
-        for i, line in enumerate(lines):
-            if line.strip() == "---":
-                if not in_fm:
-                    in_fm = True
-                else:
-                    fm_end = i
+        if "tags" in meta:
+            raw_tags = meta["tags"]
+            if isinstance(raw_tags, list):
+                existing_tags = {str(t).lstrip("#").strip() for t in raw_tags if str(t).strip()}
+            elif isinstance(raw_tags, str) and raw_tags.strip():
+                existing_tags = {t.lstrip("#") for t in raw_tags.split() if t.strip()}
+            else:
+                existing_tags = set()
+
+            updated_tags = (existing_tags | set(add)) - set(remove)
+            if updated_tags == existing_tags:
+                return
+
+            atomic_write(path, set_frontmatter_field(content, "tags", sorted(updated_tags)))
+        else:
+            # Find frontmatter ONLY when line 0 is --- (ignore mid-body horizontal rules)
+            lines = content.splitlines()
+            fm_end = -1
+            if lines and lines[0].strip() == "---":
+                for i in range(1, len(lines)):
+                    if lines[i].strip() == "---":
+                        fm_end = i
+                        break
+
+            # Find the tag line: first non-empty line after frontmatter containing only #words
+            tag_line_idx = None
+            for i in range(fm_end + 1, len(lines)):
+                line = lines[i].strip()
+                if not line:
+                    continue
+                if re.match(r"^(#\w[\w-]* ?)+$", line):
+                    tag_line_idx = i
                     break
+                break  # non-tag non-empty line; no tag line exists
 
-        # find the tag line: first line after frontmatter that contains only #words
-        tag_line_idx = None
-        for i in range(fm_end + 1, len(lines)):
-            line = lines[i].strip()
-            if not line:
-                continue
-            if re.match(r"^(#\w[\w-]* ?)+$", line):
-                tag_line_idx = i
-                break
-            break  # non-tag non-empty line; no tag line exists
+            if tag_line_idx is not None:
+                existing_tags = set(re.findall(r"#([\w-]+)", lines[tag_line_idx]))
+            else:
+                existing_tags = set()
 
-        if tag_line_idx is not None:
-            existing_tags = set(re.findall(r"#([\w-]+)", lines[tag_line_idx]))
-        else:
-            existing_tags = set()
+            updated_tags = (existing_tags | set(add)) - set(remove)
 
-        updated_tags = (existing_tags | set(add)) - set(remove)
+            # nothing changed — skip the write to avoid reordering tags
+            if updated_tags == existing_tags:
+                return
 
-        # nothing changed — skip the write to avoid reordering tags
-        if updated_tags == existing_tags:
-            return
+            new_tag_line = " ".join(f"#{t}" for t in sorted(updated_tags))
 
-        new_tag_line = " ".join(f"#{t}" for t in sorted(updated_tags))
+            if tag_line_idx is not None:
+                lines[tag_line_idx] = new_tag_line
+            else:
+                # insert after frontmatter closing ---
+                insert_at = fm_end + 1 if fm_end >= 0 else 0
+                lines.insert(insert_at, new_tag_line)
 
-        if tag_line_idx is not None:
-            lines[tag_line_idx] = new_tag_line
-        else:
-            # insert after frontmatter closing ---
-            insert_at = fm_end + 1 if fm_end >= 0 else 0
-            lines.insert(insert_at, new_tag_line)
-
-        atomic_write(path, "\n".join(lines) + "\n")
+            atomic_write(path, "\n".join(lines) + "\n")
 
     emit(NoteEvent(EventType.MODIFIED, str(path.relative_to(vault.resolve()))))
 

@@ -6,15 +6,17 @@ to find related notes that pure vector similarity might miss.
 from __future__ import annotations
 
 import logging
-import re
 from pathlib import Path
 
-from alaya.vault import parse_note, iter_vault_md
+from alaya.vault import (
+    WIKILINK_RE as _WIKILINK_RE,  # noqa: F401 -- re-exported for callers/tests
+    extract_wikilinks,
+    iter_vault_md,
+    parse_note,
+)
 from alaya.backend.protocol import LinkResolution
 
 logger = logging.getLogger(__name__)
-
-_WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
 
 
 def _build_link_index(
@@ -57,10 +59,8 @@ def _build_link_index(
             key = note.title or md_file.stem
         key_to_path[key] = rel
 
-        links = set()
-        for match in _WIKILINK_RE.finditer(content):
-            links.add(match.group(1).strip())
-        outlinks[rel] = links
+        strip_folder = link_resolution == LinkResolution.FILENAME
+        outlinks[rel] = set(extract_wikilinks(content, strip_folder=strip_folder))
 
     return outlinks, key_to_path
 
