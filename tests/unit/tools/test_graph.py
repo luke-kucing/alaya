@@ -80,3 +80,23 @@ class TestVaultGraph:
         vault = _make_vault(tmp_path)
         data = json.loads(vault_graph(vault, directory="notes"))
         assert data["node_count"] == 4  # all are in notes/
+
+
+class TestGraphAddRelationsMalformed:
+    def test_keeps_existing_relations_when_title_has_colon(self, tmp_path: Path) -> None:
+        """#276: a malformed title must not drop existing block-list relations."""
+        from alaya.tools.graph import graph_add_relations
+        from alaya.vault import parse_frontmatter
+
+        (tmp_path / ".obsidian").mkdir()
+        note = tmp_path / "rel.md"
+        note.write_text(
+            "---\ntitle: Meeting: Q3 plan\nrelations:\n"
+            "  - {src: Alice, relation: manages, dst: Bob}\n---\n\nBody.\n"
+        )
+        graph_add_relations("rel.md", [{"src": "Bob", "relation": "manages", "dst": "Carol"}], tmp_path)
+        updated = note.read_text()
+        assert "title: Meeting: Q3 plan" in updated
+        rels = parse_frontmatter(updated)[0]["relations"]
+        assert {"src": "Alice", "relation": "manages", "dst": "Bob"} in rels
+        assert {"src": "Bob", "relation": "manages", "dst": "Carol"} in rels

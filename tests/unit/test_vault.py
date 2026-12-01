@@ -147,3 +147,38 @@ class TestSetFrontmatterFieldInPlace:
     def test_missing_key_appended_at_end(self):
         out = set_frontmatter_field(self.SRC, "status", "done")
         assert out == '---\ntitle: Old\ndate: 2026-01-01\ntags:\n  - a\nstatus: "done"\n---\nbody'
+
+
+class TestParseFrontmatterMalformed:
+    """#276: one malformed line must not turn block lists into empty strings."""
+
+    def test_colon_in_title_keeps_block_lists(self):
+        from alaya.vault import parse_frontmatter
+
+        content = (
+            "---\ntitle: Meeting: Q3 plan\ntags:\n  - work\n  - q3\n"
+            "relations:\n  - {src: Alice, relation: manages, dst: Bob}\n---\nBody."
+        )
+        meta, body = parse_frontmatter(content)
+        assert meta["title"] == "Meeting: Q3 plan"
+        assert meta["tags"] == ["work", "q3"]
+        assert meta["relations"] == [{"src": "Alice", "relation": "manages", "dst": "Bob"}]
+        assert body == "Body."
+
+    def test_unrepairable_yaml_still_collects_block_lists(self):
+        import yaml
+
+        from alaya.vault import parse_frontmatter
+
+        fm = (
+            'title: Meeting: Q3 plan\nbad:\n\tnested: x\ntags:\n  - work\n  - "q3"\nstatus: open\n'
+            ' date: 2026-01-01\nrelations: [{"src": "A", "relation": "r", "dst": "B"}]\n'
+        )
+        with pytest.raises(yaml.YAMLError):  # the tab indent defeats the quoting repair
+            yaml.safe_load(fm.replace("Meeting: Q3 plan", '"Meeting: Q3 plan"'))
+        meta, _ = parse_frontmatter(f"---\n{fm}---\nBody.")
+        assert meta["title"] == "Meeting: Q3 plan"
+        assert meta["tags"] == ["work", "q3"]
+        assert meta["status"] == "open"
+        assert meta["date"] == "2026-01-01"  # stray indented key still read, as before
+        assert meta["relations"] == [{"src": "A", "relation": "r", "dst": "B"}]

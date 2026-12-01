@@ -316,3 +316,14 @@ class TestUpdateTags:
     def test_path_traversal_rejected(self, vault: Path) -> None:
         with pytest.raises(ValueError):
             update_tags("../../etc/passwd", add=[], remove=[], vault=vault)
+
+    def test_keeps_block_list_tags_when_title_has_colon(self, vault: Path) -> None:
+        """#276: a malformed title must not drop existing block-list tags."""
+        from alaya.vault import parse_frontmatter
+
+        note = vault / "meeting.md"
+        note.write_text("---\ntitle: Meeting: Q3 plan\ntags:\n  - work\n  - q3\n---\n\nBody.\n")
+        update_tags("meeting.md", add=["urgent"], remove=[], vault=vault)
+        updated = note.read_text()
+        assert "title: Meeting: Q3 plan" in updated
+        assert parse_frontmatter(updated)[0]["tags"] == ["q3", "urgent", "work"]
