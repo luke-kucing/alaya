@@ -209,7 +209,8 @@ class TestConcurrentUpsertAndMovedGraphSync:
         assert store.count() == 1
 
     def test_moved_event_updates_both_vector_and_graph_stores(self, tmp_path: Path) -> None:
-        from alaya.server import _register_index_listener, wait_for_index
+        from alaya.index.worker import wait_for_index
+        from alaya.server import _register_index_listener
 
         vault = tmp_path / "move_vault"
         (vault / "ideas").mkdir(parents=True)
@@ -238,7 +239,8 @@ class TestConcurrentUpsertAndMovedGraphSync:
             assert "projects/one.md" in store.get_indexed_paths()
 
     def test_write_returns_before_embedding_finishes(self, tmp_path: Path) -> None:
-        from alaya.server import _register_index_listener, wait_for_index
+        from alaya.index.worker import wait_for_index
+        from alaya.server import _register_index_listener
 
         vault = tmp_path / "slow_vault"
         vault.mkdir()
@@ -265,7 +267,8 @@ class TestConcurrentUpsertAndMovedGraphSync:
 
     def test_worker_survives_a_failed_job(self, tmp_path: Path) -> None:
         from alaya.index import health
-        from alaya.server import _register_index_listener, wait_for_index
+        from alaya.index.worker import wait_for_index
+        from alaya.server import _register_index_listener
 
         vault = tmp_path / "flaky_vault"
         vault.mkdir()
@@ -607,3 +610,15 @@ def test_linked_notes_without_backend_stays_in_vault(tmp_path: Path) -> None:
     (vault / "inside.md").write_text("inside")
     found = _linked_notes("[[../secret]] [[inside]]", vault)
     assert [p for p, _ in found] == ["inside.md"]
+
+def test_enrich_waits_for_queued_index_work(tmp_path: Path) -> None:
+    """#259: enrichment must not race a queued upsert of the same note."""
+    from alaya.index import worker
+    from alaya.tools.enrich import enrich_chunk_context
+
+    worker.ensure_worker()
+    release, ran = threading.Event(), []
+    worker.submit(lambda: (release.wait(5), ran.append(1)))
+    threading.Timer(0.2, release.set).start()
+    enrich_chunk_context("notes/a.md", 0, "ctx", tmp_path)
+    assert ran == [1]

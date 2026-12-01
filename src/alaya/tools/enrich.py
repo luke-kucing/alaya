@@ -32,7 +32,9 @@ def enrich_chunk_context(
     """
     from alaya.index.embedder import Chunk, embed_chunks
     from alaya.index.store import _STORE_ERRORS, _sq, get_store
+    from alaya.index.worker import wait_for_index
 
+    wait_for_index(timeout=30)  # a queued upsert of this note would replace the chunks we edit
     store = get_store(vault)
     table = store._get_table()
 
@@ -97,6 +99,9 @@ def store_propositions(
     if not propositions:
         return error(INVALID_ARGUMENT, "No propositions provided.")
 
+    from alaya.index.worker import wait_for_index
+
+    wait_for_index(timeout=30)  # a queued upsert of this note would drop the propositions
     store = get_store(vault)
     table = store._get_table()
 

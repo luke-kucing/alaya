@@ -2,7 +2,6 @@ import argparse
 import ipaddress
 import logging
 import os
-import queue
 import threading
 from pathlib import Path
 
@@ -131,46 +130,12 @@ def _instrument_tools(vault: Path, backend=None) -> None:
     mcp.add_middleware(_ToolMiddleware(vault, audit_path))
 
 
-# One worker per process embeds and upserts off the tool thread (#259); FIFO keeps
-# MOVED-then-MODIFIED ordered. Jobs are closures, so each one carries its own vault and store.
-_index_queue: queue.Queue = queue.Queue()
-_index_worker: threading.Thread | None = None
-_index_worker_lock = threading.Lock()
-
-
-def _index_worker_loop() -> None:
-    from alaya.index import health
-    while True:
-        job = _index_queue.get()
-        try:
-            job()
-        except Exception:
-            logger.exception("Index worker job failed")
-        finally:
-            health.index_job_done()
-            _index_queue.task_done()
-
-
-def _ensure_index_worker() -> None:
-    global _index_worker
-    with _index_worker_lock:
-        if _index_worker is None or not _index_worker.is_alive():
-            _index_worker = threading.Thread(target=_index_worker_loop, daemon=True, name="alaya-index-worker")
-            _index_worker.start()
-
-
-def wait_for_index(timeout: float | None = None) -> bool:
-    """Block until queued index work is done. Returns False if *timeout* expires first."""
-    with _index_queue.all_tasks_done:
-        return _index_queue.all_tasks_done.wait_for(lambda: not _index_queue.unfinished_tasks, timeout)
-
-
 def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> None:
     """Subscribe the index updater to note change events emitted by write tools.
 
     Graph, cache and watcher bookkeeping run synchronously so reads right after a
     write see them; chunking, embedding and the vector upsert/delete run on the
-    index worker (see wait_for_index).
+    index worker (alaya.index.worker).
     If watcher_handler is provided, marks indexed paths so the watcher skips them.
     If cache is provided, keeps the metadata cache in sync with write events.
     """
@@ -184,7 +149,8 @@ def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> N
 
     store = get_store(vault)
     graph_store = get_graph_store(vault)
-    _ensure_index_worker()
+    from alaya.index.worker import ensure_worker, submit
+    ensure_worker()
     latest: dict[str, object] = {}  # path -> token of its newest queued upsert
 
     def _unreachable(x: object) -> Never:
@@ -209,8 +175,7 @@ def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> N
             except Exception as e:
                 health.record_failure(event.path, str(e))
                 logger.warning("Index update failed for %s (%s): %s", event.path, event.event_type, e)
-        health.index_job_queued()
-        _index_queue.put(job)
+        submit(job)
 
     def _submit_upsert(event: NoteEvent) -> None:
         token = latest[event.path] = object()
@@ -304,7 +269,6 @@ def _register_health_tool(vault: Path, store=None) -> None:
 
 def _maybe_start_reembed(vault_root, store, state_path: Path | None = None) -> None:
     """Start background re-embed if the active embedding model differs from the index."""
-    import threading
     from alaya.index.store import get_index_model
     from alaya.index.models import get_active_model
     from alaya.index.reindex import reembed_background
@@ -464,6 +428,7 @@ def main(argv: list[str] | None = None) -> None:
         else:
             mcp.run()
     finally:
+        from alaya.index.worker import wait_for_index
         if not wait_for_index(timeout=10):
             logger.warning("Exiting with index work still queued; vault_health will show the lag")
         observer.stop()
