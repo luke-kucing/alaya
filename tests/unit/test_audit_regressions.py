@@ -518,3 +518,39 @@ class TestRound2SecurityConfirmAndWatcher:
         import importlib.util
 
         assert importlib.util.find_spec("alaya.config") is None
+
+
+class TestCheckpointLinks:
+    """#277: every checkpoint is agents/<sid>/checkpoint.md, so links must be path-qualified."""
+
+    @pytest.mark.parametrize("obsidian", [True, False])
+    def test_supersede_links_point_at_the_right_session(self, tmp_path, obsidian):
+        from alaya.backend.config import load_vault_config
+        from alaya.backend.obsidian import ObsidianBackend
+        from alaya.tools.memory import memory_checkpoint, memory_resume
+        from alaya.vault import parse_frontmatter
+
+        (tmp_path / ".obsidian").mkdir()
+        backend = ObsidianBackend(load_vault_config(tmp_path)) if obsidian else None
+        memory_checkpoint("s1", "a", "one", tmp_path, backend=backend)
+        memory_checkpoint("s2", "a", "two", tmp_path, supersedes=["agents/s1/checkpoint.md"], backend=backend)
+
+        s1 = parse_frontmatter((tmp_path / "agents/s1/checkpoint.md").read_text())[0]
+        s2 = parse_frontmatter((tmp_path / "agents/s2/checkpoint.md").read_text())[0]
+        assert s1["superseded_by"] == "[[agents/s2/checkpoint]]"
+        assert s2["supersedes"] == ["[[agents/s1/checkpoint]]"]
+        if obsidian:
+            assert backend.resolve_wikilink("agents/s2/checkpoint") == tmp_path / "agents/s2/checkpoint.md"
+        # resume follows the link to the other session, not back to itself
+        assert "### `agents/s2/checkpoint.md`" in memory_resume("s1", tmp_path, backend=backend)
+
+
+def test_linked_notes_without_backend_stays_in_vault(tmp_path: Path) -> None:
+    from alaya.tools.memory import _linked_notes
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (tmp_path / "secret.md").write_text("outside")
+    (vault / "inside.md").write_text("inside")
+    found = _linked_notes("[[../secret]] [[inside]]", vault)
+    assert [p for p, _ in found] == ["inside.md"]
