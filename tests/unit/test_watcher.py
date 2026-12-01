@@ -344,3 +344,56 @@ class TestArchivesNotIndexed:
             for ev in seen
         )
         assert [ev.event_type for ev in seen].count(EventType.DELETED) == 1
+
+
+class TestRawDebounce:
+    def _make(self, vault: Path) -> VaultEventHandler:
+        (vault / "raw").mkdir(exist_ok=True)
+        return VaultEventHandler(vault=vault, store=MagicMock(), debounce_seconds=0.2)
+
+    def test_create_then_append_ingests_once_with_full_content(self, vault: Path, wait_until) -> None:
+        handler = self._make(vault)
+        f = vault / "raw/big.txt"
+        seen: list[str] = []
+        done = threading.Event()
+
+        def fake_ingest(src, vault):
+            seen.append(Path(src).read_text())
+            done.set()
+
+        with patch("alaya.watcher.ingest", side_effect=fake_ingest), \
+             patch("alaya.watcher.emit") as mock_emit, \
+             patch.object(handler, "_do_upsert") as mock_upsert:
+            f.write_text("part1 ")
+            ev = MagicMock(is_directory=False, src_path=str(f))
+            handler.on_created(ev)
+            time.sleep(0.05)
+            assert seen == []  # not ingested at the first byte
+            with f.open("a") as fh:
+                fh.write("part2")
+            handler.on_modified(ev)
+            assert done.wait(5.0)
+            time.sleep(0.4)
+            handler.stop(timeout=5.0)
+            assert seen == ["part1 part2"]
+            mock_upsert.assert_not_called()
+            mock_emit.assert_not_called()
+
+    def test_move_into_raw_triggers_one_ingest(self, vault: Path) -> None:
+        handler = self._make(vault)
+        dest = vault / "raw/moved.pdf"
+        dest.write_bytes(b"%PDF-1.4 fake")
+        done = threading.Event()
+        calls: list[str] = []
+
+        def fake_ingest(src, vault):
+            calls.append(src)
+            done.set()
+
+        with patch("alaya.watcher.ingest", side_effect=fake_ingest):
+            ev = MagicMock(is_directory=False, src_path=str(vault / "elsewhere.pdf"), dest_path=str(dest))
+            handler.on_moved(ev)
+            assert done.wait(5.0)
+            time.sleep(0.4)
+            handler.stop(timeout=5.0)
+        assert calls == [str(dest)]

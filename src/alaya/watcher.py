@@ -102,10 +102,16 @@ class VaultEventHandler(FileSystemEventHandler):
     def _relative(self, path: str) -> str:
         return str(Path(path).resolve().relative_to(self.vault))
 
+    def _is_raw_ingestible(self, path: str) -> bool:
+        return "raw" in Path(self._relative(path)).parts and Path(path).suffix.lower() in _INGESTIBLE_SUFFIXES
+
     def _debounced_upsert(self, src_path: str) -> None:
         """Schedule a debounced NoteEvent emission — resets on rapid saves."""
         if "raw" in Path(self._relative(src_path)).parts:
             return
+        self._schedule(src_path)
+
+    def _schedule(self, src_path: str) -> None:
         with self._cond:
             if self._stopped:
                 return
@@ -129,7 +135,10 @@ class VaultEventHandler(FileSystemEventHandler):
                         break
                     self._cond.wait(min(self._pending.values()) - now if self._pending else None)
             for p in due:
-                self._do_upsert(p)
+                if self._is_raw_ingestible(p):
+                    self._trigger_ingest(p)
+                else:
+                    self._do_upsert(p)
 
     def _do_upsert(self, src_path: str) -> None:
         try:
@@ -153,16 +162,12 @@ class VaultEventHandler(FileSystemEventHandler):
         if self._is_ignored(src):
             return
 
-        path = Path(src)
-        suffix = path.suffix.lower()
-        rel = Path(self._relative(src))
-
-        # raw/ drop-in: trigger ingest for supported types
-        if "raw" in rel.parts and suffix in _INGESTIBLE_SUFFIXES:
-            self._trigger_ingest(src)
+        # raw/ drop-in: ingest once the file has been quiet (copy may still be in progress)
+        if self._is_raw_ingestible(src):
+            self._schedule(src)
             return
 
-        if suffix == ".md":
+        if Path(src).suffix.lower() == ".md":
             self._debounced_upsert(src)
 
     def on_modified(self, event) -> None:
@@ -171,7 +176,9 @@ class VaultEventHandler(FileSystemEventHandler):
         src = event.src_path
         if self._is_ignored(src):
             return
-        if Path(src).suffix.lower() == ".md":
+        if self._is_raw_ingestible(src):
+            self._schedule(src)
+        elif Path(src).suffix.lower() == ".md":
             self._debounced_upsert(src)
 
     def on_deleted(self, event) -> None:
@@ -196,6 +203,10 @@ class VaultEventHandler(FileSystemEventHandler):
 
         src_md = not self._is_ignored(src) and Path(src).suffix.lower() == ".md"
         dest_md = not self._is_ignored(dest) and Path(dest).suffix.lower() == ".md"
+
+        if not self._is_ignored(dest) and self._is_raw_ingestible(dest):
+            self._schedule(dest)  # moved into raw/: ingest after quiet; src .md handling below still applies
+            dest_md = False
 
         if src_md and dest_md:
             old_rel = self._relative(src)
