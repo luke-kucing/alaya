@@ -3,6 +3,15 @@
 All notable changes to `alaya-mcp`. Versions follow [semantic versioning](https://semver.org/); while
 the major version is 0, a minor bump may break compatibility.
 
+## Unreleased
+
+### Security
+
+- **Host/Origin validation in HTTP mode** (`server.py`): `--http` now turns on FastMCP's host/origin
+  guard, so requests with a foreign `Host` get 421 and foreign browser `Origin`s get 403. Without
+  `ALAYA_HTTP_TOKEN`, a web page could previously reach a loopback server through DNS rebinding.
+  Extra hostnames go in `FASTMCP_HTTP_ALLOWED_HOSTS`.
+
 ## 0.6.3 — 2026-11-30
 
 ### Security
