@@ -159,15 +159,36 @@ class TestHttpTransport:
     def test_token_required_when_set(self, monkeypatch) -> None:
         from starlette.testclient import TestClient
 
+        import fastmcp
+
         monkeypatch.setenv("ALAYA_HTTP_TOKEN", "s3cret")
         monkeypatch.setattr(server.mcp, "auth", None)
+        monkeypatch.setattr(fastmcp.settings, "http_host_origin_protection", False)
         server._configure_http_auth("0.0.0.0")
-        with TestClient(server.mcp.http_app()) as c:
+        with TestClient(server.mcp.http_app(), base_url="http://127.0.0.1:7400") as c:
             assert c.post("/mcp", json=_INIT, headers=_HEADERS).status_code == 401
             bad = {**_HEADERS, "Authorization": "Bearer wrong"}
             assert c.post("/mcp", json=_INIT, headers=bad).status_code == 401
             ok = {**_HEADERS, "Authorization": "Bearer s3cret"}
             assert c.post("/mcp", json=_INIT, headers=ok).status_code == 200
+
+    def test_rejects_foreign_host_and_origin_without_token(self, monkeypatch) -> None:
+        """DNS rebinding: a page whose domain resolves to 127.0.0.1 must not reach /mcp."""
+        import fastmcp
+        from starlette.testclient import TestClient
+
+        monkeypatch.delenv("ALAYA_HTTP_TOKEN", raising=False)
+        monkeypatch.setattr(server.mcp, "auth", None)
+        monkeypatch.setattr(fastmcp.settings, "http_host_origin_protection", False)
+        server._configure_http_auth("127.0.0.1")
+        with TestClient(server.mcp.http_app(), base_url="http://127.0.0.1:7400") as c:
+            evil_host = {**_HEADERS, "Host": "evil.example:7400"}
+            assert c.post("/mcp", json=_INIT, headers=evil_host).status_code == 421
+            evil_origin = {**_HEADERS, "Origin": "http://evil.example"}
+            assert c.post("/mcp", json=_INIT, headers=evil_origin).status_code == 403
+            local_origin = {**_HEADERS, "Origin": "http://127.0.0.1:7400"}
+            assert c.post("/mcp", json=_INIT, headers=local_origin).status_code == 200
+            assert c.get("/memory/context?q=x", headers={"Host": "evil.example"}).status_code == 421
 
     def test_warns_on_open_lan_bind(self, monkeypatch, caplog) -> None:
         monkeypatch.delenv("ALAYA_HTTP_TOKEN", raising=False)

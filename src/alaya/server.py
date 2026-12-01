@@ -299,7 +299,12 @@ def _http_address(value: str) -> tuple[str, int]:
 
 
 def _configure_http_auth(host: str) -> None:
-    """Require ALAYA_HTTP_TOKEN as a bearer token when it is set."""
+    """Require ALAYA_HTTP_TOKEN as a bearer token when it is set, and always check Host/Origin."""
+    import fastmcp
+
+    # Blocks DNS rebinding: a web page that points its domain at this server
+    # gets 421/403. Extra hosts (e.g. a reverse proxy) go in FASTMCP_HTTP_ALLOWED_HOSTS.
+    fastmcp.settings.http_host_origin_protection = True
     token = os.environ.get("ALAYA_HTTP_TOKEN", "").strip()
     if token:
         from fastmcp.server.auth import StaticTokenVerifier

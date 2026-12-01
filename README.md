@@ -61,6 +61,8 @@ Clients connect to `http://127.0.0.1:7400/mcp` with `Authorization: Bearer <toke
 
 To reach the vault from another machine on your LAN, bind to that interface (`--http 192.168.1.20:7400`) and **always set `ALAYA_HTTP_TOKEN`**. alaya logs a warning if it binds beyond loopback without one.
 
+The server only accepts requests whose `Host` is localhost or the bound address, and rejects browser `Origin`s that don't match, so a web page cannot reach it through DNS rebinding. If clients reach it under another name (a reverse proxy, or a `0.0.0.0` bind reached by IP), list those hosts in `FASTMCP_HTTP_ALLOWED_HOSTS` (for example `FASTMCP_HTTP_ALLOWED_HOSTS='["notes.lan"]'`).
+
 > **Never expose this port to the public internet.** Any client with the token can read, rewrite and delete every note. Traffic is plain HTTP: the token and your notes cross the network unencrypted, so keep it to a trusted LAN or put it behind a VPN (WireGuard, Tailscale) or a TLS-terminating reverse proxy.
 
 #### Pre-flight memory context: `GET /memory/context`
