@@ -246,3 +246,24 @@ def test_archived_notes_not_indexed(tmp_path: Path) -> None:
         with patch("alaya.index.reindex.upsert_note") as up:
             reindex_all(vault, store=store)
     assert [c.args[0] for c in up.call_args_list] == ["a.md"]
+
+
+def test_reindex_all_skips_unreadable_note(tmp_path: Path) -> None:
+    """#272: one non-UTF-8 note must not abort the rebuild."""
+    from alaya.index import health
+    from alaya.index.reindex import reindex_all
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / ".zk").mkdir()
+    _make_note(vault / "a.md")
+    (vault / "bad.md").write_bytes(b"caf\xe9")
+    store = MagicMock()
+    store.get_indexed_paths.return_value = set()
+    with patch("alaya.index.reindex.embed_chunks", side_effect=_mock_embed), \
+         patch("alaya.index.reindex.upsert_note") as up:
+        res = reindex_all(vault, store=store)
+    assert [c.args[0] for c in up.call_args_list] == ["a.md"]
+    assert res.notes_skipped == 1
+    assert "bad.md" in health.get_status()["failed_paths"]
+    store.mark_index_current.assert_not_called()

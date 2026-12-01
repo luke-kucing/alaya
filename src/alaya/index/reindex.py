@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from alaya.backend.config import load_vault_config
+from alaya.index import health
 from alaya.index.embedder import chunk_note, embed_chunks
 from alaya.index.graph_store import get_graph_store, index_note_to_graph
 from alaya.index.late_chunking import supports_late_chunking
@@ -58,21 +59,29 @@ def reindex_all(vault_root: Path, store=None) -> ReindexResult:
     start = time.monotonic()
     notes_indexed = 0
     chunks_created = 0
+    notes_skipped = 0
     seen_paths: set[str] = set()
 
     for md_file in _iter_indexable_md(vault_root):
         rel = str(md_file.relative_to(vault_root))
-        seen_paths.add(rel)
-        content = md_file.read_text()
+        seen_paths.add(rel)  # a failed note keeps its old index entries rather than being purged as stale
         try:
-            index_note_to_graph(rel, content, graph_store)
+            content = md_file.read_text()
+            try:
+                index_note_to_graph(rel, content, graph_store)
+            except Exception as e:
+                logger.debug("Graph index skipped for %s: %s", rel, e)
+            chunks = chunk_note(rel, content)
+            if not chunks:
+                continue
+            embeddings = embed_chunks(chunks, full_text=content) if supports_late_chunking() else embed_chunks(chunks)
+            upsert_note(rel, chunks, embeddings, store)
         except Exception as e:
-            logger.debug("Graph index skipped for %s: %s", rel, e)
-        chunks = chunk_note(rel, content)
-        if not chunks:
+            # one bad note (e.g. not UTF-8) must not abort the whole rebuild
+            logger.warning("Reindex skipped %s: %s", rel, e)
+            health.record_failure(rel, str(e))
+            notes_skipped += 1
             continue
-        embeddings = embed_chunks(chunks, full_text=content) if supports_late_chunking() else embed_chunks(chunks)
-        upsert_note(rel, chunks, embeddings, store)
         notes_indexed += 1
         chunks_created += len(chunks)
 
@@ -95,8 +104,8 @@ def reindex_all(vault_root: Path, store=None) -> ReindexResult:
     if chunks_created > 0:
         store.ensure_fts_index()
 
-    # Per-note errors propagate (never reach here); only the swallowed cleanup failure is left to check.
-    if cleanup_ok:
+    # A skipped note means the index isn't fully current: leave it flagged for the next rebuild.
+    if cleanup_ok and not notes_skipped:
         store.mark_index_current()
 
     duration = time.monotonic() - start
@@ -104,6 +113,7 @@ def reindex_all(vault_root: Path, store=None) -> ReindexResult:
         notes_indexed=notes_indexed,
         chunks_created=chunks_created,
         duration_seconds=round(duration, 2),
+        notes_skipped=notes_skipped,
         notes_deleted=notes_deleted,
     )
 
