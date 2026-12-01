@@ -366,14 +366,13 @@ class TestIndexFormat:
         db = self._populated(tmp_path)
         (db / "index_format").unlink()
         vault = tmp_path / "vault"
-        vault.mkdir()
-        (vault / "a.md").write_text("# A\n\nbody text\n")
+        (vault / "ideas").mkdir(parents=True)
+        (vault / "ideas/a.md").write_text("# A\n\nbody text\n")  # failed notes keep their old rows
 
         store = VaultStore(db)
         store._get_table()
         with patch("alaya.index.reindex.embed_chunks", side_effect=RuntimeError("killed")):
-            with pytest.raises(RuntimeError):
-                reindex_all(vault, store)
+            assert reindex_all(vault, store).notes_skipped == 1  # per-note failure no longer aborts (#272)
 
         again = VaultStore(db)
         again._get_table()
