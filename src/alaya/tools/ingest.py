@@ -188,18 +188,25 @@ def _persist_ingested_note(
         note_text += f"{tag_line}\n\n"
     note_text += text.rstrip() + "\n"
 
+    def _has_source(existing: str) -> bool:
+        return f"source: {_yaml_quote(source)}" in existing or f"source: {source}" in existing
+
     with get_path_lock(base_dest):
         dest = base_dest
         if base_dest.exists():
-            # Avoid clobbering an unrelated note that happens to share the title slug.
             existing = base_dest.read_text()
-            if f"source: {_yaml_quote(source)}" not in existing and f"source: {source}" not in existing:
-                suffix = hashlib.sha256(source.encode("utf-8")).hexdigest()[:6]
-                dest = dest_dir / f"{slug}-{suffix}.md"
+            if _has_source(existing):
+                # Same source already ingested: keep the note (and any user edits).
+                return str(base_dest.relative_to(vault_root)), existing
+            # Avoid clobbering an unrelated note that happens to share the title slug.
+            suffix = hashlib.sha256(source.encode("utf-8")).hexdigest()[:6]
+            dest = dest_dir / f"{slug}-{suffix}.md"
         if dest == base_dest:
             atomic_write(dest, note_text)
         else:
             with get_path_lock(dest):
+                if dest.exists() and _has_source(dest.read_text()):
+                    return str(dest.relative_to(vault_root)), dest.read_text()
                 atomic_write(dest, note_text)
     return str(dest.relative_to(vault_root)), note_text
 
