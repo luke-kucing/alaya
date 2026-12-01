@@ -48,6 +48,7 @@ def pull_external(
         return "No items found."
 
     from alaya.tools.write import create_note
+    from alaya.vault import slugify
 
     created_paths = []
     for item in items:
@@ -66,7 +67,7 @@ def pull_external(
             f"## Description\n"
             f"{item.body or ''}\n"
         )
-        note_tags = [provider_name] + [lbl.replace(" ", "-") for lbl in item.labels] + tags
+        note_tags = [provider_name] + [s for s in map(slugify, item.labels) if s] + tags
 
         try:
             path = create_note(
@@ -78,11 +79,10 @@ def pull_external(
             )
             created_paths.append(path)
         except FileExistsError:
-            # slug collision — return the existing path
-            from alaya.vault import slugify
-            slug = slugify(item.title)
-            fallback = f"{directory}/{slug}.md"
-            created_paths.append(fallback)
+            # slug collision: that file is a different note, so report instead of returning it
+            created_paths.append(
+                f"[skipped] {item.url}: a note named {slugify(item.title)}.md already exists"
+            )
 
     if len(created_paths) == 1:
         return created_paths[0]
@@ -142,7 +142,7 @@ def _find_note_by_url(url: str, vault: Path) -> str | None:
     from alaya.vault import iter_vault_md as _iter_vault_md
     for md_file in _iter_vault_md(vault):
         try:
-            if url in md_file.read_text():
+            if f"**URL:** {url}\n" in md_file.read_text():
                 return str(md_file.relative_to(vault))
         except OSError:
             continue
