@@ -118,6 +118,17 @@ class TestReport:
         assert n == 1 and lag is not None
         assert "(1 notes edited since the last index write)" in health.report(vault, store)
 
+    def test_queued_writes_show_as_lag(self, setup):
+        vault, store = setup
+        health.index_job_queued()
+        try:
+            out = health.report(vault, store)
+        finally:
+            health.index_job_done()
+        assert "Index lag: catching up (writes still queued)" in out
+        assert "Index queue: 1 writes waiting to be embedded" in out
+        assert "Index queue" not in health.report(vault, store)
+
     def test_shows_in_flight_reindex_and_migration(self, setup):
         import threading
         vault, store = setup

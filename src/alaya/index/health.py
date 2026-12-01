@@ -12,6 +12,9 @@ _last_success_ts: float | None = None
 # Migration progress: set when a background model re-embed is running
 _migration: dict | None = None  # {from_model, to_model, total, done}
 
+# Writes queued for the server's index worker but not yet embedded.
+_pending = 0
+
 _lock = threading.Lock()
 
 
@@ -25,6 +28,18 @@ def record_success(path: str) -> None:
     with _lock:
         _failed_paths.pop(path, None)
         _last_success_ts = time.monotonic()
+
+
+def index_job_queued() -> None:
+    global _pending
+    with _lock:
+        _pending += 1
+
+
+def index_job_done() -> None:
+    global _pending
+    with _lock:
+        _pending -= 1
 
 
 def start_migration(from_model: str, to_model: str, total: int) -> None:
@@ -54,7 +69,9 @@ def get_status() -> dict:
         failed = {path: msg for path, (msg, _) in _failed_paths.items()}
         last_ok = _last_success_ts
         migration = dict(_migration) if _migration else None
+        pending = _pending
     return {
+        "pending": pending,
         "failed_paths": failed,
         "last_success_ago_seconds": round(time.monotonic() - last_ok, 1) if last_ok else None,
         "migration": migration,
@@ -101,8 +118,15 @@ def report(vault: Path, store) -> str:
         lines.append("Index lag: unknown (no index yet)")
     else:
         stale, lag = index_lag(vault, last_write)
-        lines.append(f"Index lag: {lag}s ({stale} notes edited since the last index write)" if stale
-                     else "Index lag: 0s (no notes edited since the last index write)")
+        if stale:
+            lines.append(f"Index lag: {lag}s ({stale} notes edited since the last index write)")
+        elif status["pending"]:
+            # One finished upsert moves last_write past older edits still waiting in the queue.
+            lines.append("Index lag: catching up (writes still queued)")
+        else:
+            lines.append("Index lag: 0s (no notes edited since the last index write)")
+    if status["pending"]:
+        lines.append(f"Index queue: {status['pending']} writes waiting to be embedded")
 
     running = [t.name for t in threading.enumerate() if t.name in _REINDEX_THREADS and t.is_alive()]
     lines.append(f"Reindex in progress: {'yes (' + ', '.join(running) + ')' if running else 'no'}")
