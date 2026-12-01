@@ -68,6 +68,7 @@ def _obsidian_filename_stem(title: str) -> str:
 def _obsidian_link_targets(src: Path, vault: Path, backend) -> dict[Path, set[str]]:
     """Per file, the raw link targets that resolve to `src`. Call before the file moves."""
     src_resolved = src.resolve()
+    stem = src.stem.lower()
     found: dict[Path, set[str]] = {}
     for md_file in _iter_vault_md(vault):
         try:
@@ -76,6 +77,9 @@ def _obsidian_link_targets(src: Path, vault: Path, backend) -> dict[Path, set[st
             logger.warning("Skipping %s during wikilink scan: %s", md_file, e)
             continue
         for m in WIKILINK_RE.finditer(text):
+            # cheap stem check first: resolve_wikilink may scan the vault per call
+            if m.group(1).strip().rsplit("/", 1)[-1].strip().lower() != stem:
+                continue
             hit = backend.resolve_wikilink(m.group(1))
             if hit is not None and hit.resolve() == src_resolved:
                 found.setdefault(md_file, set()).add(m.group(1))
