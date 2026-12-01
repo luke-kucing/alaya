@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from pathlib import Path
 
 from watchdog.events import FileSystemEventHandler
@@ -44,10 +45,14 @@ class VaultEventHandler(FileSystemEventHandler):
         self.vault = vault.resolve()
         self.store = store
         self._debounce_seconds = debounce_seconds
-        self._timers: dict[str, threading.Timer] = {}
+        # src_path -> monotonic deadline; one daemon thread drains it (no thread per file).
+        self._pending: dict[str, float] = {}
+        self._stopped = False
+        self._debounce_thread: threading.Thread | None = None
         # Maps relative_path -> mtime_ns recorded at index time, or None if deleted.
         self._indexed_mtimes: dict[str, int | None] = {}
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._ingest_threads: list[threading.Thread] = []
         self._cache = cache
         self._archives_parts = Path(archives_dir).parts
@@ -101,15 +106,32 @@ class VaultEventHandler(FileSystemEventHandler):
         """Schedule a debounced NoteEvent emission — resets on rapid saves."""
         if "raw" in Path(self._relative(src_path)).parts:
             return
-        with self._lock:
-            if src_path in self._timers:
-                self._timers[src_path].cancel()
-            timer = threading.Timer(self._debounce_seconds, self._do_upsert, args=[src_path])
-            self._timers[src_path] = timer
-            timer.start()
+        with self._cond:
+            if self._stopped:
+                return
+            self._pending[src_path] = time.monotonic() + self._debounce_seconds
+            if self._debounce_thread is None:
+                self._debounce_thread = threading.Thread(target=self._debounce_loop, daemon=True)
+                self._debounce_thread.start()
+            self._cond.notify()
+
+    def _debounce_loop(self) -> None:
+        while True:
+            with self._cond:
+                while True:
+                    if self._stopped:
+                        return
+                    now = time.monotonic()
+                    due = [p for p, d in self._pending.items() if d <= now]
+                    if due:
+                        for p in due:
+                            del self._pending[p]
+                        break
+                    self._cond.wait(min(self._pending.values()) - now if self._pending else None)
+            for p in due:
+                self._do_upsert(p)
 
     def _do_upsert(self, src_path: str) -> None:
-        self._timers.pop(src_path, None)
         try:
             path = Path(src_path)
             if not path.exists():
@@ -213,11 +235,13 @@ class VaultEventHandler(FileSystemEventHandler):
 
     def stop(self, timeout: float = 30.0) -> None:
         """Wait for all in-flight ingest threads and cancel pending debounce timers."""
-        with self._lock:
-            for timer in self._timers.values():
-                timer.cancel()
-            self._timers.clear()
+        with self._cond:
+            self._stopped = True
+            self._pending.clear()
+            self._cond.notify_all()
             threads = list(self._ingest_threads)
+        if self._debounce_thread is not None:
+            self._debounce_thread.join(timeout=timeout)
         for thread in threads:
             thread.join(timeout=timeout)
             if thread.is_alive():

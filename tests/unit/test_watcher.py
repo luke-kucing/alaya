@@ -209,14 +209,57 @@ class TestDebounce:
             wait_until(lambda: mock_emit.call_count >= 2, settle=0.1)
             assert mock_emit.call_count == 2
 
-    def test_timer_cleaned_up_after_firing(self, vault: Path, wait_until) -> None:
+    def test_pending_cleaned_up_after_firing(self, vault: Path, wait_until) -> None:
         handler = self._make_handler(vault)
         src_path = str(vault / "projects/second-brain.md")
 
         with patch("alaya.watcher.emit"):
             handler._debounced_upsert(src_path)
-            assert src_path in handler._timers
-            assert wait_until(lambda: src_path not in handler._timers)
+            assert src_path in handler._pending
+            assert wait_until(lambda: src_path not in handler._pending)
+
+    def test_many_files_use_one_debounce_thread(self, vault: Path) -> None:
+        handler = VaultEventHandler(vault=vault, store=MagicMock(), debounce_seconds=0.01)
+        baseline = threading.active_count()
+        done = threading.Event()
+        calls: list[str] = []
+
+        def fake(path: str) -> None:
+            calls.append(path)
+            if len(calls) == 500:
+                done.set()
+
+        with patch.object(handler, "_do_upsert", side_effect=fake):
+            for i in range(500):
+                handler._debounced_upsert(str(vault / f"ideas/bulk-{i}.md"))
+            assert threading.active_count() <= baseline + 2
+            assert done.wait(10)
+        handler.stop()
+        assert len(set(calls)) == 500
+
+    def test_rapid_saves_of_one_path_upsert_once(self, vault: Path) -> None:
+        handler = VaultEventHandler(vault=vault, store=MagicMock(), debounce_seconds=0.1)
+        fired = threading.Event()
+        src = str(vault / "projects/second-brain.md")
+        with patch.object(handler, "_do_upsert", side_effect=lambda p: fired.set()) as up:
+            for _ in range(10):
+                handler._debounced_upsert(src)
+            assert fired.wait(5)
+            time.sleep(0.3)  # bounded grace to catch a (buggy) second call
+            up.assert_called_once_with(src)
+        handler.stop()
+
+    def test_stop_stops_thread_and_drops_pending(self, vault: Path) -> None:
+        handler = VaultEventHandler(vault=vault, store=MagicMock(), debounce_seconds=0.3)
+        with patch.object(handler, "_do_upsert") as up:
+            handler._debounced_upsert(str(vault / "projects/second-brain.md"))
+            thread = handler._debounce_thread
+            assert thread is not None and thread.is_alive()
+            handler.stop()
+            assert not thread.is_alive()
+            assert handler._pending == {}
+            time.sleep(0.5)
+            up.assert_not_called()
 
 
 class TestMtimeDedup:
