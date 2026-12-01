@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fastmcp import FastMCP
 
-from alaya.errors import INVALID_ARGUMENT, error
+from alaya.errors import INVALID_ARGUMENT, NOT_FOUND, error
 from alaya.vault import slugify as _slugify
 
 logger = logging.getLogger(__name__)
@@ -91,8 +91,17 @@ def store_propositions(
     stored as a separate chunk in the index for fine-grained retrieval.
 
     Propositions are stored with a special chunk_index range (1000+) to
-    distinguish them from regular chunks.
+    distinguish them from regular chunks. They live only in the index: they
+    are dropped when the note changes or is reindexed.
     """
+    from alaya.vault import resolve_note_path
+
+    try:
+        note = resolve_note_path(path, vault)
+    except ValueError as e:
+        return error(INVALID_ARGUMENT, str(e))
+    if not note.is_file():
+        return error(NOT_FOUND, f"Note not found: {path}")
     from alaya.index.embedder import Chunk, embed_chunks
     from alaya.index.store import _STORE_ERRORS, _sq, get_store
 
@@ -183,72 +192,38 @@ def store_summary(
     """Store a hierarchical summary (RAPTOR) covering multiple notes.
 
     The agent reads several related notes, generates a summary that captures
-    the high-level themes, and passes it here. The summary is stored as a
-    synthetic chunk in the index, enabling retrieval of broad topics that
-    span multiple notes.
-
-    Summaries are stored under a synthetic path `_summaries/<title>.md`.
+    the high-level themes, and passes it here. The summary is written as a real
+    note at `memory/summaries/<slug>.md` (type: summary), so the normal index
+    pipeline embeds it and rebuilds it on reindex. An existing summary with the
+    same title is overwritten.
     """
-    from alaya.index.embedder import Chunk, embed_chunks
-    from alaya.index.models import get_active_model
-    from alaya.index.store import _STORE_ERRORS, _sq, get_store
+    from alaya.events import EventType, NoteEvent, emit
+    from alaya.tools._locks import atomic_write, get_path_lock
+    from alaya.vault import _yaml_quote, resolve_note_path
 
     if not summary.strip():
         return error(INVALID_ARGUMENT, "Empty summary.")
+    slug = _slugify(summary_title)
+    if not slug.strip("-"):
+        return error(INVALID_ARGUMENT, "Title must contain at least one alphanumeric character.")
 
-    store = get_store(vault)
-    table = store._get_table()
-
-    synthetic_path = f"_summaries/{_slugify(summary_title)}.md"
-
-    # Delete existing summary at this path
+    rel = f"memory/summaries/{slug}.md"
     try:
-        table.delete(f"path = '{_sq(synthetic_path)}'")
-    except _STORE_ERRORS:
-        pass
+        target = resolve_note_path(rel, vault)
+    except ValueError as e:
+        return error(INVALID_ARGUMENT, str(e))
 
-    # Build context with source note references
     source_refs = ", ".join(f"[[{Path(p).stem}]]" for p in paths)
-    full_text = f"[Summary of: {source_refs}]\n\n{summary}"
+    body = f"[Summary of: {source_refs}]\n\n{summary}" if paths else summary
+    content = f"---\ntitle: {_yaml_quote(summary_title)}\ntype: summary\n---\n\n{body}\n"
 
-    chunk = Chunk(
-        path=synthetic_path,
-        title=summary_title,
-        tags=["_summary"],
-        directory="_summaries",
-        modified_date="",
-        chunk_index=0,
-        text=full_text,
-    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with get_path_lock(target):
+        existed = target.exists()
+        atomic_write(target, content)
+    emit(NoteEvent(EventType.MODIFIED if existed else EventType.CREATED, rel))
 
-    embeddings = embed_chunks([chunk])
-
-    active_model = get_active_model().key
-    columns = {f.name for f in table.schema}
-    has_model_col = "embedding_model" in columns
-    has_type_col = "note_type" in columns
-
-    row = {
-        "path": synthetic_path,
-        "title": summary_title,
-        "directory": "_summaries",
-        "tags": ",_summary,",
-        "modified_date": "",
-        "chunk_index": 0,
-        "text": full_text,
-        "vector": embeddings[0].tolist(),
-    }
-    if has_model_col:
-        row["embedding_model"] = active_model
-    if has_type_col:
-        row["note_type"] = ""
-
-    try:
-        table.add([row])
-    except _STORE_ERRORS as e:
-        return error(INVALID_ARGUMENT, f"Failed to store summary: {e}")
-
-    return f"Stored summary `{summary_title}` covering {len(paths)} notes."
+    return f"Stored summary `{summary_title}` covering {len(paths)} notes at `{rel}`."
 
 
 # --- FastMCP tool registration ---
@@ -282,6 +257,9 @@ def _register(mcp: FastMCP, vault: Path) -> None:
         Read a note, decompose it into atomic statements like "X is Y" or
         "A causes B", and pass the list here. Each proposition is stored as
         a separate searchable entry in the index for fine-grained retrieval.
+
+        Propositions describe the current text, so they are dropped when the
+        note changes or is reindexed. Re-extract them after editing the note.
 
         path: the note's relative path
         propositions: list of atomic factual statements

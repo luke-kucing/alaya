@@ -85,14 +85,12 @@ def reindex_all(vault_root: Path, store=None) -> ReindexResult:
         notes_indexed += 1
         chunks_created += len(chunks)
 
-    # Remove stale entries for files no longer in the vault (keep synthetic _summaries/)
+    # Remove stale entries for files no longer in the vault
     notes_deleted = 0
     cleanup_ok = True
     try:
         all_paths = store.get_indexed_paths()
         for stale_path in all_paths - seen_paths:
-            if stale_path.startswith("_summaries/"):
-                continue
             delete_note_from_index(stale_path, store)
             graph_store.delete_note(stale_path)
             notes_deleted += 1
