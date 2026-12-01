@@ -119,3 +119,32 @@ class TestConsolidationWorkflow:
         assert real["status"] == "completed"
         assert real["preferences_written"] == ["memory/preferences/food-allergies.md"]
         assert (v / "memory/preferences/food-allergies.md").exists()
+
+
+class TestMemoryCardCollision:
+    def teardown_method(self) -> None:
+        reset_graph_store()
+
+    def _commit(self, v: Path, statement: str) -> None:
+        memory_commit_consolidation(
+            v, facts=[{"title": "Residence", "statement": statement, "sources": ["notes/a.md"]}]
+        )
+
+    def test_same_title_different_statements_keep_both(self, tmp_path: Path) -> None:
+        self._commit(tmp_path, "User lives in Seattle.")
+        self._commit(tmp_path, "User lives in Austin.")
+        cards = list((tmp_path / "memory/facts").glob("*.md"))
+        assert len(cards) == 2
+        texts = " ".join(c.read_text() for c in cards)
+        assert "Seattle" in texts and "Austin" in texts
+
+    def test_same_statement_twice_one_file(self, tmp_path: Path) -> None:
+        self._commit(tmp_path, "User lives in Seattle.")
+        self._commit(tmp_path, "User lives in Seattle.")
+        assert len(list((tmp_path / "memory/facts").glob("*.md"))) == 1
+
+    def test_recommit_of_second_statement_reuses_hashed_file(self, tmp_path: Path) -> None:
+        self._commit(tmp_path, "User lives in Seattle.")
+        self._commit(tmp_path, "User lives in Austin.")
+        self._commit(tmp_path, "User lives in Austin.")
+        assert len(list((tmp_path / "memory/facts").glob("*.md"))) == 2
