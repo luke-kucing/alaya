@@ -269,29 +269,28 @@ class ObsidianBackend:
         return entries
 
     def resolve_wikilink(self, link_text: str) -> Path | None:
-        """Resolve a filename-based wikilink to a file path (shortest path wins)."""
-        clean = link_text.split("|", 1)[0].split("#", 1)[0].strip()
-        if "/" in clean:
-            clean = clean.rsplit("/", 1)[-1].strip()
-        if not clean:
+        """Resolve a filename-based wikilink: folder-qualified suffix match, else shortest path."""
+        clean = link_text.split("|", 1)[0].split("#", 1)[0].strip().strip("/")
+        stem = clean.rsplit("/", 1)[-1].strip()
+        if not stem:
             return None
 
         if self.cache:
-            rel = self.cache.stem_to_path(clean)
-            return (self.config.root / rel) if rel else None
-
-        candidates: list[Path] = []
-
-        for md_file in iter_vault_md(self.config.root):
-            if md_file.stem == clean:
-                candidates.append(md_file)
-
-        if not candidates:
-            return None
-
+            rels = self.cache.stem_candidates(stem)
+        else:
+            rels = sorted(
+                (str(f.relative_to(self.config.root)) for f in iter_vault_md(self.config.root)
+                 if f.stem.lower() == stem.lower()),
+                key=lambda r: (len(r), r),
+            )
+        if "/" in clean:
+            want = clean.lower()
+            for rel in rels:
+                low = rel[:-3].lower()
+                if low == want or low.endswith("/" + want):
+                    return self.config.root / rel
         # Obsidian uses shortest-path resolution when multiple files share a stem
-        candidates.sort(key=lambda p: (len(str(p.relative_to(self.config.root))), str(p.relative_to(self.config.root))))
-        return candidates[0]
+        return (self.config.root / rels[0]) if rels else None
 
     def parse_frontmatter(self, content: str) -> dict:
         """Parse YAML frontmatter using yaml.safe_load."""
