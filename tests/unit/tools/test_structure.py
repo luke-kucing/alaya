@@ -16,6 +16,14 @@ class TestMoveNote:
         new_path = move_note("ideas/voice-capture.md", "projects", vault)
         assert new_path == "projects/voice-capture.md"
 
+    def test_zk_still_slugifies_and_rewrites_title_links(self, vault: Path) -> None:
+        note = vault / "ideas/colon.md"
+        note.write_text("---\ntitle: Old title\n---\nbody\n")
+        ref = vault / "projects/second-brain.md"
+        ref.write_text(ref.read_text() + "\n- [[Old title]]\n")
+        assert rename_note("ideas/colon.md", "Why? A: test", vault) == "ideas/why-a-test.md"
+        assert "[[Why? A: test]]" in ref.read_text()
+
     def test_source_missing_raises(self, vault: Path) -> None:
         with pytest.raises(FileNotFoundError):
             move_note("ideas/ghost.md", "projects", vault)
@@ -109,6 +117,42 @@ class TestRenameNote:
     def test_path_traversal_rejected(self, vault: Path) -> None:
         with pytest.raises(ValueError):
             rename_note("../../etc/passwd", "new", vault)
+
+
+class TestRenameNoteObsidian:
+    @pytest.fixture
+    def obs(self, tmp_path: Path):
+        from alaya.backend.obsidian import ObsidianBackend
+        from alaya.backend.protocol import LinkResolution, VaultConfig
+        (tmp_path / ".obsidian").mkdir()
+        (tmp_path / "a").mkdir()
+        (tmp_path / "b/zz").mkdir(parents=True)
+        (tmp_path / "a/Old Note.md").write_text("old\n")
+        (tmp_path / "b/zz/Old Note.md").write_text("other\n")
+        (tmp_path / "ref.md").write_text(
+            "[[Old Note]] [[a/Old Note]] [[old note]] [[Old Note#Sec|x]] [[b/zz/Old Note]]\n"
+        )
+        cfg = VaultConfig(root=tmp_path, vault_type="obsidian", data_dir_name=".obsidian",
+                          link_resolution=LinkResolution.FILENAME)
+        return tmp_path, ObsidianBackend(cfg)
+
+    def test_rename_keeps_title_and_rewrites_only_resolving_links(self, obs) -> None:
+        from alaya.tools.structure import preview_rename
+        vault, backend = obs
+        preview = preview_rename("a/Old Note.md", "New Note", vault, backend=backend)
+        assert "`ref.md` (4 links)" in preview
+        assert "b/zz" not in preview.split("Wikilinks rewritten")[1]
+        assert rename_note("a/Old Note.md", "New Note", vault, backend=backend) == "a/New Note.md"
+        assert (vault / "a/New Note.md").exists()
+        assert (vault / "ref.md").read_text() == (
+            "[[New Note]] [[a/New Note]] [[New Note]] [[New Note#Sec|x]] [[b/zz/Old Note]]\n"
+        )
+
+    def test_unsafe_chars_stripped_and_empty_rejected(self, obs) -> None:
+        vault, backend = obs
+        assert rename_note("a/Old Note.md", 'Why?  A: "b"', vault, backend=backend) == "a/Why A b.md"
+        with pytest.raises(ValueError):
+            rename_note("a/Why A b.md", "???", vault, backend=backend)
 
 
 class TestDeleteNote:
