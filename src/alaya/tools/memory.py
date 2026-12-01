@@ -523,9 +523,19 @@ def _note_path(ref: str, vault: Path, backend=None) -> Path:
     return path
 
 
-def _link(path: Path, backend=None) -> str:
-    key = backend.note_link_key(path, path.read_text()) if backend else path.stem
-    return f"[[{key}]]"
+def _link_key(path: Path, vault: Path, backend=None, content: str | None = None) -> str:
+    """Wikilink key for *path*. Stem-based keys under the agent dir are vault-relative
+    (``agents/s1/checkpoint``): every checkpoint shares the stem ``checkpoint``."""
+    content = path.read_text() if content is None else content
+    key = backend.note_link_key(path, content) if backend else path.stem
+    root = vault.resolve()
+    if key == path.stem and path.resolve().is_relative_to(root / _agent_dir(vault, backend)):
+        return str(path.resolve().relative_to(root).with_suffix(""))
+    return key
+
+
+def _link(path: Path, vault: Path, backend=None) -> str:
+    return f"[[{_link_key(path, vault, backend)}]]"
 
 
 def memory_supersede(old: str, new: str, vault: Path, reason: str = "", backend=None) -> str:
@@ -541,7 +551,7 @@ def memory_supersede(old: str, new: str, vault: Path, reason: str = "", backend=
         raise ValueError("A note cannot supersede itself")
     first, second = sorted((old_path, new_path))  # one lock order, no deadlock
     with get_path_lock(first), get_path_lock(second):
-        old_link, new_link = _link(old_path, backend), _link(new_path, backend)
+        old_link, new_link = _link(old_path, vault, backend), _link(new_path, vault, backend)
         old_text = _set_frontmatter_field(old_path.read_text(), "superseded_by", new_link)
         note = f"Superseded by {new_link} on {datetime.now(UTC).date().isoformat()}"
         if reason.strip():
@@ -642,7 +652,7 @@ def memory_stale(
             inlinks.setdefault(target, set()).add(rel)
         meta = _parse_frontmatter(content)
         if meta.get("type") == AGENT_MEMORY_TYPE and md.resolve().is_relative_to(root):
-            key = backend.note_link_key(md, content) if backend else md.stem
+            key = _link_key(md, vault, backend, content)
             memory[rel] = (meta, key, outlinks)
 
     groups: dict[str, list[str]] = {"expired": [], "low_confidence": [], "near_duplicates": [], "orphans": []}
@@ -738,7 +748,7 @@ def _linked_notes(content: str, vault: Path, backend=None) -> list[tuple[str, st
         if not name or name in seen:
             continue
         seen.add(name)
-        target = backend.resolve_wikilink(name) if backend else None
+        target = backend.resolve_wikilink(name) if backend else vault / f"{name}.md"
         if target is None or not target.exists():
             continue
         try:
