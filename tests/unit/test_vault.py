@@ -1,7 +1,7 @@
 """Tests for vault.py shared utilities: parse_note, render_frontmatter."""
 import pytest
 
-from alaya.vault import parse_note, render_frontmatter
+from alaya.vault import parse_note, render_frontmatter, set_frontmatter_field
 
 
 class TestParseNote:
@@ -131,3 +131,19 @@ class TestTitleRoundTrip:
 
     def test_single_quoted_title_unquoted(self):
         assert parse_note("---\ntitle: 'it''s'\n---\n").title == "it's"
+
+
+class TestSetFrontmatterFieldInPlace:
+    SRC = "---\ntitle: Old\ndate: 2026-01-01\ntags:\n  - a\n---\nbody"
+
+    def test_replaces_title_on_first_line(self):
+        out = set_frontmatter_field(self.SRC, "title", "New")
+        assert out == '---\ntitle: "New"\ndate: 2026-01-01\ntags:\n  - a\n---\nbody'
+
+    def test_replaces_block_list_in_place(self):
+        out = set_frontmatter_field(self.SRC, "tags", ["x", "y"])
+        assert out == '---\ntitle: Old\ndate: 2026-01-01\ntags: ["x", "y"]\n---\nbody'
+
+    def test_missing_key_appended_at_end(self):
+        out = set_frontmatter_field(self.SRC, "status", "done")
+        assert out == '---\ntitle: Old\ndate: 2026-01-01\ntags:\n  - a\nstatus: "done"\n---\nbody'

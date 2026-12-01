@@ -72,16 +72,20 @@ def set_frontmatter_field(content: str, key: str, value: Any) -> str:
     after = content[close_m.start() + 1:]
     kept: list[str] = []
     skipping = False
+    placed = False
     for existing in fm_lines:
         if existing.startswith(f"{key}:"):
             skipping = True
+            if not placed:  # replace in place at the first occurrence
+                kept.append(line)
+                placed = True
             continue
         # A replaced block value continues on indented or "- " list lines.
         if skipping and existing[:1] in (" ", "\t", "-"):
             continue
         skipping = False
         kept.append(existing)
-    return "---\n" + "".join(kept) + line + after
+    return "---\n" + "".join(kept) + ("" if placed else line) + after
 
 
 @dataclass

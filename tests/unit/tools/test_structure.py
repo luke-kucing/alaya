@@ -65,7 +65,7 @@ class TestRenameNote:
         )
         rename_note("ideas/bad.md", "Q4 plan", vault)
         out = (vault / "ideas/q4-plan.md").read_text()
-        assert 'title: "Q4 plan"\n' in out
+        assert out.startswith('---\ntitle: "Q4 plan"\n')
         assert "Meeting: Q3 plan" not in out
         assert "tags: [a, b]\n" in out
         assert out.endswith("---\n\ntitle: body line\n")
