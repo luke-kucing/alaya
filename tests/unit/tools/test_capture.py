@@ -20,9 +20,27 @@ class TestDetectPerson:
         content = (vault / "people/alex.md").read_text()
         assert "had a great 1:1 with alex today" in content
 
-    def test_case_insensitive(self, vault: Path) -> None:
-        assert _detect_person("Met with Alex yesterday", vault) == "people/alex.md"
-        assert _detect_person("ALEX is doing great work", vault) == "people/alex.md"
+    def test_case_sensitive(self, vault: Path) -> None:
+        assert _detect_person("Met with Alex yesterday", vault) is None
+        assert _detect_person("Met with alex yesterday", vault) == "people/alex.md"
+
+    def test_common_word_name_not_matched_lowercase(self, vault: Path) -> None:
+        (vault / "people/may.md").write_text("---\ntitle: May\n---\n#person\n")
+        smart_capture("I may go to the gym", vault, intent="person")
+        assert "may go to the gym" not in (vault / "people/may.md").read_text()
+
+    def test_new_person_detected_after_first_capture(self, vault: Path) -> None:
+        assert _detect_person("warmup", vault) is None  # populate cache
+        (vault / "people/bob.md").write_text("---\ntitle: Bob\n---\n#person\n")
+        result = smart_capture("Bob called", vault, intent="person")
+        assert "people/bob.md" in result
+
+    def test_deleted_person_falls_back(self, vault: Path) -> None:
+        assert _detect_person("alex hi", vault) == "people/alex.md"  # cache it
+        (vault / "people/alex.md").unlink()
+        with patch("alaya.tools.capture._find_matching_note", return_value=None):
+            result = smart_capture("alex said hi", vault, intent="person")
+        assert "Captured" in result
 
     def test_person_not_found_skips(self, vault: Path) -> None:
         assert _detect_person("talked to zara about the project", vault) is None
