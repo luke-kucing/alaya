@@ -38,6 +38,7 @@ class VaultEventHandler(FileSystemEventHandler):
         store: VaultStore | None = None,
         debounce_seconds: float = _DEBOUNCE_SECONDS,
         cache=None,
+        archives_dir: str = "archives",
     ) -> None:
         super().__init__()
         self.vault = vault.resolve()
@@ -49,6 +50,7 @@ class VaultEventHandler(FileSystemEventHandler):
         self._lock = threading.Lock()
         self._ingest_threads: list[threading.Thread] = []
         self._cache = cache
+        self._archives_parts = Path(archives_dir).parts
 
     def mark_indexed(self, relative_path: str) -> None:
         """Record the file's current mtime_ns (or None if deleted) after indexing."""
@@ -87,6 +89,9 @@ class VaultEventHandler(FileSystemEventHandler):
             rel = Path(path).resolve().relative_to(self.vault)
         except ValueError:
             return True
+        n = len(self._archives_parts)
+        if n and rel.parts[:n] == self._archives_parts:
+            return True  # archived (soft-deleted) notes are never indexed
         return any(d in rel.parts for d in _SKIP_DIRS)
 
     def _relative(self, path: str) -> str:
@@ -219,9 +224,11 @@ class VaultEventHandler(FileSystemEventHandler):
                 logger.warning("Ingest thread did not finish within %ss during shutdown", timeout)
 
 
-def start_watcher(vault: Path, store: VaultStore, cache=None) -> tuple[Observer, VaultEventHandler]:
+def start_watcher(
+    vault: Path, store: VaultStore, cache=None, archives_dir: str = "archives"
+) -> tuple[Observer, VaultEventHandler]:
     """Start the watchdog observer. Returns (observer, handler)."""
-    handler = VaultEventHandler(vault=vault, store=store, cache=cache)
+    handler = VaultEventHandler(vault=vault, store=store, cache=cache, archives_dir=archives_dir)
     observer = Observer()
     observer.schedule(handler, str(vault), recursive=True)
     observer.start()

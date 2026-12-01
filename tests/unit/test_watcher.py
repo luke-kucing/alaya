@@ -271,3 +271,33 @@ class TestMtimeDedup:
         t1.join(); t2.join()
 
         assert handler._was_recently_indexed("projects/second-brain.md") is True
+
+
+class TestArchivesNotIndexed:
+    def test_delete_note_move_into_archives_is_not_reindexed(self, vault: Path) -> None:
+        from watchdog.events import FileMovedEvent
+
+        from alaya.events import NoteEvent, clear_listeners, on_note_change
+        from alaya.tools.structure import delete_note
+
+        handler = VaultEventHandler(vault=vault, store=MagicMock(), debounce_seconds=0)
+        seen: list[NoteEvent] = []
+
+        def listener(ev: NoteEvent) -> None:  # mirrors server._register_index_listener
+            seen.append(ev)
+            handler.mark_indexed(ev.path)
+
+        src = vault / "projects/second-brain.md"
+        on_note_change(listener)
+        try:
+            archive_rel = delete_note("projects/second-brain.md", vault)
+            handler.on_moved(FileMovedEvent(str(src), str(vault / archive_rel)))
+            time.sleep(0.1)
+        finally:
+            clear_listeners()
+
+        assert not any(
+            ev.event_type in (EventType.MOVED, EventType.MODIFIED) and ev.path.startswith("archives/")
+            for ev in seen
+        )
+        assert [ev.event_type for ev in seen].count(EventType.DELETED) == 1
