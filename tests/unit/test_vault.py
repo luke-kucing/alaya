@@ -182,3 +182,8 @@ class TestParseFrontmatterMalformed:
         assert meta["status"] == "open"
         assert meta["date"] == "2026-01-01"  # stray indented key still read, as before
         assert meta["relations"] == [{"src": "A", "relation": "r", "dst": "B"}]
+
+    def test_line_without_key_is_dropped(self):
+        from alaya.vault import parse_frontmatter
+
+        assert parse_frontmatter("---\n: bad yaml [\ntitle: T\n---\nBody.")[0] == {"title": "T"}

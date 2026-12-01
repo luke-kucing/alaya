@@ -295,8 +295,6 @@ class ObsidianBackend:
         """Parse frontmatter via the canonical parser, stringifying non-list values."""
         result = {}
         for key, val in parse_frontmatter(content)[0].items():
-            if not key:  # canonical fallback keys unparseable lines under ""
-                continue
             result[key] = val if isinstance(val, list) else str(val)
         return result
 
