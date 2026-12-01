@@ -16,6 +16,8 @@ class TestStorePropositions:
         from alaya.index.store import VaultStore
 
         store = VaultStore(tmp_path / "lance")
+        (tmp_path / "resources").mkdir()
+        (tmp_path / "resources" / "k8s.md").write_text("Kubernetes content.")
         # Set up a note in the store first
         from alaya.index.embedder import Chunk
         from alaya.index.store import upsert_note
@@ -41,31 +43,57 @@ class TestStorePropositions:
         # Original chunk should still be there
         assert store.count() == 3  # 1 original + 2 propositions
 
+    def test_rejects_missing_and_traversal_paths(self, tmp_path: Path) -> None:
+        from alaya.index.store import VaultStore
+
+        vault = tmp_path / "vault"
+        vault.mkdir()
+        (tmp_path / "outside.md").write_text("x")
+        store = VaultStore(tmp_path / "lance")
+        with patch("alaya.index.store.get_store", return_value=store):
+            for bad in ("ghost.md", "../outside.md"):
+                assert "ERROR" in store_propositions(bad, ["A fact."], vault)
+        assert store.count() == 0
+
+    def test_note_modification_drops_propositions(self, tmp_path: Path) -> None:
+        """Propositions are index-only: re-upserting the note drops them (by design)."""
+        from alaya.index.embedder import Chunk
+        from alaya.index.store import VaultStore, upsert_note
+
+        (tmp_path / "n.md").write_text("old text")
+        store = VaultStore(tmp_path / "lance")
+        vec = np.ones(768, dtype=np.float32)
+        chunk = Chunk(path="n.md", title="n", tags=[], directory="", modified_date="",
+                      chunk_index=0, text="old text")
+        upsert_note("n.md", [chunk], [vec], store)
+        with patch("alaya.index.store.get_store", return_value=store), \
+             patch("alaya.index.embedder.embed_chunks", return_value=[vec]):
+            store_propositions("n.md", ["A fact."], tmp_path)
+        assert store.count() == 2
+
+        upsert_note("n.md", [chunk], [vec], store)  # what a watcher/reindex does after an edit
+        assert store.count() == 1
+
 
 class TestStoreSummary:
     def test_rejects_empty_summary(self, vault: Path) -> None:
         result = store_summary(["a.md"], "", "Test Summary", vault)
         assert "ERROR" in result
 
-    def test_stores_summary_in_index(self, tmp_path: Path) -> None:
-        from alaya.index.store import VaultStore
-
-        store = VaultStore(tmp_path / "lance")
-
-        with patch("alaya.index.store.get_store", return_value=store), \
-             patch("alaya.index.embedder.embed_chunks", return_value=[
-                 np.random.rand(768).astype(np.float32),
-             ]):
-            result = store_summary(
-                ["resources/k8s.md", "resources/helm.md"],
-                "Both Kubernetes and Helm are used for container deployment.",
-                "Container Deployment Overview",
-                tmp_path,
-            )
-
-        assert "Container Deployment Overview" in result
+    def test_writes_summary_note_and_overwrites(self, tmp_path: Path) -> None:
+        result = store_summary(["resources/k8s.md", "resources/helm.md"],
+                               "First text.", "Container Deployment Overview", tmp_path)
+        note = tmp_path / "memory" / "summaries" / "container-deployment-overview.md"
+        assert "memory/summaries/container-deployment-overview.md" in result
         assert "2 notes" in result
-        assert store.count() == 1
+        text = note.read_text()
+        assert "type: summary" in text and "First text." in text
+        assert "[[k8s]]" in text and "[[helm]]" in text
+
+        store_summary(["resources/k8s.md"], "Second text.", "Container Deployment Overview", tmp_path)
+        text = note.read_text()
+        assert "Second text." in text and "First text." not in text
+        assert len(list(note.parent.glob("*.md"))) == 1
 
 
 class TestEnrichChunkContext:
@@ -106,12 +134,14 @@ class TestEnrichChunkContext:
 
 
 class TestEnrichSearchVisibility:
-    """Enriched propositions and summaries must not have NULL note_type (excluded by NOT IN)."""
+    """Enriched propositions must not have NULL note_type (excluded by NOT IN)."""
 
-    def test_propositions_and_summary_visible_to_default_search(self, tmp_path: Path) -> None:
+    def test_propositions_visible_to_default_search(self, tmp_path: Path) -> None:
         from alaya.index.embedder import Chunk
         from alaya.index.store import VaultStore, hybrid_search, upsert_note
 
+        (tmp_path / "resources").mkdir()
+        (tmp_path / "resources" / "k8s.md").write_text("k8s base")
         store = VaultStore(tmp_path / "lance")
         vec = np.zeros(768, dtype=np.float32)
         vec[0] = 1.0
@@ -123,14 +153,12 @@ class TestEnrichSearchVisibility:
         with patch("alaya.index.store.get_store", return_value=store), \
              patch("alaya.index.embedder.embed_chunks", return_value=[vec]):
             store_propositions("resources/k8s.md", ["Pods run containers."], tmp_path)
-            store_summary(["resources/k8s.md"], "Cluster deployment overview.", "K8s Overview", tmp_path)
 
         hits = hybrid_search("deployment overview", vec, store, limit=10, exclude_types=["agent-memory"])
         paths = {h["path"] for h in hits}
-        assert "_summaries/k8s-overview.md" in paths
         assert "resources/k8s.md" in paths
 
-    def test_reindex_all_preserves_synthetic_summaries(self, tmp_path: Path) -> None:
+    def test_reindex_all_indexes_summary_note(self, tmp_path: Path) -> None:
         from alaya.index.reindex import reindex_all
         from alaya.index.store import VaultStore
 
@@ -148,5 +176,6 @@ class TestEnrichSearchVisibility:
             reindex_all(vault, store)
 
         all_paths = {r["path"] for r in store._get_table().search().select(["path"]).limit(100).to_list()}
-        assert "_summaries/overview.md" in all_paths
+        assert (vault / "memory/summaries/overview.md").is_file()
+        assert "memory/summaries/overview.md" in all_paths
         assert "note.md" in all_paths
