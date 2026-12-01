@@ -51,7 +51,24 @@ class TestRenameNote:
     def test_frontmatter_title_updated(self, vault: Path) -> None:
         rename_note("ideas/voice-capture.md", "audio-capture", vault)
         content = (vault / "ideas/audio-capture.md").read_text()
-        assert "title: audio-capture" in content
+        assert 'title: "audio-capture"' in content
+
+    def test_body_title_line_untouched_without_frontmatter(self, vault: Path) -> None:
+        body = "# Notes\n\n```yaml\ntitle: keep me\n```\n"
+        (vault / "ideas/plain.md").write_text(body)
+        rename_note("ideas/plain.md", "renamed", vault)
+        assert (vault / "ideas/renamed.md").read_text() == body
+
+    def test_malformed_frontmatter_title_updated_other_lines_intact(self, vault: Path) -> None:
+        (vault / "ideas/bad.md").write_text(
+            "---\ntitle: Meeting: Q3 plan\ntags: [a, b]\n---\n\ntitle: body line\n"
+        )
+        rename_note("ideas/bad.md", "Q4 plan", vault)
+        out = (vault / "ideas/q4-plan.md").read_text()
+        assert out.startswith('---\ntitle: "Q4 plan"\n')
+        assert "Meeting: Q3 plan" not in out
+        assert "tags: [a, b]\n" in out
+        assert out.endswith("---\n\ntitle: body line\n")
 
     def test_returns_new_path(self, vault: Path) -> None:
         new_path = rename_note("ideas/voice-capture.md", "audio-capture", vault)

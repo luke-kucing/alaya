@@ -10,9 +10,9 @@ from fastmcp import FastMCP
 from alaya.errors import error, NOT_FOUND, OUTSIDE_VAULT, INVALID_ARGUMENT, ALREADY_EXISTS
 from alaya.events import emit, NoteEvent, EventType
 from alaya.vault import (
-    _yaml_quote,
     _yaml_unquote,
     iter_vault_md as _iter_vault_md,
+    parse_frontmatter,
     resolve_note_path,
     set_frontmatter_field,
     slugify as _slugify,
@@ -119,7 +119,9 @@ def rename_note(relative_path: str, new_title: str, vault: Path, backend=None) -
             raise FileExistsError(f"A note already exists at {dest.relative_to(vault)}")
 
         # update frontmatter title then rename atomically
-        content = re.sub(r"^title:.*$", lambda m: f"title: {_yaml_quote(new_title)}", content, count=1, flags=re.MULTILINE)
+        # only when frontmatter already has a title: never touch the body or add frontmatter
+        if "title" in parse_frontmatter(content)[0]:
+            content = set_frontmatter_field(content, "title", new_title)
         atomic_write(src, content)
         src.rename(dest)
 
