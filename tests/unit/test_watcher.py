@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from alaya.events import EventType
-from alaya.watcher import VaultEventHandler
+from alaya.watcher import CacheOnlyHandler, VaultEventHandler, try_lock_watcher
 
 
 class TestVaultEventHandler:
@@ -397,3 +397,42 @@ class TestRawDebounce:
             time.sleep(0.4)
             handler.stop(timeout=5.0)
         assert calls == [str(dest)]
+
+
+def _child_can_lock_watcher(data_dir: str) -> None:
+    import sys
+    sys.exit(0 if try_lock_watcher(Path(data_dir)) is not None else 1)
+
+
+def test_watcher_lock_is_held_by_one_process_at_a_time(tmp_path: Path) -> None:
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    data_dir = tmp_path / ".zk"
+
+    def child_exitcode() -> int | None:
+        p = ctx.Process(target=_child_can_lock_watcher, args=(str(data_dir),))
+        p.start()
+        p.join(timeout=60)
+        return p.exitcode
+
+    held = try_lock_watcher(data_dir)
+    assert held is not None
+    assert child_exitcode() == 1  # another process holds it
+    held.close()
+    assert child_exitcode() == 0  # released: the next process can take over
+
+
+def test_cache_only_handler_refreshes_cache_without_indexing(vault: Path) -> None:
+    from watchdog.events import FileModifiedEvent, FileMovedEvent
+
+    cache = MagicMock()
+    handler = CacheOnlyHandler(vault=vault, cache=cache)
+    note = vault / "ideas" / "x.md"
+    with patch("alaya.watcher.emit") as emit:
+        handler.dispatch(FileModifiedEvent(str(note)))
+        handler.dispatch(FileMovedEvent(str(note), str(vault / "ideas" / "y.md")))
+        handler.dispatch(FileModifiedEvent(str(vault / ".obsidian" / "a.md")))
+        handler.dispatch(FileModifiedEvent(str(vault / "ideas" / "img.png")))
+    emit.assert_not_called()
+    assert [c.args[0] for c in cache.invalidate.call_args_list] == ["ideas/x.md", "ideas/x.md", "ideas/y.md"]

@@ -11,6 +11,8 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 
+from alaya.tools._locks import get_path_lock
+
 logger = logging.getLogger(__name__)
 
 _TABLE_NAME = "notes"
@@ -287,21 +289,6 @@ def get_index_model(store: VaultStore) -> str | None:
     return None
 
 
-_upsert_locks: dict[tuple[Path, str], threading.Lock] = {}
-_upsert_locks_guard = threading.Lock()
-
-
-def _get_upsert_lock(store: VaultStore, path: str) -> threading.Lock:
-    """Return a per-(store, path) lock serializing delete+add in upsert_note."""
-    key = (store.db_path, path)
-    with _upsert_locks_guard:
-        lock = _upsert_locks.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _upsert_locks[key] = lock
-        return lock
-
-
 def upsert_note(
     path: str,
     chunks: list,
@@ -319,7 +306,10 @@ def upsert_note(
 
     active_model = get_active_model().key
 
-    with _get_upsert_lock(store, path):
+    # One cross-process lock per store, so stdio server processes sharing a vault
+    # can't interleave delete+add (A.delete, B.delete, A.add, B.add) into duplicates.
+    # get_path_lock keeps its lockfile in the OS temp dir, so nothing lands in the vault.
+    with get_path_lock(Path(store.db_path) / "upsert.lock"):
         table = store._get_table()
 
         try:

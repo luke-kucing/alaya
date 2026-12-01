@@ -3,6 +3,7 @@ import ipaddress
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 
 from fastmcp import FastMCP
@@ -351,6 +352,9 @@ def _configure_http_auth(host: str) -> None:
         )
 
 
+_held_watcher_locks: list = []  # watcher.lock fds, kept open so the flock lasts the process lifetime
+
+
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
     if args.http:
@@ -377,7 +381,8 @@ def main(argv: list[str] | None = None) -> None:
     # Obsidian vaults always store indexes under .obsidian/ (never creating .zk/).
     from alaya.index.graph_store import get_graph_store
     from alaya.index.store import get_store
-    from alaya.watcher import start_watcher
+    from alaya.watcher import CacheOnlyHandler, VaultEventHandler, try_lock_watcher
+    from watchdog.observers import Observer
 
     store = get_store(vault_root, data_dir=backend.config.vectors_dir)
     get_graph_store(vault_root, data_dir=backend.config.data_dir)
@@ -414,9 +419,31 @@ def main(argv: list[str] | None = None) -> None:
             target=reindex_all, args=(vault_root, store), daemon=True, name="alaya-schema-reindex"
         ).start()
 
-    observer, handler = start_watcher(vault_root, store, cache=cache, archives_dir=backend.config.archives_dir)
+    # Every process indexes its own tool writes; only the watcher.lock holder
+    # watches for external edits, so each edit is embedded once (#257).
+    handler = VaultEventHandler(vault=vault_root, store=store, cache=cache, archives_dir=backend.config.archives_dir)
     _register_index_listener(vault_root, watcher_handler=handler, cache=cache)
-    logger.info("File watcher started")
+    observer = Observer()
+    watcher_lock = try_lock_watcher(backend.config.data_dir)
+    if watcher_lock is not None:
+        _held_watcher_locks.append(watcher_lock)
+        observer.schedule(handler, str(vault_root), recursive=True)
+        logger.info("File watcher started")
+    else:
+        logger.info("Another alaya process is watching %s; will take over if it exits", vault_root)
+        cache_handler = CacheOnlyHandler(vault=vault_root, cache=cache)
+        watch = observer.schedule(cache_handler, str(vault_root), recursive=True)
+
+        def _take_over_watcher() -> None:
+            while (lock := try_lock_watcher(backend.config.data_dir)) is None:
+                time.sleep(30)
+            _held_watcher_locks.append(lock)  # held for the process lifetime
+            observer.add_handler_for_watch(handler, watch)
+            observer.remove_handler_for_watch(cache_handler, watch)
+            logger.info("File watcher started (took over from exited process)")
+
+        threading.Thread(target=_take_over_watcher, daemon=True, name="alaya-watcher-lock").start()
+    observer.start()
 
     _maybe_start_reembed(vault_root, store, state_path=backend.config.index_state_path)
 
