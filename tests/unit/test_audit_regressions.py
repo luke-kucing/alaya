@@ -534,7 +534,7 @@ class TestRound2SecurityConfirmAndWatcher:
         handler = VaultEventHandler(vault_dir, MagicMock(), debounce_seconds=0.05)
         event = MagicMock(is_directory=False, src_path=str(raw_md))
         handler.on_modified(event)
-        assert handler._timers == {}
+        assert handler._pending == {}
         handler.stop()
 
     def test_path_lock_is_reentrant_and_supports_nested_distinct_paths(self, tmp_path: Path) -> None:
