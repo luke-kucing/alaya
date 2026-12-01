@@ -150,18 +150,23 @@ def _fallback_frontmatter(fm_block: str) -> dict[str, Any]:
     result: dict[str, Any] = {}
     list_key = ""
     for line in fm_block.splitlines():
-        if line[:1] in (" ", "\t", "-"):
+        if list_key and line[:1] in (" ", "\t", "-"):
             item = line.strip()
             if item.startswith("-"):
                 item = item[1:].strip()
-            if list_key and item:
+            if item:
                 result[list_key].append(_fallback_item(item))
             continue
         list_key = ""
         if ":" in line:
             key, _, val = line.partition(":")
             key, val = key.strip(), val.strip()
-            result[key] = _yaml_unquote(val) if val else []
+            if not val:
+                result[key] = []
+            elif val[0] in "[{":  # one-line flow list/dict, as set_frontmatter_field writes
+                result[key] = _fallback_item(val)
+            else:
+                result[key] = _yaml_unquote(val)
             list_key = "" if val else key
     return {k: v if v != [] else "" for k, v in result.items()}
 
