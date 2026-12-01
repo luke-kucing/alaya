@@ -158,9 +158,9 @@ def _fallback_frontmatter(fm_block: str) -> dict[str, Any]:
                 result[list_key].append(_fallback_item(item))
             continue
         list_key = ""
-        if ":" in line:
-            key, _, val = line.partition(":")
-            key, val = key.strip(), val.strip()
+        key, sep, val = line.partition(":")
+        key, val = key.strip(), val.strip()
+        if sep and key:
             if not val:
                 result[key] = []
             elif val[0] in "[{":  # one-line flow list/dict, as set_frontmatter_field writes

@@ -23,14 +23,12 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import yaml
 
-from alaya.vault import extract_wikilinks
+from alaya.vault import extract_wikilinks, parse_frontmatter
 
 logger = logging.getLogger(__name__)
 
 _INLINE_TAG_RE = re.compile(r"(?<!\w)#([A-Za-z][A-Za-z0-9_/-]*)")
-_FM_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
 
 
 def _norm_key(value: str) -> str:
@@ -58,22 +56,9 @@ def _parse_str(val: Any) -> str | None:
     return s
 
 
-def _parse_frontmatter_full(content: str) -> tuple[dict[str, Any], str]:
-    match = _FM_RE.match(content)
-    if not match:
-        return {}, content
-    try:
-        meta = yaml.safe_load(match.group(1))
-        if not isinstance(meta, dict):
-            meta = {}
-    except yaml.YAMLError:
-        meta = {}
-    return meta, content[match.end():]
-
-
 def extract_note_graph_data(rel_path: str, content: str) -> dict[str, Any]:
     """Extract wikilinks, tags, entities, relations, supersessions, and temporal bounds from Markdown."""
-    meta, body = _parse_frontmatter_full(content)
+    meta, body = parse_frontmatter(content)
     title = _parse_str(meta.get("title")) or Path(rel_path).stem
 
     # Wikilinks across body

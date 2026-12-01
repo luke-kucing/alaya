@@ -40,6 +40,18 @@ class TestSingleSourceOfTruthPrimitives:
                     offenders.append(f"{path.relative_to(_SRC_ROOT)}:{node.lineno} def {node.name}")
         assert offenders == [], f"Use alaya.vault.slugify instead of local copies: {offenders}"
 
+    def test_no_yaml_safe_load_outside_vault(self) -> None:
+        # tasks.py: machine-owned task notes, not user frontmatter.
+        allowed = {_VAULT_PY, _SRC_ROOT / "tools" / "tasks.py"}
+        offenders: list[str] = []
+        for path in _iter_src_py():
+            if path in allowed:
+                continue
+            for node in ast.walk(_parse_ast(path)):
+                if isinstance(node, ast.Attribute) and node.attr == "safe_load":
+                    offenders.append(f"{path.relative_to(_SRC_ROOT)}:{node.lineno}")
+        assert offenders == [], f"Parse frontmatter with alaya.vault.parse_frontmatter: {offenders}"
+
     def test_no_duplicate_frontmatter_field_writers(self) -> None:
         forbidden = {
             "_insert_frontmatter_field",

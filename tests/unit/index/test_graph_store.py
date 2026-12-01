@@ -152,6 +152,17 @@ class TestSqliteGraphStore:
         assert set(data["tags"]) == {"rag", "graph"}
         assert data["relations"] == [{"src": "A", "relation": "causes", "dst": "B"}]
 
+    def test_extract_note_graph_data_repairs_colon_title(self) -> None:
+        data = extract_note_graph_data(
+            "q3.md", "---\ntitle: Meeting: Q3 plan\ntags:\n  - work\n---\nBody\n"
+        )
+        assert data["title"] == "Meeting: Q3 plan"
+        assert data["tags"] == ["work"]
+
+    def test_extract_note_graph_data_midbody_rule_is_not_frontmatter(self) -> None:
+        data = extract_note_graph_data("plain.md", "Intro\n\n---\n\ntitle: x\n---\n")
+        assert data["title"] == "plain"
+
     def test_graph_query_rejects_invalid_hops(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="hops"):
             graph_query("anything", tmp_path, hops=0)

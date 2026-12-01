@@ -3,15 +3,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import yaml
-
 from alaya.backend.protocol import (
     LinkEntry,
     NoteEntry,
     TagEntry,
     VaultConfig,
 )
-from alaya.vault import _yaml_quote, extract_wikilinks, iter_vault_md
+from alaya.vault import _yaml_quote, extract_wikilinks, iter_vault_md, parse_frontmatter
 
 
 class ObsidianBackend:
@@ -293,31 +291,11 @@ class ObsidianBackend:
         return (self.config.root / rels[0]) if rels else None
 
     def parse_frontmatter(self, content: str) -> dict:
-        """Parse YAML frontmatter using yaml.safe_load."""
-        if not content.startswith("---"):
-            return {}
-        end = content.find("\n---", 3)
-        if end == -1:
-            return {}
-        fm_block = content[3:end].strip()
-        if not fm_block:
-            return {}
-        try:
-            parsed = yaml.safe_load(fm_block)
-            if isinstance(parsed, dict):
-                # Normalize values to strings for consistency
-                result = {}
-                for key, val in parsed.items():
-                    if isinstance(val, list):
-                        result[key] = val  # preserve lists (e.g. tags)
-                    elif val is None:
-                        result[key] = ""
-                    else:
-                        result[key] = str(val)
-                return result
-            return {}
-        except yaml.YAMLError:
-            return {}
+        """Parse frontmatter via the canonical parser, stringifying non-list values."""
+        result = {}
+        for key, val in parse_frontmatter(content)[0].items():
+            result[key] = val if isinstance(val, list) else str(val)
+        return result
 
     def render_frontmatter(self, meta: dict) -> str:
         """Render a dict as YAML frontmatter."""

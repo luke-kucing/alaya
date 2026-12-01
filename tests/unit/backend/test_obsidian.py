@@ -170,6 +170,24 @@ class TestParseFrontmatter:
         assert meta == {}
 
 
+class TestMalformedFrontmatter:
+    _NOTE = "---\ntitle: Meeting: Q3 plan\ntags:\n  - work\n  - q3\n---\nBody\n"
+
+    def test_parse_frontmatter_repairs_colon_title(self, backend: ObsidianBackend) -> None:
+        meta = backend.parse_frontmatter(self._NOTE)
+        assert meta["title"] == "Meeting: Q3 plan"
+        assert meta["tags"] == ["work", "q3"]
+
+    def test_no_frontmatter_with_midbody_rule(self, backend: ObsidianBackend) -> None:
+        assert backend.parse_frontmatter("Intro\n\n---\n\ntitle: x\n---\n") == {}
+
+    def test_list_notes_sees_colon_title(self, backend: ObsidianBackend, obs_vault: Path) -> None:
+        (obs_vault / "q3-plan.md").write_text(self._NOTE, encoding="utf-8")
+        entry = next(e for e in backend.list_notes(limit=500) if e.path == "q3-plan.md")
+        assert entry.title == "Meeting: Q3 plan"
+        assert entry.tags == "#work #q3"
+
+
 class TestRenderFrontmatter:
     def test_renders_basic(self, backend: ObsidianBackend) -> None:
         meta = {"title": "Test", "date": "2026-01-01"}
