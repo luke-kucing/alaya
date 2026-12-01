@@ -384,7 +384,7 @@ def main(argv: list[str] | None = None) -> None:
             target=reindex_all, args=(vault_root, store), daemon=True, name="alaya-schema-reindex"
         ).start()
 
-    observer, handler = start_watcher(vault_root, store, cache=cache)
+    observer, handler = start_watcher(vault_root, store, cache=cache, archives_dir=backend.config.archives_dir)
     _register_index_listener(vault_root, watcher_handler=handler, cache=cache)
     logger.info("File watcher started")
 

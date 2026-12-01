@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from alaya.backend.config import load_vault_config
 from alaya.index.embedder import chunk_note, embed_chunks
 from alaya.index.graph_store import get_graph_store, index_note_to_graph
 from alaya.index.late_chunking import supports_late_chunking
@@ -28,9 +29,14 @@ class ReindexResult:
 
 
 def _iter_indexable_md(vault_root: Path):
-    """Yield vault .md notes, excluding raw/ drop-in staging files (persisted on ingest)."""
+    """Yield vault .md notes, excluding raw/ staging files and archived (soft-deleted) notes."""
+    try:
+        archives = Path(load_vault_config(vault_root).archives_dir).parts
+    except Exception:
+        archives = ("archives",)
     for md_file in _iter_vault_md(vault_root):
-        if "raw" in md_file.relative_to(vault_root).parts:
+        parts = md_file.relative_to(vault_root).parts
+        if "raw" in parts or parts[: len(archives)] == archives:
             continue
         yield md_file
 

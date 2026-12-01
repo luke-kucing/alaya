@@ -228,3 +228,21 @@ class TestReembedBackground:
         state = json.loads((vault / ".zk" / "index_state.json").read_text())
         assert state["_model"] == "new-model"
         assert "a.md" in state["files"]
+
+
+def test_archived_notes_not_indexed(tmp_path: Path) -> None:
+    from alaya.index.reindex import reindex_all
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / ".zk").mkdir()
+    _make_note(vault / "a.md")
+    _make_note(vault / "archives" / "old.md")
+
+    with patch("alaya.index.reindex.embed_chunks", side_effect=_mock_embed):
+        assert reindex_incremental(vault).notes_indexed == 1
+        store = MagicMock()
+        store.get_indexed_paths.return_value = set()
+        with patch("alaya.index.reindex.upsert_note") as up:
+            reindex_all(vault, store=store)
+    assert [c.args[0] for c in up.call_args_list] == ["a.md"]
