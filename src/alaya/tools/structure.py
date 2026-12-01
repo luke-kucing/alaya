@@ -10,7 +10,6 @@ from fastmcp import FastMCP
 from alaya.errors import error, NOT_FOUND, OUTSIDE_VAULT, INVALID_ARGUMENT, ALREADY_EXISTS
 from alaya.events import emit, NoteEvent, EventType
 from alaya.vault import (
-    _yaml_quote,
     _yaml_unquote,
     iter_vault_md as _iter_vault_md,
     parse_frontmatter,
