@@ -7,8 +7,10 @@ over-estimate is still respected by the real tokenizer.
 """
 from __future__ import annotations
 
+import itertools
 import logging
 import os
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -67,9 +69,9 @@ def truncate_to_tokens(text: str, budget: int) -> tuple[str, bool]:
     if enc is not None:
         clipped = enc.decode(enc.encode(text, disallowed_special=())[:budget])
     else:
-        # Word-based: invert the 1.3 ratio.
-        words = text.split()
-        clipped = " ".join(words[: max(1, int(budget / 1.3))])
+        # Word-based: invert the 1.3 ratio, cutting the original text so newlines survive.
+        words = list(itertools.islice(re.finditer(r"\S+", text), max(1, int(budget / 1.3))))
+        clipped = text[: words[-1].end()] if words else ""
 
     # Prefer a line boundary, but never drop more than the last third.
     newline = clipped.rfind("\n")

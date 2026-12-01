@@ -56,3 +56,11 @@ class TestTruncateToTokens:
         out, truncated = tokens.truncate_to_tokens("word " * 500, 40)
         assert truncated is True
         assert tokens.count_tokens(out) <= 40
+
+    def test_fallback_keeps_newlines(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
+        table = "| a | b |\n|---|---|\n" + "\n".join(f"| row{i} | val{i} |" for i in range(200))
+        out, truncated = tokens.truncate_to_tokens(table, 50)
+        assert truncated is True
+        assert out.count("\n") > 3 and out.startswith("| a | b |\n|---|---|\n")
+        assert tokens.count_tokens(out) <= 50
