@@ -4,7 +4,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from alaya.tools.ingest import ingest, batch_ingest, IngestResult, _fetch_url, _validate_url
+from alaya.tools.ingest import (
+    ingest, batch_ingest, IngestResult, _fetch_url, _validate_url, _persist_ingested_note,
+)
 
 
 SAMPLE_HTML = """
@@ -367,3 +369,32 @@ class TestBatchIngest:
         with patch("alaya.tools.ingest.ingest", side_effect=results):
             result = batch_ingest(sources, tags=[], vault=vault)
         assert "6 chunks" in result
+
+
+class TestPersistIngestedNote:
+    def test_reingest_keeps_user_edits(self, tmp_path):
+        rel, _ = _persist_ingested_note("https://ex.com/a", "Article", [], "orig", tmp_path)
+        note = tmp_path / rel
+        note.write_text(note.read_text() + "\nMY NOTES\n")
+
+        rel2, text2 = _persist_ingested_note("https://ex.com/a", "Article", [], "fresh", tmp_path)
+
+        assert rel2 == rel
+        assert "MY NOTES" in note.read_text()
+        assert "MY NOTES" in text2
+
+    def test_slug_collision_writes_hash_file_and_keeps_both(self, tmp_path):
+        rel_a, _ = _persist_ingested_note("https://ex.com/a", "Article", [], "orig", tmp_path)
+        note_a = tmp_path / rel_a
+        before = note_a.read_text()
+
+        rel_b, _ = _persist_ingested_note("https://ex.com/b", "Article", [], "other", tmp_path)
+        assert rel_b != rel_a
+        assert note_a.read_text() == before
+
+        # Re-ingesting b keeps edits in the hash-suffixed file too.
+        note_b = tmp_path / rel_b
+        note_b.write_text(note_b.read_text() + "\nB EDIT\n")
+        rel_b2, text_b2 = _persist_ingested_note("https://ex.com/b", "Article", [], "again", tmp_path)
+        assert rel_b2 == rel_b
+        assert "B EDIT" in note_b.read_text() and "B EDIT" in text_b2
