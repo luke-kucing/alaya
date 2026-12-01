@@ -159,9 +159,12 @@ def get_note_by_title(
     Raises FileNotFoundError if no match, ValueError if multiple matches.
     """
     if cache:
-        rel = cache.title_to_path(title)
-        if not rel:
+        found = cache.title_candidates(title)
+        if not found:
             raise FileNotFoundError(f"No note found with title: {title!r}")
+        if len(found) > 1:
+            raise ValueError(f"Ambiguous title {title!r} -- matches: {', '.join(found)}")
+        rel = found[0]
         # nosemgrep: semgrep.alaya-path-traversal -- rel comes from the cache's vault scan, not the caller
         path = vault / rel
         return _format_note(

@@ -37,8 +37,8 @@ class VaultMetadataCache:
         self._vault = vault
         self._skip_dirs = skip_dirs
         self._notes: dict[str, CachedNote] = {}
-        self._title_index: dict[str, str] = {}   # lowercase title -> rel path
-        self._stem_index: dict[str, str] = {}     # filename stem -> rel path
+        self._title_index: dict[str, list[str]] = {}  # lowercase title -> rel paths
+        self._stem_index: dict[str, list[str]] = {}   # lowercase stem -> rel paths, shortest first
         self._warmed = False
         self._lock = threading.RLock()
 
@@ -54,8 +54,8 @@ class VaultMetadataCache:
     def warm(self) -> None:
         """Scan the full vault and populate the cache."""
         notes: dict[str, CachedNote] = {}
-        title_idx: dict[str, str] = {}
-        stem_idx: dict[str, str] = {}
+        title_idx: dict[str, list[str]] = {}
+        stem_idx: dict[str, list[str]] = {}
 
         for md_file in self._vault.rglob("*.md"):
             try:
@@ -68,10 +68,11 @@ class VaultMetadataCache:
             if entry is None:
                 continue
             notes[rel] = entry
-            title_idx[entry.title.lower()] = rel
-            existing_stem = stem_idx.get(entry.stem)
-            if existing_stem is None or (len(rel), rel) < (len(existing_stem), existing_stem):
-                stem_idx[entry.stem] = rel
+            title_idx.setdefault(entry.title.lower(), []).append(rel)
+            stem_idx.setdefault(entry.stem.lower(), []).append(rel)
+
+        for paths in (*title_idx.values(), *stem_idx.values()):
+            paths.sort(key=lambda r: (len(r), r))
 
         with self._lock:
             self._notes = notes
@@ -93,10 +94,10 @@ class VaultMetadataCache:
                 entry = self._read_note(md_file, relative_path)
                 if entry is not None:
                     self._notes[relative_path] = entry
-                    self._title_index[entry.title.lower()] = relative_path
-                    existing_stem = self._stem_index.get(entry.stem)
-                    if existing_stem is None or (len(relative_path), relative_path) < (len(existing_stem), existing_stem):
-                        self._stem_index[entry.stem] = relative_path
+                    for idx, key in ((self._title_index, entry.title.lower()),
+                                     (self._stem_index, entry.stem.lower())):
+                        idx.setdefault(key, []).append(relative_path)
+                        idx[key].sort(key=lambda r: (len(r), r))
 
     def remove(self, relative_path: str) -> None:
         """Remove a file from the cache."""
@@ -108,11 +109,14 @@ class VaultMetadataCache:
         old = self._notes.pop(relative_path, None)
         if old is None:
             return
-        # Only remove from secondary indices if they still point to this path
-        if self._title_index.get(old.title.lower()) == relative_path:
-            del self._title_index[old.title.lower()]
-        if self._stem_index.get(old.stem) == relative_path:
-            del self._stem_index[old.stem]
+        # Drop only this path so the next candidate takes over
+        for idx, key in ((self._title_index, old.title.lower()),
+                         (self._stem_index, old.stem.lower())):
+            paths = idx.get(key, [])
+            if relative_path in paths:
+                paths.remove(relative_path)
+            if not paths:
+                idx.pop(key, None)
 
     # -- Accessors --
 
@@ -127,17 +131,25 @@ class VaultMetadataCache:
         with self._lock:
             return self._notes.get(relative_path)
 
-    def title_to_path(self, title: str) -> str | None:
-        """O(1) lookup by title (case-insensitive)."""
+    def title_candidates(self, title: str) -> list[str]:
+        """All paths with this title (case-insensitive), shortest first."""
         self._ensure_warm()
         with self._lock:
-            return self._title_index.get(title.lower())
+            return list(self._title_index.get(title.lower(), []))
+
+    def stem_candidates(self, stem: str) -> list[str]:
+        """All paths with this filename stem (case-insensitive), shortest first."""
+        self._ensure_warm()
+        with self._lock:
+            return list(self._stem_index.get(stem.lower(), []))
+
+    def title_to_path(self, title: str) -> str | None:
+        """Lookup by title (case-insensitive); first candidate."""
+        return next(iter(self.title_candidates(title)), None)
 
     def stem_to_path(self, stem: str) -> str | None:
-        """O(1) lookup by filename stem."""
-        self._ensure_warm()
-        with self._lock:
-            return self._stem_index.get(stem)
+        """Lookup by filename stem (case-insensitive); shortest path."""
+        return next(iter(self.stem_candidates(stem)), None)
 
     def get_outlinks(self, relative_path: str) -> set[str]:
         """Return the set of wikilink targets (raw text) for a note."""

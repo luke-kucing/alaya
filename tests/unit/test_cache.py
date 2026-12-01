@@ -157,3 +157,14 @@ class TestRemove:
 
     def test_remove_nonexistent_is_noop(self, cache: VaultMetadataCache) -> None:
         cache.remove("nonexistent.md")  # should not raise
+
+
+class TestCandidates:
+    def test_stem_fallback_after_remove(self, tmp_path: Path) -> None:
+        for rel in ("a/Plan.md", "b/c/d/Plan.md"):
+            (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / rel).write_text("x")
+        c = VaultMetadataCache(tmp_path)
+        assert c.stem_candidates("PLAN") == ["a/Plan.md", "b/c/d/Plan.md"]
+        c.remove("a/Plan.md")
+        assert c.stem_to_path("plan") == "b/c/d/Plan.md"

@@ -302,3 +302,53 @@ class TestRenderFrontmatterQuoting:
         # parse_frontmatter stringifies scalars, so check what Obsidian's YAML reader sees
         meta = {"title": "t", "priority": 3, "done": True, "ratio": 0.5, "nums": [1, 2]}
         assert yaml.safe_load(backend.render_frontmatter(meta).strip("-\n")) == meta
+
+
+class TestFolderQualifiedResolution:
+    """Issue #271: folder-qualified, case-insensitive, fallback and ambiguity."""
+
+    @pytest.fixture(params=[False, True], ids=["nocache", "cache"])
+    def dup(self, request, tmp_path: Path):
+        root = tmp_path / "dupvault"
+        (root / ".obsidian").mkdir(parents=True)
+        for rel, body in {
+            "projects/Plan.md": "---\ntitle: Same\n---\nshallow",
+            "areas/deep/x/Plan.md": "---\ntitle: Same\n---\ndeep",
+            "Note.md": "# Note",
+            "linker.md": "see [[areas/deep/x/Plan#Sec|alias]] and [[note]]",
+        }.items():
+            f = root / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(body)
+        config = VaultConfig(root=root, vault_type="obsidian", data_dir_name=".obsidian",
+                             link_resolution=LinkResolution.FILENAME)
+        cache = VaultMetadataCache(root) if request.param else None
+        return ObsidianBackend(config, cache=cache), root, cache
+
+    def test_folder_qualified_picks_deep(self, dup) -> None:
+        be, root, _ = dup
+        assert be.resolve_wikilink("areas/deep/x/Plan") == root / "areas/deep/x/Plan.md"
+        assert be.resolve_wikilink("deep/x/plan#Sec|alias") == root / "areas/deep/x/Plan.md"
+        assert be.resolve_wikilink("nope/Plan") == root / "projects/Plan.md"
+        assert be.resolve_wikilink("Plan") == root / "projects/Plan.md"
+
+    def test_case_insensitive(self, dup) -> None:
+        be, root, _ = dup
+        assert be.resolve_wikilink("note") == root / "Note.md"
+
+    def test_fallback_after_removal(self, dup) -> None:
+        be, root, cache = dup
+        (root / "projects/Plan.md").unlink()
+        if cache:
+            cache.remove("projects/Plan.md")
+        assert be.resolve_wikilink("Plan") == root / "areas/deep/x/Plan.md"
+
+    def test_duplicate_titles_raise(self, dup) -> None:
+        from alaya.tools.read import get_note_by_title
+        _, root, cache = dup
+        with pytest.raises(ValueError, match="Ambiguous title"):
+            get_note_by_title("Same", root, cache=cache)
+
+    def test_backlinks_folder_qualified(self, dup) -> None:
+        be, _, _ = dup
+        assert "linker.md" in [e.path for e in be.get_backlinks("areas/deep/x/Plan.md")]
