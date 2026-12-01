@@ -2,6 +2,13 @@
 from unittest.mock import MagicMock, patch
 
 
+def _item(url, title, labels=None):
+    item = MagicMock()
+    item.url, item.title, item.body = url, title, "Body."
+    item.labels, item.state, item.provider = labels or [], "open", "github"
+    return item
+
+
 class TestPullExternal:
     def test_pull_gitlab_url_creates_note(self, tmp_path):
         from alaya.tools.external import pull_external
@@ -56,7 +63,7 @@ class TestPullExternal:
         proj_dir.mkdir()
         note = proj_dir / "existing.md"
         url = "https://gitlab.com/org/repo/-/issues/99"
-        note.write_text(f"---\ntitle: Existing\n---\nURL: {url}\n")
+        note.write_text(f"---\ntitle: Existing\n---\n**URL:** {url}\n")
 
         item = MagicMock()
         item.url = url
@@ -70,6 +77,44 @@ class TestPullExternal:
             result = pull_external(source=url, directory="projects", tags=[], vault=tmp_path)
 
         assert "existing.md" in result
+
+    def test_pull_url_prefix_does_not_match_other_note(self, tmp_path):
+        from alaya.tools.external import pull_external
+
+        d = tmp_path / "projects"
+        d.mkdir()
+        (d / "twelve.md").write_text("---\ntitle: Twelve\n---\n**URL:** https://github.com/o/r/issues/12\n")
+        item = _item("https://github.com/o/r/issues/1", "One")
+        with patch("alaya.tools.providers.github.GitHubProvider.fetch_item", return_value=item):
+            result = pull_external(source=item.url, directory="projects", tags=[], vault=tmp_path)
+        assert "twelve.md" not in result
+        assert (tmp_path / result).exists()
+
+    def test_pull_unsafe_label_does_not_raise(self, tmp_path):
+        from alaya.tools.external import pull_external
+
+        item = _item("https://github.com/o/r/issues/5", "Labelled", labels=["priority::1", "area/api", "!!!"])
+        with patch("alaya.tools.providers.github.GitHubProvider.fetch_item", return_value=item):
+            result = pull_external(source=item.url, directory="projects", tags=[], vault=tmp_path)
+        text = (tmp_path / result).read_text()
+        assert "priority1" in text
+        assert "!!!" not in text.split("---")[1]
+
+    def test_pull_slug_collision_is_reported_and_others_continue(self, tmp_path):
+        from alaya.tools.external import pull_external
+
+        d = tmp_path / "projects"
+        d.mkdir()
+        (d / "same-title.md").write_text("---\ntitle: Same title\n---\nunrelated\n")
+        items = [
+            _item("https://github.com/o/r/issues/20", "Same title"),
+            _item("https://github.com/o/r/issues/21", "Other title"),
+        ]
+        with patch("alaya.tools.providers.github.GitHubProvider.fetch_items", return_value=items):
+            result = pull_external(source="github:open", directory="projects", tags=[], vault=tmp_path)
+        assert "[skipped] https://github.com/o/r/issues/20" in result
+        assert "same-title.md already exists" in result
+        assert (d / "other-title.md").exists()
 
     def test_unknown_provider_returns_error(self, tmp_path):
         from alaya.tools.external import pull_external
