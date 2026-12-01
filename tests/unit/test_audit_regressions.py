@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -533,9 +534,11 @@ class TestRound2SecurityConfirmAndWatcher:
 
         handler = VaultEventHandler(vault_dir, MagicMock(), debounce_seconds=0.05)
         event = MagicMock(is_directory=False, src_path=str(raw_md))
-        handler.on_modified(event)
-        assert handler._pending == {}
-        handler.stop()
+        with patch("alaya.watcher.ingest"), patch("alaya.watcher.emit") as mock_emit:
+            handler.on_modified(event)  # raw/ is ingested (debounced), never indexed as a note
+            time.sleep(0.2)
+            handler.stop()
+            mock_emit.assert_not_called()
 
     def test_path_lock_is_reentrant_and_supports_nested_distinct_paths(self, tmp_path: Path) -> None:
         import subprocess
