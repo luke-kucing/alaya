@@ -27,8 +27,8 @@ _DEFAULT_DIR_MAP = {
     "daily": "daily",
 }
 
-# Cached person name -> relative path mapping per vault
-_person_cache: dict[Path, dict[str, str]] = {}
+# Cached (people dir mtime_ns, person name -> relative path) per vault
+_person_cache: dict[Path, tuple[int, dict[str, str]]] = {}
 _person_cache_lock = threading.Lock()
 
 
@@ -41,18 +41,25 @@ def invalidate_person_cache(vault: Path) -> None:
 def _load_person_cache(vault: Path, people_dir: str = "people") -> dict[str, str]:
     """Build or return cached name -> relative path mapping."""
     resolved = vault.resolve()
-    if resolved in _person_cache:
-        return _person_cache[resolved]
+    # nosemgrep: semgrep.alaya-path-traversal -- people_dir from backend config, validated below
+    people_path = (vault / people_dir).resolve()
+    if not people_path.is_relative_to(resolved):
+        return {}
+    # shortcut: title edits inside an existing person note aren't seen until a file is added/removed; hook the index listener if that matters
+    try:
+        mtime = people_path.stat().st_mtime_ns
+    except OSError:
+        mtime = -1
+    cached = _person_cache.get(resolved)
+    if cached and cached[0] == mtime:
+        return cached[1]
 
     with _person_cache_lock:
-        if resolved in _person_cache:
-            return _person_cache[resolved]
+        cached = _person_cache.get(resolved)
+        if cached and cached[0] == mtime:
+            return cached[1]
 
         mapping: dict[str, str] = {}
-        # nosemgrep: semgrep.alaya-path-traversal -- people_dir from backend config, validated below
-        people_path = (vault / people_dir).resolve()
-        if not people_path.is_relative_to(vault.resolve()):
-            return mapping
         if people_path.is_dir():
             for md_file in people_path.glob("*.md"):
                 try:
@@ -64,7 +71,7 @@ def _load_person_cache(vault: Path, people_dir: str = "people") -> dict[str, str
                 if name:
                     mapping[name] = str(md_file.relative_to(vault))
 
-        _person_cache[resolved] = mapping
+        _person_cache[resolved] = (mtime, mapping)
         return mapping
 
 
@@ -72,7 +79,9 @@ def _detect_person(text: str, vault: Path, people_dir: str = "people") -> str | 
     """Return relative path to a matching person note, or None."""
     people = _load_person_cache(vault, people_dir)
     for name, rel_path in people.items():
-        if re.search(r"\b" + re.escape(name) + r"\b", text, re.IGNORECASE):
+        hits = re.finditer(r"\b" + re.escape(name) + r"\b", text, re.IGNORECASE)
+        # names are capitalised in prose; skip lowercase hits like "may"
+        if any(m.group(0)[:1].isupper() for m in hits):
             return rel_path
     return None
 
@@ -161,6 +170,9 @@ def smart_capture(
     # Step 1: Person routing
     if intent == "person" or not intent:
         person_path = _detect_person(text, vault, people_dir)
+        if person_path and not (vault / person_path).exists():
+            invalidate_person_cache(vault)
+            person_path = None
         if person_path:
             _append_to_section_or_eof(person_path, text, vault, "Notes", dated=True)
             return f"Appended to `{person_path}` (person match)."

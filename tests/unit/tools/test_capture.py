@@ -15,14 +15,43 @@ from alaya.tools.capture import (
 
 class TestDetectPerson:
     def test_routes_to_person_note(self, vault: Path) -> None:
-        result = smart_capture("had a great 1:1 with alex today", vault)
+        result = smart_capture("had a great 1:1 with Alex today", vault)
         assert "people/alex.md" in result
         content = (vault / "people/alex.md").read_text()
-        assert "had a great 1:1 with alex today" in content
+        assert "had a great 1:1 with Alex today" in content
 
-    def test_case_insensitive(self, vault: Path) -> None:
+    def test_lowercase_title_matches_capitalised_mention(self, vault: Path) -> None:
         assert _detect_person("Met with Alex yesterday", vault) == "people/alex.md"
-        assert _detect_person("ALEX is doing great work", vault) == "people/alex.md"
+        assert _detect_person("Met with alex yesterday", vault) is None
+
+    def test_common_word_name_not_matched_lowercase(self, vault: Path) -> None:
+        (vault / "people/may.md").write_text("---\ntitle: May\n---\n#person\n")
+        smart_capture("I may go to the gym", vault, intent="person")
+        assert "may go to the gym" not in (vault / "people/may.md").read_text()
+
+    def test_sentence_initial_common_word_matches(self, vault: Path) -> None:
+        # accepted: sentence-initial capital is ambiguous
+        (vault / "people/may.md").write_text("---\ntitle: May\n---\n#person\n")
+        result = smart_capture("May I borrow your book", vault, intent="person")
+        assert "people/may.md" in result
+
+    def test_capitalised_mention_after_lowercase_word_matches(self, vault: Path) -> None:
+        (vault / "people/may.md").write_text("---\ntitle: May\n---\n#person\n")
+        result = smart_capture("I may call later, May said", vault, intent="person")
+        assert "people/may.md" in result
+
+    def test_new_person_detected_after_first_capture(self, vault: Path) -> None:
+        assert _detect_person("warmup", vault) is None  # populate cache
+        (vault / "people/bob.md").write_text("---\ntitle: Bob\n---\n#person\n")
+        result = smart_capture("Bob called", vault, intent="person")
+        assert "people/bob.md" in result
+
+    def test_deleted_person_falls_back(self, vault: Path) -> None:
+        assert _detect_person("Alex hi", vault) == "people/alex.md"  # cache it
+        (vault / "people/alex.md").unlink()
+        with patch("alaya.tools.capture._find_matching_note", return_value=None):
+            result = smart_capture("Alex said hi", vault, intent="person")
+        assert "Captured" in result
 
     def test_person_not_found_skips(self, vault: Path) -> None:
         assert _detect_person("talked to zara about the project", vault) is None
@@ -116,7 +145,7 @@ class TestFallbacks:
 
 class TestVerbatimPreservation:
     def test_text_unchanged_in_file(self, vault: Path) -> None:
-        original_text = "alex said: the migration needs 3 more weeks, and we should reconsider the timeline"
+        original_text = "Alex said: the migration needs 3 more weeks, and we should reconsider the timeline"
         smart_capture(original_text, vault)
         content = (vault / "people/alex.md").read_text()
         assert original_text in content
