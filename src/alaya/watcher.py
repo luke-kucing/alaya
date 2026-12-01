@@ -5,9 +5,14 @@ import logging
 import threading
 import time
 from pathlib import Path
+from typing import IO
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None
 
 from watchdog.events import FileSystemEventHandler
-from watchdog.observers import Observer
 
 from alaya.events import EventType, NoteEvent, emit
 from alaya.index.store import VaultStore
@@ -259,12 +264,31 @@ class VaultEventHandler(FileSystemEventHandler):
                 logger.warning("Ingest thread did not finish within %ss during shutdown", timeout)
 
 
-def start_watcher(
-    vault: Path, store: VaultStore, cache=None, archives_dir: str = "archives"
-) -> tuple[Observer, VaultEventHandler]:
-    """Start the watchdog observer. Returns (observer, handler)."""
-    handler = VaultEventHandler(vault=vault, store=store, cache=cache, archives_dir=archives_dir)
-    observer = Observer()
-    observer.schedule(handler, str(vault), recursive=True)
-    observer.start()
-    return observer, handler
+class CacheOnlyHandler(VaultEventHandler):
+    """For a process that does not hold watcher.lock: keep its in-memory metadata
+    cache fresh on external edits; indexing and raw/ ingest stay with the holder."""
+
+    def dispatch(self, event) -> None:
+        if event.is_directory or self._cache is None:
+            return
+        for p in (event.src_path, getattr(event, "dest_path", "")):
+            if p and Path(p).suffix.lower() == ".md" and not self._is_ignored(p):
+                self._cache.invalidate(self._relative(p))  # drops the entry if the file is gone
+
+
+def try_lock_watcher(data_dir: Path) -> IO[str] | None:
+    """Take a non-blocking flock on ``data_dir/watcher.lock``; one watcher per vault.
+
+    Returns the open lock file (keep it open: closing it releases the lock), or
+    None when another process holds it.
+    """
+    data_dir.mkdir(parents=True, exist_ok=True)
+    fh = open(data_dir / "watcher.lock", "a")
+    if _fcntl is None:  # pragma: no cover - no flock: every process watches, as before
+        return fh
+    try:
+        _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh

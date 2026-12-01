@@ -560,3 +560,40 @@ class TestRetrievalContracts:
         monkeypatch.delenv("ALAYA_HYBRID_WEIGHT", raising=False)
         monkeypatch.setenv("ALAYA_EMBEDDING_MODEL", "nomic-v1.5")
         assert _resolve_hybrid_weight(None) is None
+
+
+def _upsert_same_path_repeatedly(db_path: str, barrier, n: int) -> None:
+    import time
+    import alaya.index.sparse as sparse
+
+    # Widen the window between upsert_note's delete and add so an unlocked run interleaves.
+    sparse.get_sparse_encoder = lambda: time.sleep(0.05)
+    store = VaultStore(Path(db_path))
+    path = "ideas/shared.md"
+    barrier.wait()
+    for i in range(n):
+        chunks = _make_chunks(path, f"v{i}") + [
+            Chunk(path=path, title="shared", tags=[], directory="ideas",
+                  modified_date="2026-02-01", chunk_index=1, text=f"second {i}")
+        ]
+        upsert_note(path, chunks, _fake_embeddings(chunks), store)
+
+
+class TestCrossProcessUpsert:
+    def test_two_processes_upserting_same_path_leave_one_set_of_chunks(self, tmp_path: Path) -> None:
+        import multiprocessing
+
+        ctx = multiprocessing.get_context("spawn")
+        barrier = ctx.Barrier(2)
+        procs = [
+            ctx.Process(target=_upsert_same_path_repeatedly, args=(str(tmp_path / "lance"), barrier, 20))
+            for _ in range(2)
+        ]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=120)
+        assert [p.exitcode for p in procs] == [0, 0]
+
+        rows = VaultStore(tmp_path / "lance")._get_table().to_arrow().to_pylist()
+        assert sorted(r["chunk_index"] for r in rows) == [0, 1]
