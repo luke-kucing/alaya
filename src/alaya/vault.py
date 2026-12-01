@@ -115,26 +115,63 @@ def parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
         return {}, body
     try:
         parsed = yaml.safe_load(fm_block)
-        if isinstance(parsed, dict):
-            result: dict[str, Any] = {}
-            for key, val in parsed.items():
-                k = str(key)
-                if isinstance(val, (list, dict)):
-                    result[k] = val
-                elif val is None:
-                    result[k] = ""
-                else:
-                    result[k] = str(val)
-            return result, body
-        return {}, body
     except yaml.YAMLError:
-        # Fallback for mildly malformed frontmatter lines
-        fallback: dict[str, Any] = {}
-        for line in fm_block.splitlines():
-            if ":" in line:
-                key, _, val = line.partition(":")
-                fallback[key.strip()] = _yaml_unquote(val.strip())
-        return fallback, body
+        # Hand-written lines like ``title: Meeting: Q3 plan`` break YAML; quote
+        # bare top-level values and retry before giving up on list fields.
+        try:
+            parsed = yaml.safe_load(_FM_BARE_VALUE_RE.sub(_quote_bare_value, fm_block))
+        except yaml.YAMLError:
+            return _fallback_frontmatter(fm_block), body
+    if not isinstance(parsed, dict):
+        return {}, body
+    result: dict[str, Any] = {}
+    for key, val in parsed.items():
+        k = str(key)
+        if isinstance(val, (list, dict)):
+            result[k] = val
+        elif val is None:
+            result[k] = ""
+        else:
+            result[k] = str(val)
+    return result, body
+
+
+# Top-level ``key: value`` whose value is not already quoted, flow, or block scalar.
+_FM_BARE_VALUE_RE = re.compile(r"^([^\s#-][^:\n]*):[ \t]+([^\s\"'\[{|>][^\n]*?)[ \t\r]*$", re.M)
+
+
+def _quote_bare_value(m: re.Match[str]) -> str:
+    val = m.group(2).replace("\\", "\\\\").replace('"', '\\"')
+    return f'{m.group(1)}: "{val}"'
+
+
+def _fallback_frontmatter(fm_block: str) -> dict[str, Any]:
+    """Line-split parse for YAML that even quoting can't fix; keeps block lists."""
+    result: dict[str, Any] = {}
+    list_key = ""
+    for line in fm_block.splitlines():
+        if line[:1] in (" ", "\t", "-"):
+            item = line.strip()
+            if item.startswith("-"):
+                item = item[1:].strip()
+            if list_key and item:
+                result[list_key].append(_fallback_item(item))
+            continue
+        list_key = ""
+        if ":" in line:
+            key, _, val = line.partition(":")
+            key, val = key.strip(), val.strip()
+            result[key] = _yaml_unquote(val) if val else []
+            list_key = "" if val else key
+    return {k: v if v != [] else "" for k, v in result.items()}
+
+
+def _fallback_item(item: str) -> Any:
+    try:
+        val = yaml.safe_load(item)
+    except yaml.YAMLError:
+        val = None
+    return val if isinstance(val, (list, dict)) else _yaml_unquote(item)
 
 
 def parse_note(content: str) -> NoteMeta:

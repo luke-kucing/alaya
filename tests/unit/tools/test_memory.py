@@ -354,6 +354,17 @@ class TestMemorySupersede:
         assert meta_b["supersedes"] == ["[[z]]", "[[a]]"]
         assert "> Superseded by [[b]] on " in a and ": changed" in a
 
+    def test_keeps_supersedes_list_when_title_has_colon(self, vault: Path, backend) -> None:
+        """#276: a malformed title must not drop existing block-list supersedes."""
+        from alaya.vault import parse_frontmatter
+
+        _note(vault, "a.md")
+        _note(vault, "b.md", fm='title: Meeting: Q3 plan\nsupersedes:\n  - "[[x]]"\n')
+        memory_supersede("a.md", "b.md", vault, backend=backend)
+        b = (vault / "b.md").read_text()
+        assert "title: Meeting: Q3 plan" in b
+        assert parse_frontmatter(b)[0]["supersedes"] == ["[[x]]", "[[a]]"]
+
     def test_links_resolve_in_graph(self, vault: Path, backend) -> None:
         _note(vault, "a.md")
         _note(vault, "b.md")
