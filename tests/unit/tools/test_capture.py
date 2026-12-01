@@ -35,6 +35,11 @@ class TestDetectPerson:
         result = smart_capture("May I borrow your book", vault, intent="person")
         assert "people/may.md" in result
 
+    def test_capitalised_mention_after_lowercase_word_matches(self, vault: Path) -> None:
+        (vault / "people/may.md").write_text("---\ntitle: May\n---\n#person\n")
+        result = smart_capture("I may call later, May said", vault, intent="person")
+        assert "people/may.md" in result
+
     def test_new_person_detected_after_first_capture(self, vault: Path) -> None:
         assert _detect_person("warmup", vault) is None  # populate cache
         (vault / "people/bob.md").write_text("---\ntitle: Bob\n---\n#person\n")
