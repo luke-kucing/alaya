@@ -543,3 +543,14 @@ class TestCheckpointLinks:
             assert backend.resolve_wikilink("agents/s2/checkpoint") == tmp_path / "agents/s2/checkpoint.md"
         # resume follows the link to the other session, not back to itself
         assert "### `agents/s2/checkpoint.md`" in memory_resume("s1", tmp_path, backend=backend)
+
+
+def test_linked_notes_without_backend_stays_in_vault(tmp_path: Path) -> None:
+    from alaya.tools.memory import _linked_notes
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (tmp_path / "secret.md").write_text("outside")
+    (vault / "inside.md").write_text("inside")
+    found = _linked_notes("[[../secret]] [[inside]]", vault)
+    assert [p for p, _ in found] == ["inside.md"]

@@ -748,7 +748,13 @@ def _linked_notes(content: str, vault: Path, backend=None) -> list[tuple[str, st
         if not name or name in seen:
             continue
         seen.add(name)
-        target = backend.resolve_wikilink(name) if backend else vault / f"{name}.md"
+        if backend:
+            target = backend.resolve_wikilink(name)
+        else:
+            try:  # link text comes from note content: keep it inside the vault
+                target = resolve_note_path(f"{name}.md", vault)
+            except ValueError:
+                continue
         if target is None or not target.exists():
             continue
         try:
