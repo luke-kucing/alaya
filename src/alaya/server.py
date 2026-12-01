@@ -87,7 +87,6 @@ class _ToolMiddleware(Middleware):
         self.audit_path = audit_path
 
     async def on_call_tool(self, context, call_next):
-        import time
         from alaya.audit import log_tool_call
         from alaya.confirm import audit_id_for
         from alaya.responses import shape
@@ -412,7 +411,6 @@ def main(argv: list[str] | None = None) -> None:
     # Force table init now so schema-mismatch reindex starts before serving requests
     store._get_table()
     if store.take_needs_reindex():
-        import threading
         from alaya.index.reindex import reindex_all
         logger.warning("Schema mismatch detected -- starting background full reindex")
         threading.Thread(

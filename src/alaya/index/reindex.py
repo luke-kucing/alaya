@@ -225,9 +225,6 @@ def reembed_background(vault_root: Path, from_model: str, to_model: str, store=N
     On completion writes an updated state file so incremental reindex
     knows everything is current.
     """
-    import logging
-
-    from alaya.index import health
 
     logger = logging.getLogger(__name__)
 

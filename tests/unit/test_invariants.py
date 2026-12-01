@@ -182,3 +182,26 @@ class TestSecurityAndCompatibilityInvariants:
             if fn is None or "confirm_token" not in inspect.signature(fn).parameters:
                 missing.append(name)
         assert missing == [], f"Irreversible MCP tools missing confirm_token guard: {missing}"
+
+
+def _imported_names(node: ast.AST) -> set[str]:
+    if isinstance(node, ast.Import):
+        return {a.asname or a.name.split(".")[0] for a in node.names}
+    if isinstance(node, ast.ImportFrom):
+        return {a.asname or a.name for a in node.names}
+    return set()
+
+
+def test_functions_do_not_reimport_module_level_names() -> None:
+    """A function-level ``import threading`` makes ``threading`` local to the whole
+    function, so a use on another branch raises UnboundLocalError (#257 crash)."""
+    offenders: list[str] = []
+    for path in sorted(_SRC_ROOT.rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        top = set().union(*(_imported_names(n) for n in tree.body))
+        for fn in ast.walk(tree):
+            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for node in ast.walk(fn):
+                    for name in _imported_names(node) & top:
+                        offenders.append(f"{path.relative_to(_SRC_ROOT)}:{node.lineno} {fn.name} re-imports {name}")
+    assert offenders == [], offenders
