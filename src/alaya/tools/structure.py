@@ -17,6 +17,7 @@ from alaya.vault import (
     set_frontmatter_field,
     slugify as _slugify,
     wikilink_prefix_pattern,
+    WIKILINK_RE,
 )
 from alaya.tools.write import _validate_directory
 from alaya.tools._locks import get_path_lock, atomic_write
@@ -48,6 +49,58 @@ def find_and_replace_wikilinks(old_key: str, new_key: str, vault: Path) -> list[
         except OSError as e:
             logger.warning("Skipping %s during wikilink update: %s", md_file, e)
     return updated
+
+
+_UNSAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|#^\[\]]')
+
+
+def _is_obsidian(backend) -> bool:
+    from alaya.backend.obsidian import ObsidianBackend
+    return isinstance(backend, ObsidianBackend)
+
+
+def _obsidian_filename_stem(title: str) -> str:
+    """Keep the title as the filename; drop only chars unsafe on disk or forbidden by Obsidian."""
+    stem = _UNSAFE_FILENAME_RE.sub("", title)
+    return re.sub(r"\s+", " ", stem).strip(" .")[:80].rstrip(" .")
+
+
+def _obsidian_link_targets(src: Path, vault: Path, backend) -> dict[Path, set[str]]:
+    """Per file, the raw link targets that resolve to `src`. Call before the file moves."""
+    src_resolved = src.resolve()
+    stem = src.stem.lower()
+    found: dict[Path, set[str]] = {}
+    for md_file in _iter_vault_md(vault):
+        try:
+            text = md_file.read_text()
+        except OSError as e:
+            logger.warning("Skipping %s during wikilink scan: %s", md_file, e)
+            continue
+        for m in WIKILINK_RE.finditer(text):
+            # cheap stem check first: resolve_wikilink may scan the vault per call
+            if m.group(1).strip().rsplit("/", 1)[-1].strip().lower() != stem:
+                continue
+            hit = backend.resolve_wikilink(m.group(1))
+            if hit is not None and hit.resolve() == src_resolved:
+                found.setdefault(md_file, set()).add(m.group(1))
+    return found
+
+
+def _rewrite_obsidian_links(text: str, targets: set[str], new_stem: str) -> tuple[str, int]:
+    """Swap the stem of each link whose target is in `targets`, keeping folder, #heading and |alias."""
+    count = 0
+
+    def repl(m: re.Match) -> str:
+        nonlocal count
+        if m.group(1) not in targets:
+            return m.group(0)
+        count += 1
+        folder = m.group(1).rpartition("/")[0]
+        new_target = f"{folder}/{new_stem}" if folder else new_stem
+        a, b = m.start(1) - m.start(0), m.end(1) - m.start(0)
+        return m.group(0)[:a] + new_target + m.group(0)[b:]
+
+    return WIKILINK_RE.sub(repl, text), count
 
 
 def find_references(
@@ -110,13 +163,16 @@ def rename_note(relative_path: str, new_title: str, vault: Path, backend=None) -
 
         old_key = _wikilink_key_for(src, content, backend)
 
-        new_slug = _slugify(new_title)
+        obsidian = _is_obsidian(backend)
+        new_slug = _obsidian_filename_stem(new_title) if obsidian else _slugify(new_title)
         if not new_slug.strip("-"):
             raise ValueError("Title must contain at least one alphanumeric character")
-        # nosemgrep: semgrep.alaya-path-traversal -- src from resolve_note_path(), slug from _slugify()
+        # nosemgrep: semgrep.alaya-path-traversal -- src from resolve_note_path(), slug sanitised above
         dest = src.parent / f"{new_slug}.md"
         if dest.exists() and dest != src:
             raise FileExistsError(f"A note already exists at {dest.relative_to(vault)}")
+        # resolve links while src is still at its old path
+        link_targets = _obsidian_link_targets(src, vault, backend) if obsidian else {}
 
         # update frontmatter title then rename atomically
         # only when frontmatter already has a title: never touch the body or add frontmatter
@@ -140,6 +196,21 @@ def rename_note(relative_path: str, new_title: str, vault: Path, backend=None) -
     # MOVED re-indexes the note cleanly in server._register_index_listener;
     # keep MODIFIED for any listener that handles title updates on MODIFIED.
     emit(NoteEvent(EventType.MODIFIED, new_relative))
+
+    if obsidian:
+        for md_file, targets in link_targets.items():
+            md_file = dest if md_file == src else md_file
+            try:
+                with get_path_lock(md_file):
+                    text = md_file.read_text()
+                    new_text, count = _rewrite_obsidian_links(text, targets, new_slug)
+                    if count:
+                        atomic_write(md_file, new_text)
+                if count:
+                    emit(NoteEvent(EventType.MODIFIED, str(md_file.relative_to(vault.resolve()))))
+            except OSError as e:
+                logger.warning("Skipping %s during wikilink update: %s", md_file, e)
+        return new_relative
 
     # update all [[old_key]] -> [[new_key]] across vault
     find_and_replace_wikilinks(old_key, new_key, vault)
@@ -214,7 +285,8 @@ def preview_rename(relative_path: str, new_title: str, vault: Path, backend=None
 
     content = src.read_text()
     old_key = _wikilink_key_for(src, content, backend)
-    new_slug = _slugify(new_title)
+    obsidian = _is_obsidian(backend)
+    new_slug = _obsidian_filename_stem(new_title) if obsidian else _slugify(new_title)
     if not new_slug.strip("-"):
         raise ValueError("Title must contain at least one alphanumeric character")
     dest = src.parent / f"{new_slug}.md"
@@ -227,16 +299,21 @@ def preview_rename(relative_path: str, new_title: str, vault: Path, backend=None
         lines.append("WARNING: a note already exists at that path; the rename will fail.")
 
     # Every note whose wikilinks this rewrites.
-    pattern = wikilink_prefix_pattern(old_key)
     affected = []
-    for md_file in _iter_vault_md(vault):
-        try:
-            hits = len(pattern.findall(md_file.read_text()))
-        except OSError as e:
-            logger.warning("Skipping %s during rename preview: %s", md_file, e)
-            continue
-        if hits:
+    if obsidian:
+        for md_file, targets in _obsidian_link_targets(src, vault, backend).items():
+            hits = _rewrite_obsidian_links(md_file.read_text(), targets, new_slug)[1]
             affected.append((str(md_file.relative_to(vault)), hits))
+    else:
+        pattern = wikilink_prefix_pattern(old_key)
+        for md_file in _iter_vault_md(vault):
+            try:
+                hits = len(pattern.findall(md_file.read_text()))
+            except OSError as e:
+                logger.warning("Skipping %s during rename preview: %s", md_file, e)
+                continue
+            if hits:
+                affected.append((str(md_file.relative_to(vault)), hits))
 
     if affected:
         total = sum(h for _, h in affected)
