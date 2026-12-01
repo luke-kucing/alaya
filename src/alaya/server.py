@@ -2,6 +2,7 @@ import argparse
 import ipaddress
 import logging
 import os
+import threading
 from pathlib import Path
 
 from fastmcp import FastMCP
@@ -132,6 +133,9 @@ def _instrument_tools(vault: Path, backend=None) -> None:
 def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> None:
     """Subscribe the index updater to note change events emitted by write tools.
 
+    Graph, cache and watcher bookkeeping run synchronously so reads right after a
+    write see them; chunking, embedding and the vector upsert/delete run on the
+    index worker (alaya.index.worker).
     If watcher_handler is provided, marks indexed paths so the watcher skips them.
     If cache is provided, keeps the metadata cache in sync with write events.
     """
@@ -145,18 +149,58 @@ def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> N
 
     store = get_store(vault)
     graph_store = get_graph_store(vault)
+    from alaya.index.worker import ensure_worker, submit
+    ensure_worker()
+    latest: dict[str, object] = {}  # path -> token of its newest queued upsert
 
     def _unreachable(x: object) -> Never:
         raise AssertionError(f"Unhandled EventType: {x!r}")
+
+    def _upsert(rel: str) -> None:
+        # Re-read now: if the file is gone, a later DELETED/MOVED event cleans up.
+        try:
+            content = (vault / rel).read_text()
+        except FileNotFoundError:
+            return
+        chunks = chunk_note(rel, content)
+        embeddings = embed_chunks(chunks, full_text=content) if supports_late_chunking() else embed_chunks(chunks)
+        upsert_note(rel, chunks, embeddings, store)
+
+    def _submit(event: NoteEvent, work) -> None:
+        def job() -> None:
+            try:
+                work()
+                health.record_success(event.path)
+                logger.debug("Vector index updated for %s (%s)", event.path, event.event_type)
+            except Exception as e:
+                health.record_failure(event.path, str(e))
+                logger.warning("Index update failed for %s (%s): %s", event.path, event.event_type, e)
+        submit(job)
+
+    def _submit_upsert(event: NoteEvent) -> None:
+        token = latest[event.path] = object()
+
+        def work() -> None:
+            if latest.get(event.path) is token:  # else a newer upsert of this path is queued
+                _upsert(event.path)
+        _submit(event, work)
+
+    def _submit_move(event: NoteEvent) -> None:
+        token = latest[event.path] = object()
+
+        def work() -> None:
+            if event.old_path:
+                delete_note_from_index(event.old_path, store)
+            if latest.get(event.path) is token:  # rename_note queues MODIFIED for dest right after
+                _upsert(event.path)
+        _submit(event, work)
 
     def _handle(event: NoteEvent) -> None:
         try:
             match event.event_type:
                 case EventType.CREATED | EventType.MODIFIED:
+                    _submit_upsert(event)
                     content = (vault / event.path).read_text()
-                    chunks = chunk_note(event.path, content)
-                    embeddings = embed_chunks(chunks, full_text=content) if supports_late_chunking() else embed_chunks(chunks)
-                    upsert_note(event.path, chunks, embeddings, store)
                     try:
                         index_note_to_graph(event.path, content, graph_store)
                     except Exception as ge:
@@ -165,10 +209,8 @@ def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> N
                         watcher_handler.mark_indexed(event.path)
                     if cache:
                         cache.invalidate(event.path)
-                    health.record_success(event.path)
-                    logger.debug("Index updated for %s (%s)", event.path, event.event_type)
                 case EventType.DELETED:
-                    delete_note_from_index(event.path, store)
+                    _submit(event, lambda: delete_note_from_index(event.path, store))
                     try:
                         graph_store.delete_note(event.path)
                     except Exception as ge:
@@ -177,11 +219,9 @@ def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> N
                         watcher_handler.mark_indexed(event.path)
                     if cache:
                         cache.remove(event.path)
-                    health.record_success(event.path)
-                    logger.debug("Index entry removed for %s", event.path)
                 case EventType.MOVED:
+                    _submit_move(event)
                     if event.old_path:
-                        delete_note_from_index(event.old_path, store)
                         try:
                             graph_store.delete_note(event.old_path)
                         except Exception as ge:
@@ -189,13 +229,6 @@ def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> N
                     dest_file = vault / event.path
                     if dest_file.exists():
                         content = dest_file.read_text()
-                        chunks = chunk_note(event.path, content)
-                        embeddings = (
-                            embed_chunks(chunks, full_text=content)
-                            if supports_late_chunking()
-                            else embed_chunks(chunks)
-                        )
-                        upsert_note(event.path, chunks, embeddings, store)
                         try:
                             index_note_to_graph(event.path, content, graph_store)
                         except Exception as ge:
@@ -208,8 +241,6 @@ def _register_index_listener(vault: Path, watcher_handler=None, cache=None) -> N
                         if event.old_path:
                             cache.remove(event.old_path)
                         cache.invalidate(event.path)
-                    health.record_success(event.path)
-                    logger.debug("Index moved: %s -> %s", event.old_path, event.path)
                 case _ as unhandled:
                     _unreachable(unhandled)
         except Exception as e:
@@ -238,7 +269,6 @@ def _register_health_tool(vault: Path, store=None) -> None:
 
 def _maybe_start_reembed(vault_root, store, state_path: Path | None = None) -> None:
     """Start background re-embed if the active embedding model differs from the index."""
-    import threading
     from alaya.index.store import get_index_model
     from alaya.index.models import get_active_model
     from alaya.index.reindex import reembed_background
@@ -398,6 +428,9 @@ def main(argv: list[str] | None = None) -> None:
         else:
             mcp.run()
     finally:
+        from alaya.index.worker import wait_for_index
+        if not wait_for_index(timeout=10):
+            logger.warning("Exiting with index work still queued; vault_health will show the lag")
         observer.stop()
         observer.join()
         handler.stop()

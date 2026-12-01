@@ -209,6 +209,7 @@ class TestConcurrentUpsertAndMovedGraphSync:
         assert store.count() == 1
 
     def test_moved_event_updates_both_vector_and_graph_stores(self, tmp_path: Path) -> None:
+        from alaya.index.worker import wait_for_index
         from alaya.server import _register_index_listener
 
         vault = tmp_path / "move_vault"
@@ -224,16 +225,71 @@ class TestConcurrentUpsertAndMovedGraphSync:
         with patch("alaya.index.embedder.embed_chunks", side_effect=lambda cs, **kw: [vec for _ in cs]):
             _register_index_listener(vault)
             emit(NoteEvent(EventType.CREATED, "ideas/one.md"))
+            assert graph.neighbors("note:ideas/one.md")  # graph is synchronous
+            assert wait_for_index(timeout=30)
             assert "ideas/one.md" in store.get_indexed_paths()
-            assert graph.neighbors("note:ideas/one.md")
 
             (vault / "ideas" / "one.md").rename(vault / "projects" / "one.md")
             emit(NoteEvent(EventType.MOVED, "projects/one.md", old_path="ideas/one.md"))
 
-            assert "ideas/one.md" not in store.get_indexed_paths()
-            assert "projects/one.md" in store.get_indexed_paths()
             assert not graph.neighbors("note:ideas/one.md")
             assert graph.neighbors("note:projects/one.md")
+            assert wait_for_index(timeout=30)
+            assert "ideas/one.md" not in store.get_indexed_paths()
+            assert "projects/one.md" in store.get_indexed_paths()
+
+    def test_write_returns_before_embedding_finishes(self, tmp_path: Path) -> None:
+        from alaya.index.worker import wait_for_index
+        from alaya.server import _register_index_listener
+
+        vault = tmp_path / "slow_vault"
+        vault.mkdir()
+        (vault / "a.md").write_text("---\ntitle: A\n---\nBody.\n")
+        store = get_store(vault)
+        vec = np.ones(768, dtype=np.float32)
+        started, release = threading.Event(), threading.Event()
+
+        def slow_embed(chunks, **kw):
+            started.set()
+            release.wait(30)
+            return [vec for _ in chunks]
+
+        with patch("alaya.index.embedder.embed_chunks", side_effect=slow_embed):
+            _register_index_listener(vault)
+            try:
+                emit(NoteEvent(EventType.MODIFIED, "a.md"))  # returns while embed is blocked
+                assert started.wait(30)
+                assert "a.md" not in store.get_indexed_paths()
+            finally:
+                release.set()
+            assert wait_for_index(timeout=30)
+        assert "a.md" in store.get_indexed_paths()
+
+    def test_worker_survives_a_failed_job(self, tmp_path: Path) -> None:
+        from alaya.index import health
+        from alaya.index.worker import wait_for_index
+        from alaya.server import _register_index_listener
+
+        vault = tmp_path / "flaky_vault"
+        vault.mkdir()
+        for name in ("bad", "good"):
+            (vault / f"{name}.md").write_text(f"---\ntitle: {name}\n---\nBody.\n")
+        store = get_store(vault)
+        vec = np.ones(768, dtype=np.float32)
+
+        def embed(chunks, **kw):
+            if chunks and chunks[0].path == "bad.md":
+                raise RuntimeError("embedder down")
+            return [vec for _ in chunks]
+
+        with patch("alaya.index.embedder.embed_chunks", side_effect=embed):
+            _register_index_listener(vault)
+            emit(NoteEvent(EventType.CREATED, "bad.md"))
+            emit(NoteEvent(EventType.CREATED, "good.md"))
+            assert wait_for_index(timeout=30)
+        assert "good.md" in store.get_indexed_paths()
+        assert "bad.md" not in store.get_indexed_paths()
+        assert "bad.md" in health.get_status()["failed_paths"]
 
 
 # =========================================================================
@@ -554,3 +610,15 @@ def test_linked_notes_without_backend_stays_in_vault(tmp_path: Path) -> None:
     (vault / "inside.md").write_text("inside")
     found = _linked_notes("[[../secret]] [[inside]]", vault)
     assert [p for p, _ in found] == ["inside.md"]
+
+def test_enrich_waits_for_queued_index_work(tmp_path: Path) -> None:
+    """#259: enrichment must not race a queued upsert of the same note."""
+    from alaya.index import worker
+    from alaya.tools.enrich import enrich_chunk_context
+
+    worker.ensure_worker()
+    release, ran = threading.Event(), []
+    worker.submit(lambda: (release.wait(5), ran.append(1)))
+    threading.Timer(0.2, release.set).start()
+    enrich_chunk_context("notes/a.md", 0, "ctx", tmp_path)
+    assert ran == [1]
