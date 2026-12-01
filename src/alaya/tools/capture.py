@@ -79,7 +79,9 @@ def _detect_person(text: str, vault: Path, people_dir: str = "people") -> str | 
     """Return relative path to a matching person note, or None."""
     people = _load_person_cache(vault, people_dir)
     for name, rel_path in people.items():
-        if re.search(r"\b" + re.escape(name) + r"\b", text):
+        m = re.search(r"\b" + re.escape(name) + r"\b", text, re.IGNORECASE)
+        # names are capitalised in prose; skip lowercase hits like "may"
+        if m and m.group(0)[:1].isupper():
             return rel_path
     return None
 
