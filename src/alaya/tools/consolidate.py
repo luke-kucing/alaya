@@ -15,6 +15,7 @@ Supports two execution modes:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -218,7 +219,8 @@ def _write_memory_card(
     ]
 
     subdir = "memory/preferences" if kind == "preference" else "memory/facts"
-    rel_path = f"{subdir}/{slugify(title, default='entry')}.md"
+    slug = slugify(title, default="entry")
+    rel_path = f"{subdir}/{slug}.md"
     target = resolve_note_path(rel_path, vault)
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -242,9 +244,19 @@ def _write_memory_card(
     if source_links:
         source_section = "\n\n## Provenance\n" + "\n".join(f"- {lnk}" for lnk in source_links) + "\n"
     content = f"---\n{fm_text}\n---\n\n{statement}{source_section}"
+
+    def _statement_of(path: Path) -> str:
+        return parse_frontmatter(path.read_text())[1].split("\n\n## Provenance")[0].strip()
+
     with get_path_lock(target):
-        existed = target.exists()
-        atomic_write(target, content)
+        if target.exists() and _statement_of(target) != statement:
+            # Same title, different statement: don't clobber the existing card.
+            suffix = hashlib.sha256(statement.encode("utf-8")).hexdigest()[:6]
+            rel_path = f"{subdir}/{slug}-{suffix}.md"
+            target = resolve_note_path(rel_path, vault)
+        with get_path_lock(target):
+            existed = target.exists()
+            atomic_write(target, content)
 
     emit(NoteEvent(EventType.MODIFIED if existed else EventType.CREATED, rel_path))
     index_note_to_graph(rel_path, content, get_graph_store(vault))
