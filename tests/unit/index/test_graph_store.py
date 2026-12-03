@@ -167,6 +167,23 @@ class TestSqliteGraphStore:
         finally:
             conn.close()
 
+    def test_checkpoint_supersede_links_note_to_note(self, tmp_path: Path) -> None:
+        # #301: path-qualified [[agents/s1/checkpoint]] must resolve to the note node, not a link node
+        from alaya.tools.memory import memory_checkpoint
+
+        v = tmp_path / "v"
+        v.mkdir()
+        first = memory_checkpoint("s1", "claude", "first", v)
+        memory_checkpoint("s2", "claude", "second", v, supersedes=[first])
+        store = SqliteGraphStore(tmp_path / "graph.db")
+        for p in v.rglob("*.md"):
+            index_note_to_graph(str(p.relative_to(v)), p.read_text(), store)
+
+        _, edges = store._load_resolved_graph()
+        assert ("note:agents/s2/checkpoint.md", "supersedes", "note:agents/s1/checkpoint.md") in [
+            e[:3] for e in edges
+        ]
+
     def test_extract_note_graph_data_handles_inline_tags_and_tuple_relations(self) -> None:
         data = extract_note_graph_data(
             "ideas/x.md",
