@@ -596,7 +596,7 @@ Directory names are configurable via `alaya.toml` (see Configuration below). Not
 | `ALAYA_VAULT_DIR` | Yes | Path to your vault (e.g. `~/notes`) |
 | `ZK_NOTEBOOK_DIR` | Compat | Backward-compatible alias for `ALAYA_VAULT_DIR` |
 | `ALAYA_EMBEDDING_MODEL` | No | Embedding model key (`embeddinggemma-300m`, `nomic-v1.5`, `nomic-v1.5-q4`, `qwen3-0.6b`, `qwen3-0.6b-q`, `arctic-m-long`, `granite-small-r2`, `potion-retrieval-32m`, `jina-v3`; default: `embeddinggemma-300m`) |
-| `ALAYA_INDEX_BACKEND` | No | Vector store backend (`lancedb` default, or optional embedded `qdrant` local mode) |
+| `ALAYA_INDEX_BACKEND` | No | Vector store backend (`lancedb` default, or optional embedded `qdrant` local mode; embedded Qdrant takes an exclusive lock, so only one process per vault can use it. A second process falls back to keyword search and `vault_health` says so. Qdrant server mode is not supported yet; use `lancedb` for more than one client) |
 | `ALAYA_GRAPH_BACKEND` | No | Bi-temporal knowledge graph backend (`sqlite` default) |
 | `ALAYA_SPARSE_MODEL` | No | Optional ONNX learned-sparse encoder for tri-modal retrieval (`minicoil`, `splade`, `opensearch-v3`, `bm42`) |
 | `ALAYA_HYBRID_WEIGHT` | No | Vector weight in `(0, 1)` for linear-combination hybrid fusion, or `rrf` to force Reciprocal Rank Fusion (default: model-specific — `0.7` for `embeddinggemma-300m`, RRF otherwise) |
