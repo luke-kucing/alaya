@@ -13,8 +13,8 @@ So destructive tools become two-phase:
 
 The token is an HMAC over the tool name, the normalised arguments, and an
 expiry, keyed by a secret generated per process. A token therefore cannot be
-replayed against different arguments, cannot outlive its expiry, and does not
-survive a server restart.
+replayed against different arguments, cannot outlive its expiry, works only
+once, and does not survive a server restart.
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from collections.abc import Callable
 from enum import Enum
@@ -36,6 +37,10 @@ DEFAULT_TTL_SECONDS = 60
 # Per-process secret: tokens are meaningless to any other process, and a
 # restart invalidates every outstanding proposal.
 _SECRET = secrets.token_bytes(32)
+
+# Signatures already executed -> expiry, so a retried call can't run twice (#261).
+_used: dict[str, int] = {}
+_used_lock = threading.Lock()
 
 
 class ConfirmMode(Enum):
@@ -80,20 +85,25 @@ def _canonical_args(args: dict) -> str:
     return json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
 
 
-def _sign(tool: str, args: dict, expiry: int) -> str:
-    payload = f"{tool}|{_canonical_args(args)}|{expiry}".encode()
+_NONCE_LEN = 8  # hex chars; makes each proposal's token unique so single-use can't block a fresh one
+
+
+def _sign(tool: str, args: dict, expiry: int, nonce: str) -> str:
+    payload = f"{tool}|{_canonical_args(args)}|{expiry}|{nonce}".encode()
     return hmac.new(_SECRET, payload, sha256).hexdigest()[:32]
 
 
 def issue_token(tool: str, args: dict, ttl: int | None = None) -> str:
-    """Return a confirm token binding *tool* and *args* until it expires."""
+    """Return a single-use confirm token binding *tool* and *args* until it expires."""
     expiry = int(time.time()) + (ttl if ttl is not None else get_ttl())
-    return f"{expiry}.{_sign(tool, args, expiry)}"
+    nonce = secrets.token_hex(_NONCE_LEN // 2)
+    return f"{expiry}.{nonce}{_sign(tool, args, expiry, nonce)}"
 
 
 def verify_token(tool: str, args: dict, token: str) -> None:
     """Raise ConfirmError unless *token* was issued for this call and is unexpired."""
     expiry_raw, _, signature = token.partition(".")
+    nonce, signature = signature[:_NONCE_LEN], signature[_NONCE_LEN:]
     if not signature:
         raise ConfirmError("Malformed confirm_token.")
     try:
@@ -105,11 +115,20 @@ def verify_token(tool: str, args: dict, token: str) -> None:
         raise ConfirmError(
             "confirm_token has expired. Call again without a token to get a fresh preview."
         )
-    if not hmac.compare_digest(signature, _sign(tool, args, expiry)):
+    if not hmac.compare_digest(signature, _sign(tool, args, expiry, nonce)):
         raise ConfirmError(
             "confirm_token does not match these arguments. A token is only valid for "
             "the exact call it was issued for."
         )
+    with _used_lock:
+        now = time.time()
+        for sig in [s for s, exp in _used.items() if exp < now]:
+            del _used[sig]
+        if signature in _used:
+            raise ConfirmError(
+                "confirm_token was already used. Call again without a token to get a fresh preview."
+            )
+        _used[signature] = expiry
 
 
 def token_id(token: str) -> str:
