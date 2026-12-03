@@ -313,7 +313,7 @@ def ingest(
     else:
         path = Path(source)
         if not path.is_absolute():
-            # nosemgrep: semgrep.alaya-path-traversal — validated by relative_to() on line 202
+            # nosemgrep: semgrep.alaya-path-traversal — checked by the relative_to(vault) guard just below
             path = vault / source
 
         # Reject paths that escape the vault root (traversal or absolute paths
