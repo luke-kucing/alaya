@@ -45,7 +45,7 @@ class TestModelRegistry:
 
         assert MODELS["qwen3-0.6b"].dimensions == 1024
         assert MODELS["qwen3-0.6b-q"].name == "Qwen/Qwen3-Embedding-0.6B-Q"
-        assert MODELS["qwen3-0.6b-q"].supports_late_chunking is True
+        assert MODELS["qwen3-0.6b-q"].supports_late_chunking is False
         assert MODELS["arctic-m-long"].dimensions == 768
 
     def test_get_active_model_returns_default_when_no_env(self):

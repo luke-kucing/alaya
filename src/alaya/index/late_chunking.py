@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import Any
 
 import numpy as np
@@ -62,17 +63,18 @@ def pool_token_spans(
     search_from = 0
 
     for chunk in chunks:
-        raw_text = strip_context_prefix(chunk.text).strip()
-        needle = raw_text[:64]
-        start_char = full_text.find(needle, search_from) if needle else -1
-        if start_char == -1 and needle:
-            start_char = full_text.find(needle)
+        # Chunkers drop "## " markers and rejoin lines/paragraphs/words, so match the
+        # chunk's words with any whitespace between them, not the text verbatim (#281).
+        # shortcut: a tiny chunk could first match inside frontmatter; fine unless chunks shrink to a word.
+        words = strip_context_prefix(chunk.text).split()
+        pattern = re.compile(r"\s*".join(map(re.escape, words))) if words else None
+        match = pattern and (pattern.search(full_text, search_from) or pattern.search(full_text))
 
-        if start_char == -1:
+        if not match:
             vec = doc_mean.copy()
         else:
+            start_char, end_char = match.span()
             search_from = start_char + 1
-            end_char = start_char + len(raw_text)
             token_indices = [
                 i
                 for i, (tok_start, tok_end) in enumerate(offsets)
