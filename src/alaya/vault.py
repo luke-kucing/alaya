@@ -56,6 +56,30 @@ def extract_wikilinks(content: str, *, strip_folder: bool = False) -> list[str]:
     return targets
 
 
+def _wikilink_path(target: str) -> str:
+    return target.split("|", 1)[0].split("#", 1)[0].strip().strip("/")
+
+
+def wikilink_stem(target: str) -> str:
+    """Lowercased filename stem of a wikilink target: ``sub/Plan#H|a`` -> ``plan``."""
+    return _wikilink_path(target).rsplit("/", 1)[-1].strip().lower()
+
+
+def pick_wikilink_path(target: str, candidates: list[str]) -> str | None:
+    """Obsidian resolution of *target* among same-stem *candidates* (rel paths, shortest first).
+
+    A folder-qualified target prefers a path-suffix match (case-insensitive);
+    otherwise, as Obsidian does, the shortest path wins.
+    """
+    want = _wikilink_path(target).lower()
+    if "/" in want:
+        for rel in candidates:
+            low = rel[:-3].lower()
+            if low == want or low.endswith("/" + want):
+                return rel
+    return candidates[0] if candidates else None
+
+
 def wikilink_prefix_pattern(key: str) -> re.Pattern[str]:
     """Match the ``[[<key>`` prefix of exact, aliased, and heading wikilinks."""
     return re.compile(r"\[\[" + re.escape(key) + r"(?=[|#\]])")

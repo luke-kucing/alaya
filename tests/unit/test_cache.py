@@ -100,6 +100,17 @@ class TestInlinks:
         cache.invalidate("orphan.md")
         assert cache.get_inlinks("orphan.md") == []
 
+    def test_inlinks_resolve_folder_and_case(self, tmp_path: Path) -> None:
+        """Issue #296: inlinks follow resolution, not bare stem equality."""
+        for rel, body in {"projects/Plan.md": "", "areas/deep/x/Plan.md": "",
+                          "a.md": "[[areas/deep/x/Plan]]", "b.md": "[[plan#H|x]]"}.items():
+            (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / rel).write_text(body)
+        c = VaultMetadataCache(tmp_path)
+        assert c.get_inlinks("areas/deep/x/Plan.md") == ["a.md"]
+        assert c.get_inlinks("projects/Plan.md") == ["b.md"]
+        assert c.get_outlinks("a.md") == {"areas/deep/x/Plan"}
+
 
 class TestAllTags:
     def test_returns_tag_counts(self, cache: VaultMetadataCache) -> None:

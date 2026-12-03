@@ -11,7 +11,13 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from alaya.vault import _SKIP_DIRS, extract_wikilinks, parse_frontmatter
+from alaya.vault import (
+    _SKIP_DIRS,
+    extract_wikilinks,
+    parse_frontmatter,
+    pick_wikilink_path,
+    wikilink_stem,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -22,9 +28,10 @@ class CachedNote:
     title: str
     date: str
     tags: list[str]
-    outlinks: set[str]
+    outlinks: set[str]  # folder-stripped stems (graph tools key on these)
     stem: str
     mtime: float
+    links: set[str]  # raw targets, folder kept, resolved at query time
 
 
 class VaultMetadataCache:
@@ -152,20 +159,24 @@ class VaultMetadataCache:
         return next(iter(self.stem_candidates(stem)), None)
 
     def get_outlinks(self, relative_path: str) -> set[str]:
-        """Return the set of wikilink targets (raw text) for a note."""
+        """Return the raw wikilink targets (folder kept, no #heading/|alias) of a note."""
         self._ensure_warm()
         with self._lock:
             entry = self._notes.get(relative_path)
-            return set(entry.outlinks) if entry else set()
+            return set(entry.links) if entry else set()
 
     def get_inlinks(self, relative_path: str) -> list[str]:
-        """Return paths of notes that link TO relative_path (by stem)."""
+        """Return paths of notes with a wikilink that resolves to relative_path."""
         self._ensure_warm()
-        target_stem = Path(relative_path).stem
+        stem = Path(relative_path).stem.lower()
         with self._lock:
+            rels = list(self._stem_index.get(stem, []))
             return [
                 n.path for n in self._notes.values()
-                if n.path != relative_path and target_stem in n.outlinks
+                if n.path != relative_path and any(
+                    wikilink_stem(link) == stem and pick_wikilink_path(link, rels) == relative_path
+                    for link in n.links
+                )
             ]
 
     def all_tags(self) -> dict[str, int]:
@@ -204,6 +215,7 @@ class VaultMetadataCache:
         date = meta.get("date", "")
         tags = _extract_tags(meta, content)
         outlinks = set(extract_wikilinks(content, strip_folder=True))
+        links = set(extract_wikilinks(content))
 
         return CachedNote(
             path=rel,
@@ -213,6 +225,7 @@ class VaultMetadataCache:
             outlinks=outlinks,
             stem=md_file.stem,
             mtime=mtime,
+            links=links,
         )
 
 
