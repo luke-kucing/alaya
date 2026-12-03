@@ -15,6 +15,7 @@ from alaya.vault import _SKIP_DIRS, _yaml_quote, slugify
 
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _MAX_REDIRECTS = 5
+_MAX_FETCH_BYTES = 20 * 1024 * 1024
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
@@ -26,15 +27,18 @@ _BLOCKED_HOSTNAMES = frozenset({
 })
 
 
-def _validate_url(url: str) -> None:
+def _validate_url(url: str) -> str:
     """Reject non-HTTP schemes and private/loopback/link-local IP destinations.
 
-    Called before making a request and again after redirect resolution so that
-    open redirects to internal addresses are also caught. Also blocks known
-    internal hostnames (localhost, cloud metadata endpoints).
+    Called before every request and redirect hop. Also blocks known internal
+    hostnames (localhost, cloud metadata endpoints).
 
-    Raises ValueError for any disallowed URL.
+    Returns the checked IP address the request must be pinned to, so a second
+    DNS lookup at connect time cannot rebind the hostname to an internal IP.
+    Raises ValueError for any disallowed or unresolvable URL.
     """
+    import socket
+
     parsed = urlparse(url)
     scheme = parsed.scheme.lower()
     if scheme not in _ALLOWED_SCHEMES:
@@ -49,23 +53,21 @@ def _validate_url(url: str) -> None:
         raise ValueError(f"Blocked internal hostname: {hostname}")
 
     # Block non-global IP addresses (loopback, RFC1918, link-local, CGNAT/Tailscale 100.64.0.0/10, etc.)
-    import socket
     try:
-        addr = ipaddress.ip_address(hostname)
+        addrs = [ipaddress.ip_address(hostname)]
     except ValueError:
         # hostname is a DNS name — resolve it and check every returned IP
         try:
             resolved = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
-            for _family, _, _, _, sockaddr in resolved:
-                addr = ipaddress.ip_address(sockaddr[0])
-                if not addr.is_global:
-                    raise ValueError(f"Blocked private/internal IP address: {hostname} resolves to {addr}")
-        except socket.gaierror:
-            pass  # DNS resolution failed — let httpx handle the error
-        return
+        except socket.gaierror as exc:
+            raise ValueError(f"Could not resolve hostname {hostname}: {exc}") from exc
+        addrs = [ipaddress.ip_address(sockaddr[0]) for _f, _t, _p, _c, sockaddr in resolved]
+    for addr in addrs:
+        if not addr.is_global:
+            raise ValueError(f"Blocked private/internal IP address: {hostname} resolves to {addr}")
+    return str(addrs[0])
 
-    if not addr.is_global:
-        raise ValueError(f"Blocked private/internal IP address: {hostname}")
+
 # Minimum extracted characters before a PDF is considered scanned.
 # 250 chars is conservative (~2 short sentences) and avoids false-positives
 # on sparse-but-valid PDFs like slide decks or cover pages.
@@ -86,7 +88,9 @@ def _fetch_url(url: str, _retries: int = 3, _backoff: float = 1.0) -> tuple[str,
 
     Validates the URL *before* every request and every redirect hop
     (``follow_redirects=False``, up to 5 hops) so open redirects to private or
-    link-local addresses are blocked before any packet is sent.
+    link-local addresses are blocked before any packet is sent. Each hop connects
+    to the IP that validation approved (DNS-rebinding safe), and the body is
+    streamed and capped at ``_MAX_FETCH_BYTES``.
     Retries up to _retries times with exponential backoff on transient errors
     (network failures and 5xx / 429 responses). 4xx client errors are not
     retried — they indicate a deterministic failure.
@@ -94,36 +98,48 @@ def _fetch_url(url: str, _retries: int = 3, _backoff: float = 1.0) -> tuple[str,
     import time
     import httpx
 
-    _validate_url(url)
-
     last_exc: Exception | None = None
     for attempt in range(_retries):
         try:
-            current_url = url
-            response = None
+            current = httpx.URL(url)
             for hop in range(_MAX_REDIRECTS + 1):
-                _validate_url(current_url)
-                response = httpx.get(current_url, timeout=30, follow_redirects=False)
-                if response.status_code in _REDIRECT_STATUSES:
+                ip = _validate_url(str(current))
+                # Connect to the IP just checked (Host header and TLS SNI keep the real name).
+                # Fresh client per hop: the connection pool is keyed by IP and ignores SNI.
+                with httpx.Client(timeout=30) as client, client.stream(
+                    "GET",
+                    current.copy_with(host=ip),
+                    headers={"Host": current.netloc.decode("ascii")},
+                    extensions={"sni_hostname": current.raw_host.decode("ascii")},
+                    follow_redirects=False,
+                ) as response:
                     location = response.headers.get("location")
-                    if not location:
+                    if response.status_code in _REDIRECT_STATUSES and location:
+                        if hop == _MAX_REDIRECTS:
+                            raise ValueError(f"Too many redirects fetching {url}")
+                        # Resolve against the hostname URL, not the pinned IP URL
+                        current = current.join(location)
+                        continue
+                    # Defensive final URL check for mocked/custom transports
+                    _validate_url(str(response.url))
+                    if response.status_code in {429, 500, 502, 503, 504} and attempt < _retries - 1:
                         break
-                    if hop == _MAX_REDIRECTS:
-                        raise ValueError(f"Too many redirects fetching {url}")
-                    current_url = str(httpx.URL(current_url).join(location))
-                    continue
-                break
-
-            assert response is not None
-            # Defensive final URL check for mocked/custom transports
-            _validate_url(str(response.url))
-            if response.status_code in {429, 500, 502, 503, 504} and attempt < _retries - 1:
-                time.sleep(_backoff * (2 ** attempt))
-                continue
-            response.raise_for_status()
-            # naive title extraction — trafilatura does the real work
-            title = url.split("/")[-1] or url
-            return title, response.text
+                    response.raise_for_status()
+                    declared = response.headers.get("content-length", "")
+                    if declared.isdigit() and int(declared) > _MAX_FETCH_BYTES:
+                        raise ValueError(
+                            f"Response from {url} is {declared} bytes, over the {_MAX_FETCH_BYTES} byte limit"
+                        )
+                    body = bytearray()
+                    for chunk in response.iter_bytes():
+                        body += chunk
+                        if len(body) > _MAX_FETCH_BYTES:
+                            raise ValueError(f"Response from {url} exceeds the {_MAX_FETCH_BYTES} byte limit")
+                    # naive title extraction — trafilatura does the real work
+                    title = url.split("/")[-1] or url
+                    # Same decoding as response.text
+                    return title, body.decode(response.encoding or "utf-8", errors="replace")
+            time.sleep(_backoff * (2 ** attempt))  # retryable status (429/5xx)
         except httpx.TransportError as exc:
             last_exc = exc
             if attempt < _retries - 1:

@@ -1,7 +1,10 @@
 """Unit tests for the ingest tool — HTTP and file I/O are mocked."""
+import socket
+from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
+import httpx
 import pytest
 
 from alaya.tools.ingest import (
@@ -146,78 +149,134 @@ class TestIngestTags:
         assert call_kwargs is not None
 
 
+PUBLIC_IP = "93.184.216.34"
+
+
+@contextmanager
+def _fake_net(handler, dns: dict | None = None):
+    """Route httpx.Client through a MockTransport and fake DNS (no real network).
+
+    ``dns`` maps hostname -> IP, a list of IPs returned in turn, or None for a
+    lookup failure. Unlisted hostnames resolve to PUBLIC_IP.
+    """
+    dns = dns or {}
+    real_client = httpx.Client
+
+    def fake_getaddrinfo(host, *args, **kwargs):
+        ip = dns.get(host, PUBLIC_IP)
+        if isinstance(ip, list):
+            ip = ip.pop(0)
+        if ip is None:
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
+
+    with patch("socket.getaddrinfo", side_effect=fake_getaddrinfo) as gai, \
+         patch("httpx.Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)):
+        yield gai
+
+
 class TestFetchUrlRetry:
     """Tests for retry logic in _fetch_url."""
 
     def test_success_on_first_attempt_returns_result(self) -> None:
-        import httpx
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = "<html>content</html>"
-        mock_response.url = httpx.URL("https://example.com/page")
-        with patch("httpx.get", return_value=mock_response):
+        with _fake_net(lambda req: httpx.Response(200, text="<html>content</html>")):
             title, html = _fetch_url("https://example.com/page", _retries=3, _backoff=0)
         assert html == "<html>content</html>"
 
+    def test_body_decoded_with_response_charset(self) -> None:
+        def handler(req):
+            return httpx.Response(
+                200, content="café".encode("latin-1"),
+                headers={"content-type": "text/html; charset=iso-8859-1"},
+            )
+        with _fake_net(handler):
+            _, html = _fetch_url("https://example.com/page", _retries=1, _backoff=0)
+        assert html == "café"
+
     def test_retries_on_transport_error_then_succeeds(self) -> None:
-        import httpx
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = "<html>content</html>"
-        mock_response.url = httpx.URL("https://example.com/page")
-        with patch("httpx.get", side_effect=[
-            httpx.TransportError("connection reset"),
-            mock_response,
-        ]), patch("time.sleep"):
+        results = [httpx.TransportError("connection reset"), httpx.Response(200, text="<html>content</html>")]
+
+        def handler(req):
+            r = results.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+        with _fake_net(handler), patch("time.sleep"):
             title, html = _fetch_url("https://example.com/page", _retries=3, _backoff=0)
         assert html == "<html>content</html>"
 
     def test_raises_after_all_retries_exhausted(self) -> None:
-        import httpx
-        with patch("httpx.get", side_effect=httpx.TransportError("timeout")), \
-             patch("time.sleep"):
+        def handler(req):
+            raise httpx.TransportError("timeout")
+        with _fake_net(handler), patch("time.sleep"):
             with pytest.raises(httpx.TransportError):
                 _fetch_url("https://example.com/page", _retries=3, _backoff=0)
 
     def test_retries_on_503(self) -> None:
-        import httpx
-        fail_response = MagicMock()
-        fail_response.status_code = 503
-        fail_response.url = httpx.URL("https://example.com/page")
-
-        ok_response = MagicMock()
-        ok_response.status_code = 200
-        ok_response.text = "content"
-        ok_response.url = httpx.URL("https://example.com/page")
-
-        with patch("httpx.get", side_effect=[fail_response, ok_response]), \
-             patch("time.sleep"):
+        results = [httpx.Response(503), httpx.Response(200, text="content")]
+        with _fake_net(lambda req: results.pop(0)), patch("time.sleep"):
             _, html = _fetch_url("https://example.com/page", _retries=3, _backoff=0)
         assert html == "content"
 
     def test_does_not_retry_on_404(self) -> None:
-        import httpx
-        error_response = MagicMock()
-        error_response.status_code = 404
-        error_response.url = httpx.URL("https://example.com/missing")
-        error_response.raise_for_status.side_effect = httpx.HTTPStatusError(
-            "404", request=MagicMock(), response=error_response
-        )
-        with patch("httpx.get", return_value=error_response) as mock_get:
+        calls = []
+
+        def handler(req):
+            calls.append(req)
+            return httpx.Response(404)
+        with _fake_net(handler):
             with pytest.raises(httpx.HTTPStatusError):
                 _fetch_url("https://example.com/missing", _retries=3, _backoff=0)
-        # should only have been called once — no retry on 4xx
-        assert mock_get.call_count == 1
+        # only one request — no retry on 4xx
+        assert len(calls) == 1
+
+
+class TestFetchUrlSizeCap:
+    def test_body_over_cap_raises(self) -> None:
+        # Chunked body (no Content-Length) so the streaming byte counter is what trips
+        def handler(req):
+            return httpx.Response(200, content=iter([b"x" * 6, b"x" * 6]))
+        with _fake_net(handler), patch("alaya.tools.ingest._MAX_FETCH_BYTES", 10):
+            with pytest.raises(ValueError, match="exceeds the 10 byte limit"):
+                _fetch_url("https://example.com/huge", _retries=1, _backoff=0)
+
+    def test_content_length_over_cap_rejected_before_body_read(self) -> None:
+        class UnreadableStream(httpx.SyncByteStream):
+            def __iter__(self):
+                raise AssertionError("body must not be read")
+
+        def handler(req):
+            return httpx.Response(200, headers={"content-length": "11"}, stream=UnreadableStream())
+        with _fake_net(handler), patch("alaya.tools.ingest._MAX_FETCH_BYTES", 10):
+            with pytest.raises(ValueError, match="over the 10 byte limit"):
+                _fetch_url("https://example.com/huge", _retries=1, _backoff=0)
 
 
 class TestValidateUrl:
     """Tests for SSRF protection in _validate_url."""
 
     def test_https_public_allowed(self) -> None:
-        _validate_url("https://example.com/article")  # must not raise
+        with _fake_net(lambda req: httpx.Response(200)):
+            assert _validate_url("https://example.com/article") == PUBLIC_IP
 
     def test_http_public_allowed(self) -> None:
-        _validate_url("http://example.com/article")  # must not raise
+        with _fake_net(lambda req: httpx.Response(200)):
+            assert _validate_url("http://example.com/article") == PUBLIC_IP
+
+    def test_ip_literal_returned_as_is(self) -> None:
+        assert _validate_url("http://[2606:4700:4700::1111]:8080/x") == "2606:4700:4700::1111"
+
+    def test_dns_failure_raises(self) -> None:
+        with _fake_net(lambda req: httpx.Response(200), dns={"nope.example": None}):
+            with pytest.raises(ValueError, match="Could not resolve hostname nope.example"):
+                _validate_url("https://nope.example/")
+
+    def test_any_private_resolved_ip_blocks(self) -> None:
+        def gai(host, *a, **k):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0)) for ip in (PUBLIC_IP, "10.0.0.5")]
+        with patch("socket.getaddrinfo", side_effect=gai):
+            with pytest.raises(ValueError, match="resolves to 10.0.0.5"):
+                _validate_url("https://example.com/")
 
     def test_file_scheme_blocked(self) -> None:
         with pytest.raises(ValueError, match="Blocked URL scheme"):
@@ -261,24 +320,73 @@ class TestValidateUrl:
 
 
 class TestFetchUrlSsrf:
-    """_fetch_url must reject SSRF attempts at the pre-request and post-redirect stage."""
+    """_fetch_url must reject SSRF attempts before the request and at every redirect hop."""
 
     def test_blocks_ssrf_url_before_request(self) -> None:
         with pytest.raises(ValueError, match="Blocked"):
             _fetch_url("http://169.254.169.254/latest/meta-data/")
 
-    def test_blocks_redirect_to_internal_ip(self) -> None:
-        """A redirect from a public URL to an internal IP must be caught post-redirect."""
-        import httpx
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = "secret metadata"
-        # simulate redirect: response.url points to the internal address
-        mock_response.url = httpx.URL("http://169.254.169.254/latest/meta-data/")
+    @pytest.mark.parametrize("location,dns", [
+        ("http://169.254.169.254/latest/meta-data/", {}),
+        ("http://rebind.example/admin", {"rebind.example": "127.0.0.1"}),
+        ("http://tailnet.example/", {"tailnet.example": "100.64.0.1"}),
+    ])
+    def test_blocks_redirect_to_internal_target(self, location: str, dns: dict) -> None:
+        calls = []
 
-        with patch("httpx.get", return_value=mock_response):
-            with pytest.raises(ValueError, match="Blocked"):
-                _fetch_url("https://example.com/redirect-me")
+        def handler(req):
+            calls.append(req)
+            return httpx.Response(302, headers={"location": location})
+        with _fake_net(handler, dns=dns):
+            with pytest.raises(ValueError, match="Blocked private/internal IP"):
+                _fetch_url("https://example.com/redirect-me", _retries=1, _backoff=0)
+        # the first hop went out; the internal target was never requested
+        assert len(calls) == 1
+
+    def test_request_pinned_to_validated_ip(self) -> None:
+        """A rebinding DNS answer after validation cannot change the connect target."""
+        seen = []
+
+        def handler(req):
+            seen.append(req)
+            if req.url.path == "/start":
+                return httpx.Response(302, headers={"location": "/next"})
+            return httpx.Response(200, text="ok")
+        # Any lookup beyond one per hop would get loopback
+        dns = {"example.com": [PUBLIC_IP, "1.1.1.1", "127.0.0.1", "127.0.0.1"]}
+        with _fake_net(handler, dns=dns) as gai:
+            _, body = _fetch_url("https://example.com:8443/start", _retries=1, _backoff=0)
+        assert body == "ok"
+        assert gai.call_count == 2
+        assert [str(r.url) for r in seen] == [
+            f"https://{PUBLIC_IP}:8443/start",
+            "https://1.1.1.1:8443/next",  # Location resolved against the hostname URL
+        ]
+        for r in seen:
+            assert r.headers["host"] == "example.com:8443"
+            assert r.extensions["sni_hostname"] == "example.com"
+
+    def test_ipv6_pinned_url_is_bracketed(self) -> None:
+        seen = []
+
+        def handler(req):
+            seen.append(req)
+            return httpx.Response(200, text="ok")
+
+        def gai(host, *a, **k):
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::6810:84e5", 0, 0, 0))]
+        with _fake_net(handler), patch("socket.getaddrinfo", side_effect=gai):
+            _fetch_url("http://example.com/a?b=1", _retries=1, _backoff=0)
+            _fetch_url("http://[2606:4700:4700::1111]:8080/x", _retries=1, _backoff=0)
+        assert str(seen[0].url) == "http://[2606:4700::6810:84e5]/a?b=1"
+        assert seen[0].headers["host"] == "example.com"
+        assert str(seen[1].url) == "http://[2606:4700:4700::1111]:8080/x"
+        assert seen[1].headers["host"] == "[2606:4700:4700::1111]:8080"
+
+    def test_dns_failure_raises(self) -> None:
+        with _fake_net(lambda req: httpx.Response(200), dns={"nope.example": None}):
+            with pytest.raises(ValueError, match="Could not resolve"):
+                _fetch_url("https://nope.example/", _retries=1, _backoff=0)
 
 
 class TestIngestPathTraversal:
