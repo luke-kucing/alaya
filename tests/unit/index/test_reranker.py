@@ -86,6 +86,29 @@ class TestRemoteReranker:
         assert 1.0 / (1.0 + np.exp(-scores[0])) == pytest.approx(0.2, abs=1e-5)
 
 
+    @staticmethod
+    def _resp(scores):
+        fake = MagicMock()
+        fake.json.return_value = {"results": [{"index": i, "relevance_score": v} for i, v in enumerate(scores)]}
+        return fake
+
+    def test_raw_logits_keep_their_order(self) -> None:
+        # [1.5, 0.9] are logits; converting 0.9 alone would put it above 1.5 (#283)
+        with patch("httpx.post", return_value=self._resp([1.5, 0.9, -2.0])):
+            scores = RemoteReranker("http://x/v1", "m").score("q", ["a", "b", "c"])
+        assert scores == [1.5, 0.9, -2.0]
+
+    def test_probabilities_with_exact_zero_and_one_stay_finite(self) -> None:
+        with patch("httpx.post", return_value=self._resp([1.0, 0.5, 0.0])):
+            scores = RemoteReranker("http://x/v1", "m").score("q", ["a", "b", "c"])
+        assert all(np.isfinite(scores)) and scores[0] > scores[1] > scores[2]
+
+    def test_predict_mixed_queries_decides_over_all_pairs(self) -> None:
+        with patch("httpx.post", side_effect=[self._resp([1.5]), self._resp([0.9])]):
+            scores = RemoteReranker("http://x/v1", "m").predict([["q1", "a"], ["q2", "b"]])
+        assert scores == [1.5, 0.9]
+
+
 class TestGetRerankerFactory:
     def teardown_method(self) -> None:
         reset_reranker()

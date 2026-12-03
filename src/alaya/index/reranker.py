@@ -373,9 +373,7 @@ class RemoteReranker:
         self.api_key = api_key
         self.timeout = timeout
 
-    def score(self, query: str, documents: list[str]) -> list[float]:
-        if not documents:
-            return []
+    def _raw_scores(self, query: str, documents: list[str]) -> list[float]:
         import httpx
 
         headers = {"Content-Type": "application/json"}
@@ -396,12 +394,25 @@ class RemoteReranker:
             idx = int(item["index"])
             val = float(item.get("relevance_score", item.get("score", 0.0)))
             if 0 <= idx < len(documents):
-                # Remote APIs often return probabilities in (0, 1); convert to logit space
-                # when strictly inside (0, 1) so sigmoid(logit) recovers the API score.
-                if 0.0 < val < 1.0:
-                    val = float(np.log(val / (1.0 - val)))
                 scores[idx] = val
         return scores
+
+    @staticmethod
+    def _to_logits(scores: list[float]) -> list[float]:
+        """Map API probabilities to logits so sigmoid(logit) recovers them.
+
+        Decided for the whole batch: converting only some scores would reorder
+        raw logits (e.g. [1.5, 0.9] -> [1.5, 2.2]) (#283).
+        """
+        if not scores or not all(0.0 <= v <= 1.0 for v in scores):
+            return scores
+        p = np.clip(np.asarray(scores, dtype=np.float64), 1e-6, 1 - 1e-6)
+        return np.log(p / (1.0 - p)).tolist()
+
+    def score(self, query: str, documents: list[str]) -> list[float]:
+        if not documents:
+            return []
+        return self._to_logits(self._raw_scores(query, documents))
 
     def predict(self, pairs: list[list[str]]) -> list[float]:
         if not pairs:
@@ -409,7 +420,7 @@ class RemoteReranker:
         first_q = pairs[0][0]
         if all(q == first_q for q, _ in pairs):
             return self.score(first_q, [d for _, d in pairs])
-        return [self.score(q, [d])[0] for q, d in pairs]
+        return self._to_logits([self._raw_scores(q, [d])[0] for q, d in pairs])
 
 
 class SentenceTransformersReranker:
