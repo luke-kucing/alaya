@@ -29,7 +29,6 @@ dependencies = [
     { name = "fastmcp" },
     { name = "httpx" },
     { name = "lancedb" },
-    { name = "pymupdf4llm" },
     { name = "pyyaml" },
     { name = "trafilatura" },
     { name = "watchdog" },
@@ -39,6 +38,9 @@ dependencies = [
 late-chunking = [
     { name = "torch" },
     { name = "transformers" },
+]
+pdf = [
+    { name = "pymupdf4llm" },
 ]
 rerank = [
     { name = "sentence-transformers" },
@@ -61,7 +63,7 @@ requires-dist = [
     { name = "fastmcp", specifier = ">=4,<5" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "lancedb", specifier = ">=0.29" },
-    { name = "pymupdf4llm", specifier = ">=0.0.17" },
+    { name = "pymupdf4llm", marker = "extra == 'pdf'", specifier = ">=0.0.17" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "sentence-transformers", marker = "extra == 'rerank'", specifier = ">=3.0" },
     { name = "tiktoken", marker = "extra == 'tokenizer'", specifier = ">=0.8" },
@@ -70,7 +72,7 @@ requires-dist = [
     { name = "transformers", marker = "extra == 'late-chunking'", specifier = ">=4.40" },
     { name = "watchdog", specifier = ">=6.0" },
 ]
-provides-extras = ["rerank", "late-chunking", "tokenizer"]
+provides-extras = ["pdf", "rerank", "late-chunking", "tokenizer"]
 
 [package.metadata.requires-dev]
 dev = [

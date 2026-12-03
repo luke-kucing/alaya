@@ -235,8 +235,14 @@ def _extract_text_from_html(html: str, url: str = "") -> str:
 
 
 def _extract_pdf(path: str) -> str:
-    """Extract markdown from a PDF using pymupdf4llm."""
-    import pymupdf4llm
+    """Extract markdown from a PDF using pymupdf4llm (optional ``pdf`` extra)."""
+    try:
+        import pymupdf4llm
+    except ImportError:
+        raise ValueError(
+            "PDF ingest needs the optional 'pdf' extra: install alaya-mcp[pdf] "
+            "(e.g. `uv sync --extra pdf`). It pulls in PyMuPDF, which is AGPL-3.0 licensed."
+        ) from None
     return pymupdf4llm.to_markdown(path)
 
 
