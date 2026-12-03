@@ -154,17 +154,25 @@ class TestSecurityAndCompatibilityInvariants:
         assert offenders == [], f"Use backend.config.resolve_data_dir instead of hardcoded '.zk': {offenders}"
 
     def test_irreversible_mcp_tools_expose_confirm_token(self, tmp_path: Path) -> None:
+        """Every registered tool is classified: guarded by confirm_token, or explicitly safe.
+
+        A new tool fails here until someone decides which set it belongs in (#266).
+        """
+        import importlib
+        import pkgutil
+
+        import alaya.tools as tools_pkg
         from alaya.backend.config import get_backend
-        from alaya.tools import edit, external, inbox, read, structure
 
         (tmp_path / ".obsidian").mkdir()
         mcp = FastMCP(name="alaya-invariants")
         backend = get_backend(tmp_path)
-        structure._register(mcp, tmp_path, backend=backend)
-        edit._register(mcp, tmp_path, backend=backend)
-        inbox._register(mcp, tmp_path)
-        read._register(mcp, tmp_path, backend=backend)
-        external._register(mcp, tmp_path, backend=backend)
+        for info in pkgutil.iter_modules(tools_pkg.__path__):
+            register = getattr(importlib.import_module(f"alaya.tools.{info.name}"), "_register", None)
+            if register is None:
+                continue
+            params = inspect.signature(register).parameters
+            register(mcp, tmp_path, **{k: v for k, v in {"backend": backend, "cache": None}.items() if k in params})
 
         tools = {t.name: t.fn for t in asyncio.run(mcp.list_tools())}
         required = {
@@ -176,11 +184,21 @@ class TestSecurityAndCompatibilityInvariants:
             "reindex_vault",
             "push_external",
         }
-        missing: list[str] = []
-        for name in sorted(required):
-            fn = tools.get(name)
-            if fn is None or "confirm_token" not in inspect.signature(fn).parameters:
-                missing.append(name)
+        # Additive, read-only, or reversible by another tool call (e.g. a frontmatter field).
+        safe = {
+            "append_to_note", "append_todo", "batch_ingest", "capture_to_inbox", "claim_task",
+            "complete_todo", "create_note", "create_task", "enrich_chunk_context", "extract_section",
+            "find_references", "get_backlinks", "get_inbox", "get_links", "get_note", "get_tags",
+            "get_todos", "graph_add_relations", "graph_query", "ingest", "list_notes",
+            "memory_checkpoint", "memory_commit_consolidation", "memory_consolidation_queue",
+            "memory_dream", "memory_recall", "memory_resume", "memory_stale", "memory_supersede",
+            "pull_external", "ready_tasks", "release_task", "renew_task", "search_notes",
+            "smart_capture", "store_propositions", "store_summary", "update_tags", "vault_graph",
+            "vault_stats",
+        }
+        unclassified = sorted(set(tools) - required - safe)
+        assert unclassified == [], f"Classify new MCP tools as confirm-guarded or safe: {unclassified}"
+        missing = sorted(n for n in required if n not in tools or "confirm_token" not in inspect.signature(tools[n]).parameters)
         assert missing == [], f"Irreversible MCP tools missing confirm_token guard: {missing}"
 
 
@@ -205,3 +223,16 @@ def test_functions_do_not_reimport_module_level_names() -> None:
                     for name in _imported_names(node) & top:
                         offenders.append(f"{path.relative_to(_SRC_ROOT)}:{node.lineno} {fn.name} re-imports {name}")
     assert offenders == [], offenders
+
+
+def test_nosemgrep_reasons_do_not_cite_line_numbers() -> None:
+    """Line numbers drift; name the validating call instead (#266)."""
+    import re
+
+    offenders = [
+        f"{path.relative_to(_SRC_ROOT)}:{i}"
+        for path in sorted(_SRC_ROOT.rglob("*.py"))
+        for i, line in enumerate(path.read_text().splitlines(), start=1)
+        if "nosemgrep" in line and re.search(r"\bline \d+", line)
+    ]
+    assert offenders == [], f"nosemgrep reason cites a line number: {offenders}"
