@@ -47,7 +47,19 @@ def _validate_directory(directory: str, vault: Path) -> Path:
         raise ValueError(f"Directory '{directory}' {str(exc).split(repr(directory), 1)[-1].strip()}") from exc
 
 
-_VALID_TAG_RE = re.compile(r"^[\w-]+$")
+_VALID_TAG_RE = re.compile(r"[\w-]+")  # use fullmatch: "$" would accept a trailing newline
+
+
+class InvalidTagError(ValueError):
+    pass
+
+
+def _check_tags(tags: list[str]) -> None:
+    for tag in tags:
+        if not isinstance(tag, str) or not _VALID_TAG_RE.fullmatch(tag):
+            raise InvalidTagError(
+                f"Invalid tag {tag!r}: tags may only contain letters, digits, underscores, and hyphens"
+            )
 
 
 def _load_template(vault: Path, name: str) -> str | None:
@@ -137,9 +149,7 @@ def create_note(
     if not slug.strip("-"):
         raise ValueError("Title must contain at least one alphanumeric character")
 
-    for tag in tags:
-        if not _VALID_TAG_RE.match(tag):
-            raise ValueError(f"Invalid tag {tag!r}: tags may only contain letters, digits, underscores, and hyphens")
+    _check_tags(tags)
 
     target_dir = _validate_directory(directory, vault)
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -213,6 +223,10 @@ def update_tags(relative_path: str, add: list[str], remove: list[str], vault: Pa
     that frontmatter list in-place so readers see the change. Otherwise edits
     (or creates) the inline ``#tag`` line immediately after frontmatter.
     """
+    _check_tags(add)  # a newline in a tag would inject body text (#262)
+    for tag in remove:
+        if not isinstance(tag, str) or not re.fullmatch(r"[^\s#]+", tag):
+            raise InvalidTagError(f"Invalid tag {tag!r}")
     path = resolve_note_path(relative_path, vault)
 
     with get_path_lock(path):
@@ -348,6 +362,8 @@ def _register(mcp: FastMCP, vault: Path) -> None:
         try:
             update_tags(path, add, remove, vault)
             return f"Tags updated on `{path}`."
+        except InvalidTagError as e:
+            return error(INVALID_ARGUMENT, str(e))
         except FileNotFoundError as e:
             return error(NOT_FOUND, str(e))
         except ValueError as e:
