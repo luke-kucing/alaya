@@ -103,6 +103,21 @@ class TestGuard:
         token = issue_token("delete_note", args)
         assert guard("delete_note", args, token, lambda: "unused") is None
 
+    def test_token_works_only_once(self) -> None:
+        # #261: a retried push_external / clear_inbox_item must not run twice
+        args = {"path": "a"}
+        token = issue_token("delete_note", args)
+        assert guard("delete_note", args, token, lambda: "unused") is None
+        with pytest.raises(ConfirmError, match="already used"):
+            guard("delete_note", args, token, lambda: "unused")
+
+    def test_fresh_proposal_for_same_args_gets_a_new_token(self) -> None:
+        args = {"path": "a"}
+        first, second = issue_token("delete_note", args), issue_token("delete_note", args)
+        assert first != second
+        verify_token("delete_note", args, first)
+        verify_token("delete_note", args, second)
+
     def test_off_mode_never_gates(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("ALAYA_CONFIRM_MODE", "off")
         assert guard("delete_note", {"path": "a"}, "", lambda: "unused") is None
