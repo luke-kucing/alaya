@@ -50,7 +50,8 @@ MODELS: dict[str, EmbeddingModelConfig] = {
         dimensions=1024,
         search_prefix="Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ",
         document_prefix="",
-        supports_late_chunking=True,
+        # Off: fastembed last-token-pools Qwen3 queries, late chunking mean-pools spans (#281).
+        supports_late_chunking=False,
     ),
     "qwen3-0.6b-q": EmbeddingModelConfig(
         key="qwen3-0.6b-q",
@@ -59,7 +60,7 @@ MODELS: dict[str, EmbeddingModelConfig] = {
         dimensions=1024,
         search_prefix="Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ",
         document_prefix="",
-        supports_late_chunking=True,
+        supports_late_chunking=False,  # see qwen3-0.6b
     ),
     "arctic-m-long": EmbeddingModelConfig(
         key="arctic-m-long",

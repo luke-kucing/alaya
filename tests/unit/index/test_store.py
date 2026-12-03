@@ -380,7 +380,7 @@ class TestIndexFormat:
 
     def test_new_index_needs_no_reindex(self, tmp_path: Path) -> None:
         db = self._populated(tmp_path)  # created by this version, marker written
-        assert (db / "index_format").read_text() == "2"
+        assert (db / "index_format").read_text() == "3"
         store = VaultStore(db)
         store._get_table()
         assert store.take_needs_reindex() is False

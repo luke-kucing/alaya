@@ -24,7 +24,8 @@ _STORE_ERRORS = (OSError, ValueError, pa.ArrowInvalid)
 
 # Bump to force existing indexes through one full reindex on next start.
 # 2: chunks carry note_type (#178, #189).
-_INDEX_FORMAT = 2
+# 3: late-chunked vectors were all the doc mean; Qwen3 late chunking off (#281).
+_INDEX_FORMAT = 3
 _FORMAT_MARKER = "index_format"
 
 
