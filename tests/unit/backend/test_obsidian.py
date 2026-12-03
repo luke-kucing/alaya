@@ -334,6 +334,10 @@ class TestFolderQualifiedResolution:
             "areas/deep/x/Plan.md": "---\ntitle: Same\n---\ndeep",
             "Note.md": "# Note",
             "linker.md": "see [[areas/deep/x/Plan#Sec|alias]] and [[note]]",
+            "deeplink.md": "[[areas/deep/x/Plan]]",
+            "lower.md": "[[plan]]",
+            "alias.md": "[[Plan#Heading|alias]]",
+            "multi.md": "[[Plan]] [[plan]] [[projects/Plan]] [[areas/deep/x/Plan]] [[missing]]",
         }.items():
             f = root / rel
             f.parent.mkdir(parents=True, exist_ok=True)
@@ -368,5 +372,25 @@ class TestFolderQualifiedResolution:
             get_note_by_title("Same", root, cache=cache)
 
     def test_backlinks_folder_qualified(self, dup) -> None:
+        """Issue #296: a link counts as a backlink only of the file it resolves to."""
         be, _, _ = dup
-        assert "linker.md" in [e.path for e in be.get_backlinks("areas/deep/x/Plan.md")]
+        assert {e.path for e in be.get_backlinks("areas/deep/x/Plan.md")} == {
+            "linker.md", "deeplink.md", "multi.md"}
+        shallow = {"lower.md", "alias.md", "multi.md"}
+        assert {e.path for e in be.get_backlinks("projects/Plan.md")} == shallow
+        assert {e.path for e in be.get_backlinks("./projects/Plan.md")} == shallow
+
+    def test_backlinks_follow_fallback_after_removal(self, dup) -> None:
+        be, root, cache = dup
+        (root / "projects/Plan.md").unlink()
+        if cache:
+            cache.remove("projects/Plan.md")
+        assert {e.path for e in be.get_backlinks("areas/deep/x/Plan.md")} == {
+            "linker.md", "deeplink.md", "lower.md", "alias.md", "multi.md"}
+
+    def test_outlinks_resolve(self, dup) -> None:
+        be, _, _ = dup
+        assert {(e.path, e.title) for e in be.get_outlinks("linker.md")} == {
+            ("areas/deep/x/Plan.md", "Same"), ("Note.md", "Note")}
+        multi = [e.path for e in be.get_outlinks("multi.md")]
+        assert sorted(multi) == ["areas/deep/x/Plan.md", "projects/Plan.md"]
