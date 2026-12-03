@@ -54,7 +54,17 @@ class QdrantLocalStore:
                 "Install it with: uv pip install qdrant-client"
             ) from e
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._client = QdrantClient(path=str(self.db_path))
+        try:
+            self._client = QdrantClient(path=str(self.db_path))
+        except RuntimeError as e:
+            if "already accessed" not in str(e):
+                raise
+            from alaya.index import health
+
+            msg = "Qdrant embedded store locked by another process; using keyword search"
+            logger.warning("%s (%s)", msg, self.db_path)
+            health.record_failure("qdrant", msg)
+            raise  # callers treat a raising store as "no index" and fall back to keyword search
         return self._client
 
     def _ensure_collection(self, dims: int) -> None:
@@ -144,7 +154,7 @@ class QdrantLocalStore:
         include_types: list[str] | None,
         exclude_types: list[str] | None,
     ) -> Any:
-        from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue, Range
+        from qdrant_client.models import DatetimeRange, FieldCondition, Filter, MatchAny, MatchValue
 
         must = []
         must_not = []
@@ -154,7 +164,7 @@ class QdrantLocalStore:
             for tag in tags:
                 must.append(FieldCondition(key="tags", match=MatchValue(value=tag)))
         if since:
-            must.append(FieldCondition(key="modified_date", range=Range(gte=since)))
+            must.append(FieldCondition(key="modified_date", range=DatetimeRange(gte=since)))
         if include_types:
             must.append(FieldCondition(key="note_type", match=MatchAny(any=include_types)))
         if exclude_types:
@@ -227,7 +237,19 @@ class QdrantLocalStore:
         return results[:limit]
 
     def vector_search(self, query_embedding: np.ndarray, limit: int = 10) -> list[dict]:
-        return self.hybrid_search("", query_embedding, limit=limit)
+        # Dense only: callers threshold on cosine (0.55, 0.85); fused RRF scores are ranks.
+        if self.count() == 0:
+            return []
+        resp = self._get_client().query_points(
+            collection_name=_COLLECTION,
+            query=query_embedding.tolist(),
+            using="dense",
+            limit=limit * 4,
+        )
+        from alaya.index.store import _dedup_by_path
+
+        raw = [{**(pt.payload or {}), "_relevance_score": float(pt.score)} for pt in resp.points]
+        return _dedup_by_path(raw, limit)
 
     def keyword_search(
         self,
