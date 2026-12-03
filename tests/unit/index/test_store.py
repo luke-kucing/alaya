@@ -358,6 +358,33 @@ class TestIndexFormat:
         done._get_table()
         assert done.take_needs_reindex() is False
 
+    def test_sparse_model_change_clears_postings_and_reindexes_once(self, tmp_path: Path, monkeypatch) -> None:
+        # #284: turning a sparse model on (or switching it) must not leave old/missing postings
+        db = self._populated(tmp_path)
+        monkeypatch.setenv("ALAYA_SPARSE_MODEL", "model-a")
+        store = VaultStore(db)
+        with patch.object(type(store.sparse_index), "clear") as clear:
+            store._get_table()
+        assert clear.called and store.take_needs_reindex() is True
+
+        store.mark_index_current()  # successful backfill records the model
+        same = VaultStore(db)
+        same._get_table()
+        assert same.take_needs_reindex() is False
+
+        monkeypatch.setenv("ALAYA_SPARSE_MODEL", "model-b")
+        switched = VaultStore(db)
+        switched._get_table()
+        assert switched.take_needs_reindex() is True
+
+        # off then back on to the recorded model still rebuilds: postings went stale while off
+        monkeypatch.setenv("ALAYA_SPARSE_MODEL", "off")
+        VaultStore(db)._get_table()
+        monkeypatch.setenv("ALAYA_SPARSE_MODEL", "model-b")
+        back = VaultStore(db)
+        back._get_table()
+        assert back.take_needs_reindex() is True
+
     def test_failed_reindex_leaves_marker_old(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 

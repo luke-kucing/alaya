@@ -175,6 +175,17 @@ class SparseIndex:
             conn.executemany("DELETE FROM sparse_postings WHERE chunk_id = ?", ids)
             conn.execute("DELETE FROM sparse_chunks WHERE path = ?", (path,))
 
+    def clear(self) -> None:
+        """Drop every posting, e.g. when the sparse model changes (#284)."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("DELETE FROM sparse_postings")
+                conn.execute("DELETE FROM sparse_chunks")
+                conn.commit()
+            finally:
+                conn.close()
+
     def delete_note(self, path: str) -> None:
         with self._lock:
             conn = self._connect()
