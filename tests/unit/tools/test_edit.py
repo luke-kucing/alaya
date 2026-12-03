@@ -3,7 +3,10 @@ from pathlib import Path
 
 import pytest
 
+from alaya.index.chunking import ChunkConfig, SectionChunker
 from alaya.tools.edit import replace_section, extract_section
+from alaya.tools.write import append_to_note
+from alaya.vault import heading_lines
 
 
 class TestReplaceSection:
@@ -121,3 +124,46 @@ class TestExtractSection:
                 new_directory="resources",
                 vault=vault,
             )
+
+
+class TestFencedHeadings:
+    """#280: `## ` inside a code fence is not a heading."""
+
+    @staticmethod
+    def _note(vault: Path, body: str) -> Path:
+        p = vault / "ideas" / "fenced.md"
+        p.parent.mkdir(exist_ok=True)
+        p.write_text("---\ntitle: Fenced\n---\n" + body)
+        return p
+
+    @pytest.mark.parametrize(
+        ("opener", "closer"),
+        [("```", "```"), ("~~~", "~~~"), ("````", "`````"), ("  ```md", "```")],
+    )
+    def test_all_callers_ignore_fenced_heading(self, vault: Path, opener: str, closer: str) -> None:
+        p = self._note(vault, f"## Real\n{opener}\n## Not a heading\n{closer}\n")
+        chunks = SectionChunker().chunk("ideas/fenced.md", p.read_text(), ChunkConfig())
+        assert len(chunks) == 1 and "## Not a heading" in chunks[0].text
+        with pytest.raises(ValueError, match="SECTION_NOT_FOUND"):
+            replace_section("ideas/fenced.md", "Not a heading", "x", vault)
+        with pytest.raises(ValueError, match="Section not found"):
+            append_to_note("ideas/fenced.md", "x", vault, section_header="Not a heading")
+        append_to_note("ideas/fenced.md", "added", vault, section_header="Real")
+        assert p.read_text().endswith(f"{closer}\n\nadded\n")
+
+    def test_unclosed_fence_swallows_rest(self, vault: Path) -> None:
+        body = "## Real\n~~~\n## Code\n## More code\n"
+        assert [t for _, t in heading_lines(body.splitlines())] == ["Real"]
+        self._note(vault, body)
+        with pytest.raises(ValueError, match="SECTION_NOT_FOUND"):
+            extract_section("ideas/fenced.md", "Code", "Code", "ideas", vault)
+
+    def test_shorter_or_mixed_closer_does_not_close(self) -> None:
+        lines = ["````", "```", "~~~~", "## in", "````", "## out"]
+        assert heading_lines(lines) == [(5, "out")]
+
+    def test_section_after_closed_fence_found(self, vault: Path) -> None:
+        self._note(vault, "## A\n```\n## x\n```\n## B\nbee\n")
+        new = extract_section("ideas/fenced.md", "B", "Bee", "ideas", vault)
+        assert "bee" in (vault / new).read_text()
+        assert "## x" in (vault / "ideas/fenced.md").read_text()

@@ -14,7 +14,7 @@ import yaml
 from fastmcp import FastMCP
 from alaya.errors import error, NOT_FOUND, OUTSIDE_VAULT, ALREADY_EXISTS, INVALID_ARGUMENT, CONFLICT
 from alaya.events import emit, NoteEvent, EventType
-from alaya.vault import resolve_note_path, _SKIP_DIRS
+from alaya.vault import heading_lines, resolve_note_path, _SKIP_DIRS
 from alaya.tools._locks import get_path_lock, atomic_write
 
 logger = logging.getLogger(__name__)
@@ -119,12 +119,13 @@ def append_todo(path: str, task: str, vault: Path, section: str = "Tasks") -> st
         lines = note_path.read_text().splitlines(keepends=True)
         if lines and not lines[-1].endswith("\n"):
             lines[-1] += "\n"
-        target = f"## {section}".lower()  # case-insensitive, like append_to_note
-        start = next((i for i, line in enumerate(lines) if line.rstrip().lower() == target), None)
+        heads = heading_lines(lines)
+        target = section.strip().lower()  # case-insensitive, like append_to_note
+        start = next((i for i, t in heads if t.lower() == target), None)
         if start is None:
             lines += (["\n"] if lines and lines[-1].strip() else []) + [f"## {section}\n", "\n", item + "\n"]
         else:
-            end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+            end = next((i for i, _ in heads if i > start), len(lines))
             # after the section's last non-blank line, so the item joins the existing list
             while end > start + 1 and not lines[end - 1].strip():
                 end -= 1

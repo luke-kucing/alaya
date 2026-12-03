@@ -15,6 +15,30 @@ _FM_OPEN_RE = re.compile(r"\A---[ \t]*\r?\n")
 _FM_CLOSE_RE = re.compile(r"\r?\n---[ \t]*(?=\r?\n|\Z)")
 
 
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def heading_lines(lines: list[str], level: int = 2) -> list[tuple[int, str]]:
+    """Return (line_index, heading_text) for each real ATX heading of exactly `level`.
+
+    Lines inside fenced code blocks (``` or ~~~) are not headings. An unclosed
+    fence runs to EOF. A closing fence uses the same char and is at least as long.
+    """
+    marker = "#" * level + " "
+    out: list[tuple[int, str]] = []
+    fence = ""
+    for i, line in enumerate(lines):
+        m = _FENCE_RE.match(line.rstrip("\r\n"))
+        if fence:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
+                fence = ""
+        elif m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+            fence = m.group(1)
+        elif line.startswith(marker):
+            out.append((i, line[len(marker):].strip()))
+    return out
+
+
 def extract_wikilinks(content: str, *, strip_folder: bool = False) -> list[str]:
     """Extract normalized wikilink targets from Markdown *content*.
 

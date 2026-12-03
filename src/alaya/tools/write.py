@@ -9,6 +9,7 @@ from alaya.errors import error, NOT_FOUND, ALREADY_EXISTS, OUTSIDE_VAULT, INVALI
 from alaya.events import emit, NoteEvent, EventType
 from alaya.vault import (
     _yaml_quote,
+    heading_lines,
     parse_frontmatter,
     resolve_note_path,
     set_frontmatter_field,
@@ -189,20 +190,14 @@ def append_to_note(
         # Insert under the named section, before the next ## heading or EOF
         lines = existing.splitlines(keepends=True)
         # case-insensitive, matching replace_section/extract_section
-        target = f"## {section_header.strip()}".lower()
-        section_idx = next(
-            (i for i, l in enumerate(lines) if l.rstrip().lower() == target),
-            None,
-        )
+        target = section_header.strip().lower()
+        heads = heading_lines(lines)
+        section_idx = next((i for i, t in heads if t.lower() == target), None)
         if section_idx is None:
             raise ValueError(f"Section not found: '{section_header}'")
 
-        # find insertion point: end of this section (before the next ## or EOF)
-        insert_at = len(lines)
-        for i in range(section_idx + 1, len(lines)):
-            if lines[i].startswith("## "):
-                insert_at = i
-                break
+        # insertion point: end of this section (before the next real ## or EOF)
+        insert_at = next((i for i, _ in heads if i > section_idx), len(lines))
 
         # inject a blank line + text before the insertion point
         new_lines = lines[:insert_at] + ["\n", text + "\n"] + lines[insert_at:]
