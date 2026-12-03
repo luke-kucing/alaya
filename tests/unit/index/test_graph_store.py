@@ -143,6 +143,30 @@ class TestSqliteGraphStore:
         assert q["edge_count"] >= 1
         assert any(e["relation"] == "uses" and e["dst_label"] == "LanceDB" for e in q["edges"])
 
+    def test_references_do_not_clobber_note_title_or_metadata(self, tmp_path: Path) -> None:
+        # #279: c supersedes b, and an add_relations touch of b, must keep b's title and valid_to
+        store = SqliteGraphStore(tmp_path / "graph.db")
+        store.upsert_note_graph("b.md", title="Budget Plan", valid_to="2026-01-01")
+        store.upsert_note_graph("a.md", title="A", links=["Budget Plan"])
+        store.upsert_note_graph("c.md", title="C", supersedes=["b.md"])
+        store.add_relations("b.md", [{"src": "b.md", "relation": "mentions", "dst": "Ledger"}])
+
+        conn = store._connect()
+        try:
+            label, meta = conn.execute("SELECT label, metadata FROM nodes WHERE id = 'note:b.md'").fetchone()
+        finally:
+            conn.close()
+        assert label == "Budget Plan"
+        assert json.loads(meta)["valid_to"] == "2026-01-01"
+
+        # the note's own re-index still updates its title
+        store.upsert_note_graph("b.md", title="Budget Plan v2")
+        conn = store._connect()
+        try:
+            assert conn.execute("SELECT label FROM nodes WHERE id = 'note:b.md'").fetchone()[0] == "Budget Plan v2"
+        finally:
+            conn.close()
+
     def test_extract_note_graph_data_handles_inline_tags_and_tuple_relations(self) -> None:
         data = extract_note_graph_data(
             "ideas/x.md",

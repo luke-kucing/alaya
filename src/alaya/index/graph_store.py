@@ -250,18 +250,19 @@ class SqliteGraphStore:
         label: str,
         path: str | None = None,
         metadata: dict[str, Any] | None = None,
+        own: bool = False,
     ) -> None:
-        conn.execute(
-            """
-            INSERT INTO nodes (id, kind, label, path, metadata)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                label = excluded.label,
-                path = COALESCE(excluded.path, nodes.path),
-                metadata = excluded.metadata
-            """,
-            (node_id, kind, label, path, json.dumps(metadata or {})),
+        """Insert a node. Only a note's own upsert (own=True) may replace label/metadata;
+        a reference (link, supersedes, relation) must not clobber the real title (#279)."""
+        sql = (
+            "INSERT INTO nodes (id, kind, label, path, metadata) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET label = excluded.label, "
+            "path = COALESCE(excluded.path, nodes.path), metadata = excluded.metadata"
+        ) if own else (
+            "INSERT INTO nodes (id, kind, label, path, metadata) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET path = COALESCE(nodes.path, excluded.path)"
         )
+        conn.execute(sql, (node_id, kind, label, path, json.dumps(metadata or {})))
 
     def upsert_note_graph(
         self,
@@ -297,6 +298,7 @@ class SqliteGraphStore:
                         "valid_to_chapter": valid_to_chapter,
                         "revealed_at_chapter": revealed_at_chapter,
                     },
+                    own=True,
                 )
 
                 edge_rows: list[tuple[Any, ...]] = []
