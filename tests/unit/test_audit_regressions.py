@@ -131,24 +131,23 @@ class TestIngestDurabilityAndSsrfRedirects:
     def test_ssrf_redirect_blocked_before_fetching_internal_target(self) -> None:
         from alaya.tools.ingest import _fetch_url
 
-        redirect_resp = MagicMock()
-        redirect_resp.status_code = 302
-        redirect_resp.headers = {"location": "http://169.254.169.254/latest/meta-data/"}
-        redirect_resp.url = httpx.URL("https://public.example.com/start")
+        called: list[httpx.Request] = []
 
-        called_urls: list[str] = []
+        def handler(request: httpx.Request) -> httpx.Response:
+            called.append(request)
+            return httpx.Response(302, headers={"location": "http://169.254.169.254/latest/meta-data/"})
 
-        def fake_get(url, **kwargs):
-            assert kwargs.get("follow_redirects") is False
-            called_urls.append(url)
-            return redirect_resp
-
-        with patch("httpx.get", side_effect=fake_get):
+        real_client = httpx.Client
+        public = [(2, 1, 6, "", ("93.184.216.34", 0))]
+        with patch("socket.getaddrinfo", return_value=public), \
+             patch("httpx.Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)):
             with pytest.raises(ValueError, match="Blocked"):
                 _fetch_url("https://public.example.com/start", _retries=1, _backoff=0)
 
         # Internal metadata endpoint must NEVER have been requested
-        assert called_urls == ["https://public.example.com/start"]
+        assert [(str(r.url), r.headers["host"]) for r in called] == [
+            ("https://93.184.216.34/start", "public.example.com"),
+        ]
 
     def test_ingested_url_persists_markdown_and_survives_reindex(self, tmp_path: Path) -> None:
         from alaya.index.reindex import reindex_all
@@ -516,7 +515,6 @@ class TestRound2SecurityConfirmAndWatcher:
                 _validate_url(url)
 
     def test_raw_md_skipped_by_watcher_and_reindex(self, tmp_path: Path) -> None:
-        from unittest.mock import MagicMock
 
         from alaya.index.reindex import _iter_indexable_md
         from alaya.watcher import VaultEventHandler
