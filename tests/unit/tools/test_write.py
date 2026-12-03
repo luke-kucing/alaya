@@ -297,6 +297,18 @@ class TestUpdateTags:
         content = (vault / "projects/second-brain.md").read_text()
         assert "#python" not in content
 
+    @pytest.mark.parametrize("bad", ["ok\n## Injected", "ok\n", "two words", "#hash", ""])
+    def test_rejects_invalid_tags_and_leaves_file_unchanged(self, vault: Path, bad: str) -> None:
+        # #262: a newline in a tag wrote "## Injected" into the note body
+        from alaya.tools.write import InvalidTagError
+
+        before = (vault / "projects/second-brain.md").read_text()
+        with pytest.raises(InvalidTagError):
+            update_tags("projects/second-brain.md", add=[bad], remove=[], vault=vault)
+        with pytest.raises(InvalidTagError):
+            update_tags("projects/second-brain.md", add=[], remove=[bad], vault=vault)
+        assert (vault / "projects/second-brain.md").read_text() == before
+
     def test_preserves_other_tags(self, vault: Path) -> None:
         update_tags("projects/second-brain.md", add=[], remove=["python"], vault=vault)
         content = (vault / "projects/second-brain.md").read_text()
