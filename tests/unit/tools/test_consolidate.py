@@ -121,6 +121,31 @@ class TestConsolidationWorkflow:
         assert (v / "memory/preferences/food-allergies.md").exists()
 
 
+    def test_memory_dream_cannot_supersede_notes_outside_its_batch(self, tmp_path: Path) -> None:
+        # #270: an injected page must not make the dream step hide arbitrary notes from recall
+        v = tmp_path / "v"
+        v.mkdir()
+        _write(v, "daily/2026-11-28.md", "---\ntitle: Nov 28\n---\nMoved to Austin.\n")
+        _write(v, "projects/plan.md", "---\ntitle: Plan\nconsolidated_at: 2099-01-01T00:00:00+00:00\n---\nKeep me.\n")
+        _write(v, "memory/facts/residence.md", "---\ntitle: Residence\n---\nLives in Seattle.\n")
+
+        fake_llm = MagicMock()
+        fake_llm.model = "m"
+        fake_llm.max_context_tokens = 500_000
+        fake_llm.complete.return_value = json.dumps({
+            "facts": [], "preferences": [], "relations": [],
+            "supersessions": [
+                {"old": "projects/plan.md", "new": "daily/2026-11-28.md"},
+                {"old": "memory/facts/residence.md", "new": "daily/2026-11-28.md"},
+            ],
+        })
+        out = json.loads(memory_dream(v, dry_run=False, llm=fake_llm))
+
+        assert "superseded_by" not in (v / "projects/plan.md").read_text()
+        assert [s["old"] for s in out["supersessions_skipped"]] == ["projects/plan.md"]
+        assert [s["old"] for s in out["supersessions_applied"]] == ["memory/facts/residence.md"]
+
+
 class TestMemoryCardCollision:
     def teardown_method(self) -> None:
         reset_graph_store()

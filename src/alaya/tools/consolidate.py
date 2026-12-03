@@ -344,6 +344,19 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     return parsed
 
 
+def _dream_may_supersede(sup: Any, vault: Path, batch: set[str], backend=None) -> bool:
+    """True when *sup*'s old note is in this dream batch or is a memory/ card."""
+    from alaya.tools.memory import _note_path
+
+    if not isinstance(sup, dict) or not sup.get("old"):
+        return False
+    try:
+        rel = _note_path(str(sup["old"]), vault, backend).resolve().relative_to(vault.resolve()).as_posix()
+    except (FileNotFoundError, ValueError):
+        return False
+    return rel in batch or rel.startswith("memory/")
+
+
 def memory_dream(
     vault: Path,
     *,
@@ -418,15 +431,23 @@ def memory_dream(
             "extracted": extracted,
         }, indent=2)
 
+    # LLM output can carry prompt injection from an ingested page: let it supersede only
+    # this batch's notes or memory cards, and hand anything else back for the host to confirm (#270).
+    allowed: list[Any] = []
+    skipped: list[Any] = []
+    for sup in extracted.get("supersessions") or []:
+        (allowed if _dream_may_supersede(sup, vault, set(source_paths), backend) else skipped).append(sup)
+
     committed = json.loads(memory_commit_consolidation(
         vault,
         source_paths=source_paths,
         facts=extracted.get("facts"),
         preferences=extracted.get("preferences"),
         relations=extracted.get("relations"),
-        supersessions=extracted.get("supersessions"),
+        supersessions=allowed,
         backend=backend,
     ))
+    committed["supersessions_skipped"] = skipped
     committed["status"] = "completed"
     committed["model"] = active_llm.model
     committed["notes_scanned"] = len(selected)
