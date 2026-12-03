@@ -27,6 +27,7 @@ _STORE_ERRORS = (OSError, ValueError, pa.ArrowInvalid)
 # 3: late-chunked vectors were all the doc mean; Qwen3 late chunking off (#281).
 _INDEX_FORMAT = 3
 _FORMAT_MARKER = "index_format"
+_SPARSE_MARKER = "sparse_model"  # sparse model the postings in sparse.db were built with
 
 
 def _get_dim() -> int:
@@ -109,6 +110,7 @@ class VaultStore:
                         self._table = db.create_table(_TABLE_NAME, schema=schema)
                         self._needs_reindex = True
                     self._check_format(self._table)
+                    self._check_sparse_model(self._table)
         return self._table
 
     def _check_format(self, table: Any) -> None:
@@ -132,11 +134,46 @@ class VaultStore:
         if not self._needs_reindex:
             self.mark_index_current()  # empty, nothing to reindex
 
+    def _check_sparse_model(self, table: Any) -> None:
+        """Rebuild sparse postings once when the sparse model is turned on or changed (#284).
+
+        Postings from another model (or none, for notes indexed while sparse was off)
+        would skew the fused ranking, so clear them and backfill with a full reindex.
+        """
+        from alaya.index.sparse import resolve_sparse_model
+
+        marker = Path(self.db_path) / _SPARSE_MARKER
+        try:
+            stored = marker.read_text().strip()
+        except OSError:
+            stored = ""
+        current = resolve_sparse_model() or ""
+        if current == stored:
+            return
+        if not current:
+            # off: postings stop being updated, so turning it back on must rebuild
+            self._write_sparse_marker("")
+            return
+        self.sparse_index.clear()
+        if not self._needs_reindex and table.count_rows() > 0:
+            logger.warning("Sparse model changed (%r -> %r): starting a one-time background reindex.", stored, current)
+            self._needs_reindex = True
+        if not self._needs_reindex:
+            self._write_sparse_marker(current)  # empty index, nothing to backfill
+
+    def _write_sparse_marker(self, model: str) -> None:
+        marker = Path(self.db_path) / _SPARSE_MARKER
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(model)
+
     def mark_index_current(self) -> None:
         """Record that the index was fully written at _INDEX_FORMAT (call after a successful reindex)."""
+        from alaya.index.sparse import resolve_sparse_model
+
         marker = Path(self.db_path) / _FORMAT_MARKER
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(str(_INDEX_FORMAT))
+        self._write_sparse_marker(resolve_sparse_model() or "")
 
     def take_needs_reindex(self) -> bool:
         """Return and clear the needs_reindex flag. Thread-safe via _init_lock."""
