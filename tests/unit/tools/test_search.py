@@ -163,3 +163,20 @@ class TestTemporalBackfill:
 
         assert calls == ["2026-01-15"]
         assert [r["path"] for r in out] == ["daily/recent.md"]
+
+
+class TestShortQueryRerank:
+    def test_rerank_applies_to_keyword_routed_queries(self, vault: Path) -> None:
+        from unittest.mock import MagicMock, patch
+        import numpy as np
+        from alaya.tools.search import _run_routed_search
+
+        hit = [{"path": "a.md", "chunk_index": 0, "score": 0.9, "text": "budget"}]
+        with patch("alaya.index.embedder.embed_query", return_value=np.zeros(4)), \
+             patch("alaya.index.store.get_store", return_value=MagicMock()), \
+             patch("alaya.index.store.keyword_search", return_value=hit) as kw, \
+             patch("alaya.index.store.hybrid_search", return_value=hit) as hy:
+            _run_routed_search("budget", vault, rerank=True)
+            assert not kw.called and hy.call_args.kwargs["rerank"] is True
+            _run_routed_search("budget", vault)
+            assert kw.called  # without rerank the keyword shortcut stays

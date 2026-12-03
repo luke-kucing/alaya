@@ -65,7 +65,8 @@ def _run_routed_search(
     effective_since = since or routed.since
     store = get_store(vault)
 
-    if routed.strategy == QueryStrategy.KEYWORD:
+    # keyword_search has no rerank step; with rerank=True, hybrid (which includes keyword hits) does (#285)
+    if routed.strategy == QueryStrategy.KEYWORD and not rerank:
         results = keyword_search(
             routed.query, store,
             directory=directory, tags=tags, since=effective_since, limit=limit,
