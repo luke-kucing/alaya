@@ -506,3 +506,21 @@ class TestPersistIngestedNote:
         rel_b2, text_b2 = _persist_ingested_note("https://ex.com/b", "Article", [], "again", tmp_path)
         assert rel_b2 == rel_b
         assert "B EDIT" in note_b.read_text() and "B EDIT" in text_b2
+
+
+def test_pdf_without_extra_explains_how_to_install(monkeypatch) -> None:
+    # #265: pymupdf4llm (AGPL) is an optional extra now
+    import builtins
+
+    from alaya.tools.ingest import _extract_pdf
+
+    real_import = builtins.__import__
+
+    def no_pymupdf(name, *a, **kw):
+        if name == "pymupdf4llm":
+            raise ImportError(name)
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", no_pymupdf)
+    with pytest.raises(ValueError, match=r"alaya-mcp\[pdf\]"):
+        _extract_pdf("x.pdf")

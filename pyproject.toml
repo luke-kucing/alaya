@@ -19,7 +19,6 @@ dependencies = [
     # <5: next major needs a deliberate migration
     "fastmcp>=4,<5",
     "lancedb>=0.29",
-    "pymupdf4llm>=0.0.17",
     "trafilatura>=2.0",
     "httpx>=0.28",
     "watchdog>=6.0",
@@ -28,6 +27,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# PDF ingest. PyMuPDF is AGPL-3.0 (or Artifex commercial), so it is opt-in for this Apache-2.0 package.
+pdf = [
+    "pymupdf4llm>=0.0.17",
+]
 rerank = [
     "sentence-transformers>=3.0",
 ]

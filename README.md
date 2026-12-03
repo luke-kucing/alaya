@@ -573,7 +573,7 @@ Directory names are configurable via `alaya.toml` (see Configuration below). Not
 | Embeddings | google/embeddinggemma-300m (ONNX, no PyTorch; swappable) |
 | Search | Hybrid vector + BM25 (weighted `0.7` / RRF) + optional learned-sparse & graph PPR |
 | Reranking | jina-reranker-v1-turbo-en, LateOn/ColBERT (cached float16 MaxSim), or HTTP `/rerank` |
-| PDF extraction | pymupdf4llm |
+| PDF extraction | pymupdf4llm (optional `pdf` extra, AGPL-3.0) |
 | Web extraction | trafilatura |
 | File watching | watchdog |
 | HTTP client | httpx |
@@ -657,6 +657,9 @@ All fields are optional. Without this file, alaya auto-detects the backend from 
 ### Optional dependencies
 
 ```bash
+# Install PDF ingest (PyMuPDF; AGPL-3.0, so it is not installed by default)
+uv sync --extra pdf
+
 # Install cross-encoder reranking support
 uv sync --extra rerank
 
