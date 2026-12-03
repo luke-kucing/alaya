@@ -26,8 +26,8 @@ def _run_glab(args: list[str], timeout: int = 30) -> str:
 
 
 def _repo_from_url(url: str) -> str:
-    """Extract 'org/repo' from a GitLab URL."""
-    match = re.search(r"gitlab\.com/([^/]+/[^/]+?)(?:/-|$)", url)
+    """Extract the project path ('org/repo' or 'grp/sub/repo') from a gitlab.com URL."""
+    match = re.search(r"//(?:www\.)?gitlab\.com/([^/\s]+(?:/[^/\s?#]+)+?)(?:/-/|/?(?:[?#]|$))", url)
     if not match:
         raise GitLabError(f"Cannot parse repo from URL: {url}")
     return match.group(1)
