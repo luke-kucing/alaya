@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Protocol
 
 from alaya.index.embedder import Chunk
-from alaya.vault import parse_note
+from alaya.vault import heading_lines, parse_note
 
 
 @dataclass
@@ -100,11 +100,12 @@ class SectionChunker:
         current_header = ""
         current_lines: list[str] = []
 
-        for line in lines:
-            if line.startswith("## "):
+        headings = dict(heading_lines(lines))
+        for i, line in enumerate(lines):
+            if i in headings:
                 if current_lines and "".join(current_lines).strip():
                     raw_sections.append((current_header, current_lines))
-                current_header = line[3:].strip()
+                current_header = headings[i]
                 current_lines = []
             else:
                 current_lines.append(line)
@@ -215,11 +216,12 @@ class DailyNoteChunker:
         current_header = ""
         current_lines: list[str] = []
 
-        for line in lines:
-            if line.startswith("### "):
+        headings = dict(heading_lines(lines, 3))
+        for i, line in enumerate(lines):
+            if i in headings:
                 if current_lines and "".join(current_lines).strip():
                     raw_sections.append((current_header, current_lines))
-                current_header = line[4:].strip()
+                current_header = headings[i]
                 current_lines = []
             else:
                 current_lines.append(line)

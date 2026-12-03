@@ -3,7 +3,7 @@ from pathlib import Path
 
 from fastmcp import FastMCP
 from alaya.errors import error, NOT_FOUND, OUTSIDE_VAULT, SECTION_NOT_FOUND, ALREADY_EXISTS, INVALID_ARGUMENT
-from alaya.vault import resolve_note_path
+from alaya.vault import heading_lines, resolve_note_path
 from alaya.tools.write import create_note
 from alaya.tools._locks import get_path_lock, atomic_write
 from alaya.confirm import ConfirmError, guard
@@ -16,16 +16,10 @@ def _parse_sections(content: str) -> list[tuple[str, int, int]]:
     end_line_idx is exclusive (points to next header line or EOF).
     """
     lines = content.splitlines()
-    sections = []
-    for i, line in enumerate(lines):
-        if line.startswith("## "):
-            header = line[3:].strip()
-            sections.append((header, i, None))
-
-    # fill in end indices
+    sections = heading_lines(lines)
     result = []
-    for idx, (header, start, _) in enumerate(sections):
-        end = sections[idx + 1][1] if idx + 1 < len(sections) else len(lines)
+    for idx, (start, header) in enumerate(sections):
+        end = sections[idx + 1][0] if idx + 1 < len(sections) else len(lines)
         result.append((header, start, end))
 
     return result
