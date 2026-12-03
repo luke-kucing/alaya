@@ -14,7 +14,7 @@ import yaml
 from fastmcp import FastMCP
 from alaya.errors import error, NOT_FOUND, OUTSIDE_VAULT, ALREADY_EXISTS, INVALID_ARGUMENT, CONFLICT
 from alaya.events import emit, NoteEvent, EventType
-from alaya.vault import heading_lines, resolve_note_path, _SKIP_DIRS
+from alaya.vault import heading_lines, iter_vault_md, resolve_note_path
 from alaya.tools._locks import get_path_lock, atomic_write
 
 logger = logging.getLogger(__name__)
@@ -28,38 +28,29 @@ def get_todos(
 ) -> list[dict]:
     """Scan vault for open tasks (- [ ] ...). Returns list of {path, line, text}."""
     results = []
+    prefixes: list[tuple[str, ...]] = []
+    vault_resolved = vault.resolve()
+    for d in directories or []:
+        # nosemgrep: semgrep.alaya-path-traversal — validated by relative_to() just below
+        root = (vault / d).resolve()
+        try:
+            prefixes.append(root.relative_to(vault_resolved).parts)
+        except ValueError:
+            raise ValueError(f"Directory '{d}' escapes vault root")
 
-    if directories:
-        # Validate directories stay within vault root
-        search_roots = []
-        vault_resolved = vault.resolve()
-        for d in directories:
-            # nosemgrep: semgrep.alaya-path-traversal — validated by relative_to() on next line
-            root = (vault / d).resolve()
-            try:
-                root.relative_to(vault_resolved)
-            except ValueError:
-                raise ValueError(f"Directory '{d}' escapes vault root")
-            search_roots.append(root)
-    else:
-        search_roots = [vault]
-
-    for root in search_roots:
-        for md_file in root.rglob("*.md"):
-            if any(part in _SKIP_DIRS for part in md_file.parts):
-                continue
-            try:
-                rel = str(md_file.relative_to(vault))
-                for line_num, line in enumerate(md_file.read_text().splitlines(), start=1):
-                    m = _TODO_PATTERN.match(line.strip())
-                    if m:
-                        results.append({
-                            "path": rel,
-                            "line": line_num,
-                            "text": m.group(1),
-                        })
-            except OSError as e:
-                logger.warning("Skipping %s during todo scan: %s", md_file, e)
+    # one pass over the vault: overlapping directories can't double-count a note (#267)
+    for md_file in iter_vault_md(vault):
+        rel_parts = md_file.relative_to(vault).parts
+        if prefixes and not any(rel_parts[: len(p)] == p for p in prefixes):
+            continue
+        rel = str(md_file.relative_to(vault))
+        try:
+            for line_num, line in enumerate(md_file.read_text().splitlines(), start=1):
+                m = _TODO_PATTERN.match(line.strip())
+                if m:
+                    results.append({"path": rel, "line": line_num, "text": m.group(1)})
+        except (OSError, UnicodeDecodeError) as e:
+            logger.warning("Skipping %s during todo scan: %s", md_file, e)
 
     return results
 

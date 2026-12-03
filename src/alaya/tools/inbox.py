@@ -1,4 +1,5 @@
 """Inbox tools: capture_to_inbox, get_inbox, clear_inbox_item."""
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -56,20 +57,11 @@ def clear_inbox_item(text: str, vault: Path) -> None:
 
     Raises ValueError if no matching line is found.
     """
-    import re
     inbox = _inbox_path(vault)
-    _TS_PREFIX = re.compile(r"^-\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+")
 
     with get_path_lock(inbox):
         lines = inbox.read_text().splitlines(keepends=True)
-
-        # first pass: exact content match (strip timestamp prefix),
-        # second pass: substring match fallback
-        idx = next((i for i, line in enumerate(lines) if _TS_PREFIX.sub("", line.rstrip()) == text), None)
-        if idx is None:
-            idx = next((i for i, line in enumerate(lines) if text in line), None)
-        if idx is None:
-            raise ValueError(f"Inbox item not found: '{text}'")
+        idx, _ = _find_item(lines, text)
         lines.pop(idx)
         atomic_write(inbox, "".join(lines))
 
@@ -78,24 +70,37 @@ def clear_inbox_item(text: str, vault: Path) -> None:
 
 def preview_clear_inbox_item(text: str, vault: Path) -> str:
     """Show the exact inbox line that would be removed."""
-    import re
-
     inbox = _inbox_path(vault)
     if not inbox.exists():
         raise ValueError(f"Inbox item not found: '{text}'")
 
-    ts_prefix = re.compile(r"^-\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+")
     lines = inbox.read_text().splitlines()
+    idx, exact = _find_item(lines, text)
+    if exact:
+        return f"Remove this inbox line (exact match):\n\n    {lines[idx].rstrip()}"
+    return (
+        "Remove this inbox line (substring match — check it is the one you meant):\n\n"
+        f"    {lines[idx].rstrip()}"
+    )
 
-    for line in lines:
-        if ts_prefix.sub("", line.rstrip()) == text:
-            return f"Remove this inbox line (exact match):\n\n    {line.rstrip()}"
-    for line in lines:
-        if text in line:
-            return (
-                "Remove this inbox line (substring match — check it is the one you meant):\n\n"
-                f"    {line.rstrip()}"
-            )
+
+_TS_PREFIX = re.compile(r"^-\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+")
+
+
+def _find_item(lines: list[str], text: str) -> tuple[int, bool]:
+    """Index of the inbox item matching *text* exactly (timestamp stripped), else by substring.
+
+    Only ``- `` item lines count, so the ``# Inbox`` header can't be removed (#267).
+    """
+    if not text.strip():
+        raise ValueError("Inbox item text is empty")
+    items = [i for i, line in enumerate(lines) if line.startswith("- ")]
+    for i in items:
+        if _TS_PREFIX.sub("", lines[i].rstrip()) == text:
+            return i, True
+    for i in items:
+        if text in lines[i]:
+            return i, False
     raise ValueError(f"Inbox item not found: '{text}'")
 
 

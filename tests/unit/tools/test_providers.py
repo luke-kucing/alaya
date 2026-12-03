@@ -114,7 +114,7 @@ class TestGlabCliNotFound:
                 tags=[],
                 vault=tmp_path,
             )
-        assert "[error]" in result
+        assert result.startswith("ERROR [")
         assert "glab CLI not found" in result
 
 
@@ -173,5 +173,5 @@ class TestGhCliNotFound:
                 tags=[],
                 vault=tmp_path,
             )
-        assert "[error]" in result
+        assert result.startswith("ERROR [")
         assert "gh CLI not found" in result

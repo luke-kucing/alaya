@@ -100,3 +100,15 @@ class TestLogToolCall:
         for line in lines:
             entry = json.loads(line)
             assert "tool" in entry
+
+
+def test_audit_log_rolls_over_past_cap(tmp_path, monkeypatch) -> None:
+    # #267: audit.jsonl grew forever
+    import alaya.audit as audit
+
+    monkeypatch.setattr(audit, "_MAX_LOG_BYTES", 200)
+    path = tmp_path / "audit.jsonl"
+    for i in range(10):
+        log_tool_call(tmp_path, "t", {"i": i}, "ok", 1.0, audit_path=path)
+    assert (tmp_path / "audit.jsonl.1").exists()
+    assert path.stat().st_size <= 200 + 300  # at most one entry past the cap

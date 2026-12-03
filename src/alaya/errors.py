@@ -18,6 +18,7 @@ class ErrorCode(str, Enum):
     NOT_CONFIGURED = "NOT_CONFIGURED"
     INVALID_ARGUMENT = "INVALID_ARGUMENT"
     CONFLICT = "CONFLICT"
+    EXTERNAL = "EXTERNAL"  # a remote provider (GitHub/GitLab CLI) failed
 
 
 # Re-export bare names for backwards-compatibility with all import sites.
@@ -31,6 +32,7 @@ CONFIRMATION_REQUIRED = ErrorCode.CONFIRMATION_REQUIRED
 NOT_CONFIGURED = ErrorCode.NOT_CONFIGURED
 INVALID_ARGUMENT = ErrorCode.INVALID_ARGUMENT
 CONFLICT = ErrorCode.CONFLICT
+EXTERNAL = ErrorCode.EXTERNAL
 
 
 def error(code: ErrorCode, message: str) -> str:

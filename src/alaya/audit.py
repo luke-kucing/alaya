@@ -1,12 +1,13 @@
 """Audit logging: append structured tool call entries to the vault data dir."""
 import json
-import threading
+import os
 import time
 from pathlib import Path
 
-_MAX_ARG_LEN = 200
+from alaya.tools._locks import get_path_lock
 
-_lock = threading.Lock()
+_MAX_ARG_LEN = 200
+_MAX_LOG_BYTES = 10 * 1024 * 1024  # roll audit.jsonl to audit.jsonl.1 past this (#267)
 
 
 def _truncate_args(args: dict) -> dict:
@@ -62,6 +63,11 @@ def log_tool_call(
 
     line = json.dumps(entry, ensure_ascii=False) + "\n"
 
-    with _lock:
+    with get_path_lock(audit_path):  # cross-process, so two servers can't both rotate
+        try:
+            if audit_path.stat().st_size > _MAX_LOG_BYTES:
+                os.replace(audit_path, audit_path.with_name(audit_path.name + ".1"))
+        except FileNotFoundError:
+            pass
         with open(audit_path, "a", encoding="utf-8") as f:
             f.write(line)

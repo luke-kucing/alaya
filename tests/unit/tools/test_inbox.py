@@ -65,6 +65,16 @@ class TestClearInboxItem:
         content = (vault / "inbox.md").read_text()
         assert "alex mentioned wanting more ownership" in content
 
+    def test_substring_never_matches_the_header(self, vault: Path) -> None:
+        # #267: "Inbox" used to match the "# Inbox" header line and delete it
+        inbox = vault / "inbox.md"
+        inbox.write_text("# Inbox\n\n- 2026-01-01 10:00 call the bank\n")
+        with pytest.raises(ValueError, match="not found"):
+            clear_inbox_item("Inbox", vault)
+        with pytest.raises(ValueError, match="empty"):
+            clear_inbox_item("  ", vault)
+        assert inbox.read_text().startswith("# Inbox")
+
     def test_no_match_raises(self, vault: Path) -> None:
         with pytest.raises(ValueError, match="not found"):
             clear_inbox_item("this item does not exist", vault)

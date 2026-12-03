@@ -28,6 +28,14 @@ class TestGetTodos:
         tasks = [t["text"] for t in results]
         assert any("scaffold project structure" in t for t in tasks)
 
+    def test_overlapping_directories_do_not_double_count(self, vault: Path) -> None:
+        # #267: ["projects", "projects/sub"] listed sub's tasks twice
+        (vault / "projects/sub").mkdir(parents=True, exist_ok=True)
+        (vault / "projects/sub/t.md").write_text("- [ ] only once\n")
+        results = get_todos(vault, directories=["projects", "projects/sub"])
+        assert [t["text"] for t in results].count("only once") == 1
+        assert all(t["path"].startswith("projects/") for t in results)
+
     def test_excludes_completed_tasks(self, vault: Path) -> None:
         results = get_todos(vault)
         tasks = [t["text"] for t in results]
