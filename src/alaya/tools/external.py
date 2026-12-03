@@ -6,7 +6,7 @@ from pathlib import Path
 from fastmcp import FastMCP
 
 from alaya.confirm import ConfirmError, guard
-from alaya.errors import INVALID_ARGUMENT, error
+from alaya.errors import EXTERNAL, INVALID_ARGUMENT, NOT_FOUND, OUTSIDE_VAULT, error
 
 
 def pull_external(
@@ -26,12 +26,12 @@ def pull_external(
 
     provider_name = detect_provider(source)
     if not provider_name:
-        return f"[error] Unsupported source: {source!r}. Supported providers: gitlab, github."
+        return error(INVALID_ARGUMENT, f"Unsupported source: {source!r}. Supported providers: gitlab, github.")
 
     try:
         provider = get_provider(provider_name)
     except ValueError as e:
-        return f"[error] {e}"
+        return error(INVALID_ARGUMENT, str(e))
 
     try:
         # URL fetch (single item)
@@ -42,7 +42,7 @@ def pull_external(
             # shorthand like "gitlab:open"
             items = provider.fetch_items(source)
     except Exception as e:
-        return f"[error] Failed to fetch from {provider_name}: {e}"
+        return error(EXTERNAL, f"Failed to fetch from {provider_name}: {e}")
 
     if not items:
         return "No items found."
@@ -106,14 +106,14 @@ def push_external(
     try:
         path = resolve_note_path(note_path, vault)
     except ValueError as e:
-        return f"[error] {e}"
+        return error(OUTSIDE_VAULT, str(e))
     if not path.exists():
-        return f"[error] Note not found: {note_path}"
+        return error(NOT_FOUND, f"Note not found: {note_path}")
 
     try:
         provider = get_provider(target)
     except ValueError as e:
-        return f"[error] {e}"
+        return error(INVALID_ARGUMENT, str(e))
 
     content = path.read_text()
     from alaya.vault import parse_note
@@ -125,7 +125,7 @@ def push_external(
     try:
         url = provider.create_item(issue_title, issue_body, labels or [])
     except Exception as e:
-        return f"[error] Failed to create item in {target}: {e}"
+        return error(EXTERNAL, f"Failed to create item in {target}: {e}")
 
     # append a back-reference to the vault note
     from alaya.tools.write import append_to_note
@@ -223,6 +223,8 @@ def _register(mcp: FastMCP, vault: Path, backend=None) -> None:
                 return proposal
         except ConfirmError as e:
             return error(INVALID_ARGUMENT, str(e))
-        except (FileNotFoundError, ValueError) as e:
-            return f"[error] {e}"
+        except FileNotFoundError as e:
+            return error(NOT_FOUND, str(e))
+        except ValueError as e:  # path outside the vault, or unknown target provider
+            return error(INVALID_ARGUMENT, str(e))
         return push_external(note_path, target, vault, title=title, labels=label_list)
