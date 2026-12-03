@@ -175,3 +175,24 @@ class TestGhCliNotFound:
             )
         assert "[error]" in result
         assert "gh CLI not found" in result
+
+
+@pytest.mark.parametrize("url, repo", [
+    ("https://gitlab.com/team/platform/-/issues/42", "team/platform"),
+    ("https://gitlab.com/grp/sub/proj/-/issues/3", "grp/sub/proj"),  # #263
+    ("https://gitlab.com/a/b/c/d/-/issues/1", "a/b/c/d"),
+    ("https://gitlab.com/team/platform", "team/platform"),
+    ("https://gitlab.com/team/platform/", "team/platform"),
+])
+def test_gitlab_repo_from_url(url: str, repo: str) -> None:
+    from alaya.tools.providers.gitlab import _repo_from_url
+
+    assert _repo_from_url(url) == repo
+
+
+@pytest.mark.parametrize("url", ["https://not-gitlab.com/a/b/-/issues/1", "https://gitlab.com/solo"])
+def test_gitlab_repo_from_url_rejects(url: str) -> None:
+    from alaya.tools.providers.gitlab import _repo_from_url
+
+    with pytest.raises(GitLabError):
+        _repo_from_url(url)
