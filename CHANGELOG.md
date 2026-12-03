@@ -3,6 +3,61 @@
 All notable changes to `alaya-mcp`. Versions follow [semantic versioning](https://semver.org/); while
 the major version is 0, a minor bump may break compatibility.
 
+## 0.7.0 — 2026-12-03
+
+### Upgrade notes
+
+- **PDF ingest is now an optional extra** (`pdf`): PyMuPDF is AGPL-3.0, so it is no longer installed
+  by default. Install `alaya-mcp[pdf]` (`uv sync --extra pdf`) to keep ingesting PDFs; without it,
+  `ingest` returns an error that says so. (#325)
+- **One-time background reindex on first start** (LanceDB): the index format moves to 3 because
+  late-chunked vectors were all the note mean. Search works meanwhile. Qdrant has no format marker,
+  so Qdrant users should run `reindex_vault` once. (#312)
+- **Qwen3 models no longer use late chunking by default**: their query pooling doesn't match it.
+  `ALAYA_LATE_CHUNKING=1` still forces it on. (#312)
+- **URL ingest behind `HTTPS_PROXY` fails closed**: the fetch now pins the SSRF-checked IP, and
+  httpcore's proxy path doesn't carry the TLS server name. (#324)
+- **Confirm tokens are single-use**: retrying an executed destructive call needs a fresh preview. (#318)
+
+### Security
+
+- **URL ingest pins the checked IP and caps the body** (`tools/ingest.py`): each hop connects to the
+  address `_validate_url` approved (Host header and TLS SNI keep the real name), closing a DNS
+  rebinding gap; DNS failures are errors; bodies over 20 MB are rejected. (#324)
+- **Single-use confirm tokens** (`confirm.py`): a retried `push_external` or `clear_inbox_item` can no
+  longer run twice; tokens carry a nonce. (#318)
+- **`memory_dream` supersessions are scoped** (`tools/consolidate.py`): LLM output can only supersede
+  notes in the current batch or `memory/` cards; the rest come back as `supersessions_skipped`. (#319)
+- **`update_tags` validates tag names** (`tools/write.py`): a newline in a tag could inject body text. (#320)
+- **Every MCP tool is classified** as confirm-guarded or safe by an invariant test; CI runs Python 3.14. (#326)
+
+### Fixed
+
+- **Several stdio clients on one vault** (`server.py`, `watcher.py`, `index/store.py`): one process
+  holds the watcher lock and others take over within 30 s; upserts take a cross-process lock; indexing
+  runs on a background worker instead of inside tool calls; a second process no longer crashes at
+  startup. (#302, #303, #307, #308)
+- **Search quality**: `## ` lines inside code fences aren't headings (chunker, section tools,
+  `append_to_note`, tasks) (#311); the remote reranker keeps raw-logit order (#313); `rerank=True`
+  applies to short queries (#314); the sparse index rebuilds when the sparse model changes (#317).
+- **Qdrant backend**: date filters no longer crash, `vector_search` returns cosine scores, and a
+  second process's lock failure shows in `vault_health`. (#315)
+- **Graph**: links and relations no longer overwrite a note node's title and metadata. (#316)
+- **Obsidian links**: folder-qualified and case-insensitive wikilinks resolve correctly in
+  `resolve_wikilink`, backlinks, outlinks, and rename; rename keeps the title as the filename. (#295, #298, #327)
+- **Frontmatter**: one parser everywhere; malformed lines keep list values and drop keyless lines. (#289, #297)
+- **Reindex**: an unreadable note is skipped (and reported) instead of aborting the rebuild; archived
+  notes are never indexed. (#290, #305)
+- **Watcher**: one debounce thread; `raw/` files are debounced and files moved into `raw/` are ingested. (#303, #304)
+- **Enrich**: summaries are stored as notes; proposition paths are validated. (#306)
+- **Memory**: checkpoint wikilinks are path-qualified; consolidation doesn't overwrite a card that
+  shares a title. (#294, #300)
+- **Ingest / external**: re-ingesting a source keeps the existing note; exact URL dedupe and safe
+  labels; GitLab subgroup URLs parse; provider errors use structured `ERROR [EXTERNAL]` codes. (#291, #292, #321, #322)
+- **Smaller fixes**: `rename_note` only edits the frontmatter title; capitalised person mentions match;
+  token truncation keeps newlines; `clear_inbox_item` can't remove the `# Inbox` header; `get_todos`
+  doesn't double-count overlapping directories; `audit.jsonl` rolls over at 10 MB. (#288, #293, #299, #322)
+
 ## 0.6.4 — 2026-11-30
 
 ### Security
