@@ -135,17 +135,43 @@ neither value was recalled. A scratch run with `ttl_days=0` gave `current_hit` 0
 
 Since #344, a note that supersedes another never expires: it holds the current version of the fact.
 
-## Known limitation in `memory_dream` (not fixed here)
+## Fixed: `memory_dream` now offers earlier notes as supersession candidates (#345)
 
-`memory_dream` reads the 25 newest unconsolidated notes by file mtime per LLM call. `_dream_may_supersede`
-lets it supersede only a note in the same batch or a `memory/` card, and the prompt never shows earlier
-cards. When v1 and v2 are written weeks or months apart, they almost never share a batch, so the dream
-cannot link them. When it later reads v1, it may write v1 into a fresh fact card, which nothing
-supersedes. This vault spaces v1 and v2 14–240 days apart, so dream recall is expected to be low here.
+`memory_dream` reads the 25 newest unconsolidated notes by file mtime per LLM call. Before #345,
+`_dream_may_supersede` let it supersede only a note in the same batch or a `memory/` card, and the prompt
+never showed earlier notes or cards. When v1 and v2 were written weeks or months apart, they almost never
+shared a batch, so the dream could not link them.
 
-`tests/unit/test_facts_eval.py::test_dream_wiring_with_stub_llm` shows this with a stub LLM that
-supersedes every v1/v2 pair it sees: some gold pairs are never applied. The real-LLM numbers are pending
-a run with a key (see below).
+Since #345, for each batch note the dream retrieves its 3 most similar earlier notes through
+`get_memory_context`. That path already drops superseded notes. It also skips notes dated after the batch
+note, except `memory/` cards. The dream lists these candidates under the batch with their path, date and
+a 200-character excerpt, sorted by path, and adds them to the allow-list. A supersession may still name
+only a note the LLM was shown (batch or candidate) or a `memory/` card; any other path is skipped and
+returned in `supersessions_skipped`.
+
+- **Needs the vector index:** with no index there are no candidates, and the dream behaves as before.
+  The eval now indexes the vault before dream mode, and again after it.
+- **Prompt cost:** the candidate lines count against the same prompt budget as the notes. With the stub
+  run below, the prompt grows by about 2,000 tokens per call at 25 notes per call. The worst case is
+  25 × 3 lines of about 70 tokens each, or roughly 5,000 tokens.
+- **A v1 superseded as a candidate leaves the queue.** It never gets its own fact card.
+
+Stub-LLM measurement: the stub supersedes every v1/v2 pair whose paths both appear in the prompt,
+plus one wrong pick per call. The 100-entity vault uses seed 0 and 25 notes per call.
+
+| Retrieval | Correct supersessions | Precision | LLM calls | Prompt tokens per call |
+|---|---|---|---|---|
+| before #345 (batch only) | 3 / 100 | 0.214 | 11 | 1,743 |
+| after, real index (fastembed + LanceDB) | 71 / 100 | 0.887 | 9 | 3,765 |
+
+In the after row, most misses come from the query rather than k. The query is the whole batch note, and
+the note's unrelated sentences dilute it. A check run before the dream, querying each v2 note's body,
+found that v1 is missing from the 20-hit pool for 28 of 100 entities. For another 37, v1 ranks 4th to
+20th.
+
+`tests/unit/test_facts_eval.py::test_dream_wiring_with_stub_llm` runs a 20-entity version with a lexical
+stand-in for the index. It gets recall 1.0 and asserts at least 0.8; main gets 0.1. Real-LLM numbers are
+still pending a run with a key (see below).
 
 ## Running it
 
