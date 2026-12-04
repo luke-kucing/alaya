@@ -1,6 +1,6 @@
 # Note-vault retrieval with graph expansion
 
-**alaya `main` (`e3ae650`), 2026-12-04. Synthetic 1,000-note vaults, seed 0, embedder `embeddinggemma-300m`, local CPU run.**
+**alaya `main` (`0716f87`) + #339, 2026-12-04. Synthetic 1,000-note vaults, seed 0, embedder `embeddinggemma-300m`, local CPU run.**
 
 LongMemEval and LoCoMo are chat logs with no `[[wikilinks]]`, so they never exercise graph
 expansion. This eval generates a vault that does (`tests/eval/vault/generate.py`) and scores
@@ -60,30 +60,30 @@ Both vaults have 1,150 chunks and index in about 40 s.
 
 | link mode | variant | hops | recall@5 | recall@10 | gold@1k | gold@2k | gold@4k | tokens@4k | median ms |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| zk | search | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 768 | 45.6 |
-| zk | search | 1 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 1060 | 47.2 |
-| zk | search | 2 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 1083 | 47.2 |
-| zk | **search+graph** | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 641 | 45.9 |
-| zk | **search+graph** | 1 | 0.300 | **0.740** | 0.880 | 0.880 | 0.880 | 882 | 47.5 |
-| zk | **search+graph** | 2 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 903 | 47.7 |
-| zk | recall | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 3367 | 57.3 |
-| zk | recall | 1 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 3905 | 59.2 |
-| zk | recall | 2 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 3919 | 59.6 |
-| zk | **recall+ppr** | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 3714 | 71.0 |
-| zk | **recall+ppr** | 1 | 0.520 | **0.860** | 0.840 | 0.920 | 0.920 | 3910 | 73.1 |
-| zk | **recall+ppr** | 2 | 0.020 | 0.020 | 0.020 | 0.020 | 0.020 | 3912 | 73.9 |
-| obsidian | search | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 782 | 45.7 |
-| obsidian | search | 1 | 0.000 | 0.000 | 0.020 | 0.020 | 0.020 | 1015 | 47.2 |
-| obsidian | search | 2 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 1055 | 47.2 |
-| obsidian | **search+graph** | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 666 | 46.3 |
-| obsidian | **search+graph** | 1 | 0.140 | **0.200** | 0.280 | 0.280 | 0.280 | 878 | 47.2 |
-| obsidian | **search+graph** | 2 | 0.000 | 0.000 | 0.020 | 0.020 | 0.020 | 903 | 47.5 |
-| obsidian | recall | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 3349 | 56.8 |
-| obsidian | recall | 1 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 3909 | 58.1 |
-| obsidian | recall | 2 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 3917 | 58.8 |
-| obsidian | **recall+ppr** | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 3730 | 71.2 |
-| obsidian | **recall+ppr** | 1 | 0.360 | **0.700** | 0.640 | 0.820 | 0.860 | 3912 | 72.7 |
-| obsidian | **recall+ppr** | 2 | 0.020 | 0.020 | 0.020 | 0.020 | 0.020 | 3918 | 73.5 |
+| zk | search | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1231 | 45.2 |
+| zk | search | 1 | 0.000 | 0.000 | 0.000 | 0.020 | 0.020 | 1839 | 46.4 |
+| zk | search | 2 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 1787 | 46.9 |
+| zk | **search+graph** | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1072 | 45.8 |
+| zk | **search+graph** | 1 | 0.340 | **0.740** | 0.760 | 0.860 | 0.860 | 1563 | 46.8 |
+| zk | **search+graph** | 2 | 0.000 | **0.000** | 0.000 | 0.000 | 0.000 | 1524 | 47.3 |
+| zk | recall | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 3895 | 57.3 |
+| zk | recall | 1 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 3938 | 58.3 |
+| zk | recall | 2 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 3966 | 59.2 |
+| zk | **recall+ppr** | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 3919 | 72.8 |
+| zk | **recall+ppr** | 1 | 0.740 | **0.900** | 0.820 | 0.920 | 1.000 | 3955 | 74.7 |
+| zk | **recall+ppr** | 2 | 0.020 | **0.260** | 0.040 | 0.680 | 0.840 | 3951 | 75.3 |
+| obsidian | search | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1209 | 45.8 |
+| obsidian | search | 1 | 0.000 | 0.000 | 0.000 | 0.020 | 0.020 | 1853 | 46.4 |
+| obsidian | search | 2 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 1793 | 46.7 |
+| obsidian | **search+graph** | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1068 | 45.9 |
+| obsidian | **search+graph** | 1 | 0.120 | **0.180** | 0.220 | 0.240 | 0.240 | 1614 | 46.8 |
+| obsidian | **search+graph** | 2 | 0.000 | **0.000** | 0.000 | 0.020 | 0.020 | 1561 | 47.0 |
+| obsidian | recall | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 3903 | 56.8 |
+| obsidian | recall | 1 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 3967 | 57.7 |
+| obsidian | recall | 2 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 3955 | 58.4 |
+| obsidian | **recall+ppr** | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 3917 | 73.8 |
+| obsidian | **recall+ppr** | 1 | 0.720 | **0.960** | 0.800 | 0.980 | 1.000 | 3952 | 75.0 |
+| obsidian | **recall+ppr** | 2 | 0.020 | **0.140** | 0.020 | 0.500 | 0.720 | 3956 | 75.6 |
 
 `anchor@10` is 1.000 in every row: retrieval always finds the note the query names. Every miss
 below is a graph miss, not a retrieval miss.
@@ -93,26 +93,44 @@ below is a graph miss, not a retrieval miss.
 1. **Without the graph, link-only answers are unreachable.** Both baselines score 0 on 1-hop and
    2-hop queries, and the generator guarantees there is nothing lexical to find.
 2. **Both graph features recover 1-hop answers in zk.** recall@10 on 1-hop queries is 0.74 with
-   `expand_with_graph` and 0.86 with PPR, and PPR puts the gold note in a 2k budget 92% of the time.
-   Neither hurts direct queries. The cost is roughly 0 ms for `expand_with_graph` and about 14 ms for PPR.
+   `expand_with_graph` and 0.90 with PPR, and PPR puts the gold note in a 2k budget 92% of the time.
+   Neither hurts direct queries. The cost is roughly 0 ms for `expand_with_graph` and about 16 ms for PPR.
 3. **`search_notes(graph_expand=True)` is mostly broken on Obsidian vaults.** 1-hop recall@10 is
-   0.20 on Obsidian against 0.74 on zk. The cause is that `search_notes` calls
+   0.18 on Obsidian against 0.74 on zk. The cause is that `search_notes` calls
    `expand_with_graph(results, vault, cache=cache)` without `link_resolution`, so it runs in TITLE
    mode on every vault. There, links are keyed by the case-sensitive cache title, which is the stem.
    This has two effects:
    - The `Overview.md` stem collisions all map to one project, so project hits are 0 of 30.
-   - Lowercase `[[plover relay]]` links miss, so service hits are 10 of 20.
+   - Lowercase `[[plover relay]]` links miss, so service hits are 9 of 20.
 
    The function itself handles Obsidian correctly when given `LinkResolution.FILENAME` (#328/#330),
    so the fix belongs at the `search_notes` call site, like `vault_graph` in `tools/graph.py`.
    It is not fixed in this PR.
-4. **PPR does not reach 2 hops.** It scores 0.02 in both modes. PPR seeds from the top two hits
-   and keeps at most five new notes. The likely cause, which is not yet traced, is that mass from
-   the anchor spreads over its 1-hop neighbours, and over tag and entity nodes shared by every
-   person note, before it reaches the owner or lead.
-5. **PPR is weaker on Obsidian at 1 hop (0.70 vs 0.86).** Its graph resolves link targets by
-   lowercase stem with last-writer-wins, so links to `Overview` collisions resolve to one project:
-   18 of 30 project hits on Obsidian against 22 of 27 on zk.
+4. **PPR reaches 2 hops only some of the time** (recall@10 0.26 zk, 0.14 Obsidian; 0.34 and 0.24
+   on seed 1). The gold note *is* in the gold@2k/4k budget 50-84% of the time. Traced in #339:
+   - On zk, the 2-hop gold was always in PPR's top 15 but never in its top 5, so
+     `max_expansion=5` cut it on every query. It is now 10.
+   - PPR mass falls about 3x per hop, so every 1-hop neighbour of a seed outranks a 2-hop note. An
+     incident links its service *and* its responders, so the owner is about the 4th graph note
+     from the anchor alone. This is inherent to PPR: it has no idea which relation the query
+     follows, so nothing structural lifts the owner above a responder.
+   - The second seed is a lookalike decoy (another incident) that used to get a fixed 0.8 of the
+     anchor's seed mass, adding its own 1-hop neighbours ahead of the gold. Seeds are now weighted by
+     retrieval score, as in HippoRAG 2.
+   - New graph notes were scored at `0.85 * top * ppr/top_ppr`, which put a 2-hop note (~0.35 of the
+     top PPR) below most direct hits. They now use the fourth root of that ratio, so 1- and 2-hop
+     notes can outrank weak direct hits but never the top hit. **The cost is displacement:** on
+     0-hop queries, 3.8 of the 10 direct (`recall`) top-10 notes stay in the `recall+ppr` top 10,
+     against 6.4 before. This eval has no query whose gold is a direct hit at rank 2-10, so it cannot
+     say whether that loses answers; real vaults with several relevant direct hits may.
+
+   The rest of the 2-hop gap is the 1-hop fan-out above; closing it needs a query-aware signal
+   (relation types or a reranker over graph notes), not PPR tuning.
+5. **Obsidian 1-hop now matches zk** (0.96 vs 0.90; it was 0.76 vs 0.86 before this fix). The gap
+   was not link resolution (#340 fixed that). In all 12 Obsidian misses before the fix the anchor
+   was the top hit; 9 golds were expanded but scored below the 10th note, and 3 were not in the top 20
+   at all. The fourth-root score and the wider cut recover them. The PPR overhead over `recall`
+   went from 15-16 ms to 16-17 ms (five more excerpt reads).
 
 ## Reproduce
 

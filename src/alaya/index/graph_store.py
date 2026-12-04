@@ -650,13 +650,18 @@ class SqliteGraphStore:
         seed_paths: list[str],
         *,
         seed_terms: list[str] | None = None,
+        seed_weights: list[float] | None = None,
         max_chapter: int | None = None,
         as_of: str | None = None,
         limit: int = 10,
         damping: float = 0.85,
         iterations: int = 20,
     ) -> list[dict[str, Any]]:
-        """HippoRAG-2 style time-gated Personalized PageRank returning ranked note paths."""
+        """HippoRAG-2 style time-gated Personalized PageRank returning ranked note paths.
+
+        *seed_weights* (one per seed path, e.g. retrieval scores) sets each seed's
+        share of the restart mass; without it, mass decays gently with seed rank.
+        """
         nodes, edges = self._load_resolved_graph(max_chapter=max_chapter, as_of=as_of)
         if not edges:
             return []
@@ -672,7 +677,7 @@ class SqliteGraphStore:
             nid = f"note:{path}"
             if nid in id_to_idx:
                 # Top-ranked retrieval hits carry more seed mass
-                v[id_to_idx[nid]] += 1.0 / (1.0 + 0.25 * rank)
+                v[id_to_idx[nid]] += seed_weights[rank] if seed_weights else 1.0 / (1.0 + 0.25 * rank)
 
         if seed_terms:
             norm_terms = [_norm_key(t) for t in seed_terms if len(t.strip()) >= 3]
