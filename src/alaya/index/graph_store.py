@@ -24,7 +24,13 @@ from typing import Any
 
 import numpy as np
 
-from alaya.vault import extract_wikilinks, parse_frontmatter
+from alaya.vault import (
+    extract_wikilinks,
+    parse_frontmatter,
+    pick_wikilink_path,
+    stem_groups,
+    wikilink_stem,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -507,8 +513,16 @@ class SqliteGraphStore:
                 label_to_note[_norm_key(path)] = nid
                 label_to_note[_norm_key(str(Path(path).with_suffix("")))] = nid
 
+        note_paths = [n["path"] for n in nodes.values() if n["kind"] == "note" and n["path"]]
+        candidates_for = stem_groups([p for p in note_paths if p.endswith(".md")])
+
         def resolve(nid: str) -> str:
             if nid.startswith("link:"):
+                # Same-stem notes: resolve as Obsidian does instead of letting the last one win (#340).
+                label = nodes.get(nid, {}).get("label") or nid[5:]
+                cands = candidates_for(wikilink_stem(label))
+                if len(cands) > 1 and f"note:{pick_wikilink_path(label, cands)}" in nodes:
+                    return f"note:{pick_wikilink_path(label, cands)}"
                 return label_to_note.get(nid[5:], nid)
             if nid.startswith("entity:"):
                 return label_to_note.get(nid[7:], nid)
