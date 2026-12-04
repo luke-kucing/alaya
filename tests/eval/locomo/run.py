@@ -15,6 +15,10 @@ every QA question is evaluated with ``memory_recall(question, budget_tokens=N)``
 - ``abstain_rate`` on adversarial (category 5) questions, whose premise is false,
   next to ``false_abstain_rate`` on categories 1-4 (share returning nothing).
   Pass ``--no-include-adversarial`` to skip category 5.
+- ``--answer`` (needs ``OPENAI_API_KEY``): end-to-end J-score. A reader LLM answers from the
+  recalled context and a judge grades it with Mem0's LoCoMo prompts (``tests/eval/answer.py``,
+  docs/benchmarks/accuracy.md), plus ``oracle`` (gold sessions) and ``full-context`` rows.
+  Category 5 is never answered, as in Mem0's protocol.
 
     make eval-locomo
     uv run python -m tests.eval.locomo.run --budgets 500,1000,2000,4000
@@ -38,6 +42,16 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from tests.eval.answer import (
+    CONTEXT_WINDOW,
+    DEFAULT_MODEL,
+    MEM0_READER_MAX_TOKENS,
+    Answerer,
+    accuracy_markdown,
+    accuracy_summary,
+    answer_all,
+    make_answerer,
+)
 from tests.eval.longmemeval.run import FLOORS, abstention_markdown, abstention_summary
 
 HERE = Path(__file__).parent
@@ -66,6 +80,9 @@ VARIANTS: dict[str, dict[str, Any]] = {
     **{f"floor-{p}": {"min_score": p, "rerank": True} for p in FLOORS},
 }
 _BASELINE_NOTES = 20
+ADVERSARIAL = 5  # no gold answer; Mem0's J-score skips it
+# Full-context row only when the whole conversation, the prompt and the answer fit the window.
+_FULL_CONTEXT_MAX = CONTEXT_WINDOW - MEM0_READER_MAX_TOKENS - 1_000
 
 _RECALLED_RE = re.compile(r"^### .*?`sessions/([^`]+)\.md`", re.MULTILINE)
 _DIA_ID_RE = re.compile(r"[A-Za-z]+\d+:\d+")
@@ -211,8 +228,13 @@ def run_sample(
     *,
     include_adversarial: bool = True,
     max_qa_per_conv: int | None = None,
+    answerer: Answerer | None = None,
+    answers: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Index one LoCoMo conversation and evaluate all its QA pairs across variants & budgets."""
+    """Index one LoCoMo conversation and evaluate all its QA pairs across variants & budgets.
+
+    With *answerer*, graded answers for categories 1-4 go to *answers*: per (variant, budget),
+    plus ``oracle`` (gold sessions) and ``full-context`` (whole conversation) rows."""
     from alaya.index.embedder import clear_query_cache
     from alaya.index.reindex import reindex_all
     from alaya.index.store import get_store, reset_store
@@ -231,6 +253,8 @@ def run_sample(
 
     rows: list[dict[str, Any]] = []
     latencies: list[dict[str, Any]] = []
+    notes: dict[str, str] = {}
+    jobs: list = []
 
     with tempfile.TemporaryDirectory(prefix="alaya-locomo-") as tmp:
         vault = Path(tmp)
@@ -240,6 +264,7 @@ def run_sample(
             stem = session_stem(num)
             note_text = format_session_note(num, when, turns, speaker_a, speaker_b)
             conv_tokens += count_tokens(note_text)
+            notes[stem] = note_text
             (vault / "sessions" / f"{stem}.md").write_text(note_text)
             for turn in turns:
                 did = str(turn.get("dia_id") or "").strip().upper()
@@ -326,8 +351,13 @@ def run_sample(
                             "conv_tokens": conv_tokens,
                             "context_tokens": count_tokens(out),
                             **metrics,
-                            **({"is_abstention": True} if cat_num == 5 else {}),
+                            **({"is_abstention": True} if cat_num == ADVERSARIAL else {}),
                         })
+                        if answerer and cat_num != ADVERSARIAL:
+                            jobs.append(({"sample_id": sample_id, "qa_idx": qa_idx, "category": category,
+                                          "variant": variant, "budget": budget,
+                                          "context_tokens": rows[-1]["context_tokens"]},
+                                         partial(answerer.locomo, qa, out)))
                 latencies.append({
                     "sample_id": sample_id,
                     "qa_idx": qa_idx,
@@ -336,13 +366,39 @@ def run_sample(
                     "query_ms": round(seen.get("ms", 0.0), 1),
                 })
         reset_store()
+    if answerer:
+        jobs += context_jobs(sample_id, qa_items, notes, dia_to_session, conv_tokens, answerer)
+        answers += answer_all(jobs)
     return rows, latencies, conv_cost
+
+
+def context_jobs(sample_id: str, qa_items: list[dict[str, Any]], notes: dict[str, str],
+                 dia_to_session: dict[str, str], conv_tokens: int, answerer: Answerer) -> list:
+    """``oracle`` (gold evidence sessions, the ceiling) and ``full-context`` (every session) jobs, categories 1-4."""
+    from alaya.tokens import count_tokens
+
+    full = "\n\n".join(notes.values()) if conv_tokens <= _FULL_CONTEXT_MAX else ""
+    jobs = []
+    for qa_idx, qa in enumerate(qa_items):
+        cat_num = int(qa.get("category", 0))
+        if cat_num == ADVERSARIAL or not str(qa.get("question") or "").strip():
+            continue
+        gold = dict.fromkeys(dia_to_session[d] for d in parse_evidence_ids(qa.get("evidence")) if d in dia_to_session)
+        base = {"sample_id": sample_id, "qa_idx": qa_idx, "category": CATEGORY_NAMES.get(cat_num, f"cat-{cat_num}"),
+                "budget": 0}
+        for variant, context in (("oracle", "\n\n".join(notes[s] for s in sorted(gold))), ("full-context", full)):
+            if context:
+                jobs.append(({**base, "variant": variant, "context_tokens": count_tokens(context)},
+                             partial(answerer.locomo, qa, context)))
+    return jobs
 
 
 def summarize(
     rows: list[dict[str, Any]],
     latencies: list[dict[str, Any]],
     conv_costs: list[dict[str, Any]],
+    answers: list[dict[str, Any]] | None = None,
+    answer_model: str = "",
 ) -> dict[str, Any]:
     groups: dict[tuple[str, int, str], list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
@@ -394,8 +450,15 @@ def summarize(
             "mean_chunks": round(sum(c["chunks"] for c in conv_costs) / nc),
             "total_index_seconds": round(sum(c["index_seconds"] for c in conv_costs), 2),
         }
-    return {"rows": summary_rows, "timing": timing_rows, "cost": cost,
-            "abstention": abstention_summary(rows)}
+    out = {"rows": summary_rows, "timing": timing_rows, "cost": cost, "abstention": abstention_summary(rows)}
+    if answers:
+        out["accuracy"] = accuracy_summary(answers, answer_groups, answer_model)
+    return out
+
+
+def answer_groups(a: dict[str, Any]) -> list[str]:
+    """J-score groups; adversarial (category 5) is out of accuracy, as in Mem0's protocol."""
+    return [] if a["category"] == CATEGORY_NAMES[ADVERSARIAL] else ["all", a["category"]]
 
 
 def markdown(summary: dict[str, Any], meta: dict[str, Any]) -> str:
@@ -423,6 +486,8 @@ def markdown(summary: dict[str, Any], meta: dict[str, Any]) -> str:
             lines.append(f"| `{t['variant']}` | {t['n']} | {t['median_query_ms']} | {t['p95_query_ms']} |")
         lines.append("")
 
+    if summary.get("accuracy"):
+        lines += accuracy_markdown(summary["accuracy"], meta.get("answer_model", ""))
     if summary.get("abstention"):
         lines += abstention_markdown(summary["abstention"])
 
@@ -449,7 +514,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--include-adversarial", action=argparse.BooleanOptionalAction, default=True,
                         help="evaluate category 5 (adversarial, unanswerable) questions (default: on)")
     parser.add_argument("--out-stem", type=str, default=None)
+    parser.add_argument("--answer", action="store_true",
+                        help="also answer and grade categories 1-4 with an LLM reader + judge (needs OPENAI_API_KEY)")
+    parser.add_argument("--answer-model", default=DEFAULT_MODEL, help="reader and judge model for --answer")
     args = parser.parse_args(argv)
+    answerer = make_answerer(args.answer_model) if args.answer else None
+    if args.answer and answerer is None:
+        print("--answer needs OPENAI_API_KEY.", file=sys.stderr)
+        return 2
 
     if not args.data.exists():
         print(f"No data at {args.data}. Run `make eval-locomo-data` first.", file=sys.stderr)
@@ -472,6 +544,7 @@ def main(argv: list[str] | None = None) -> int:
     all_rows: list[dict[str, Any]] = []
     all_latencies: list[dict[str, Any]] = []
     conv_costs: list[dict[str, Any]] = []
+    answers: list[dict[str, Any]] = []
 
     for idx, sample in enumerate(samples):
         rows, lats, cost = run_sample(
@@ -481,12 +554,14 @@ def main(argv: list[str] | None = None) -> int:
             variants,
             include_adversarial=args.include_adversarial,
             max_qa_per_conv=args.max_qa_per_conv,
+            answerer=answerer,
+            answers=answers,
         )
         all_rows.extend(rows)
         all_latencies.extend(lats)
         conv_costs.append(cost)
 
-    summary = summarize(all_rows, all_latencies, conv_costs)
+    summary = summarize(all_rows, all_latencies, conv_costs, answers, args.answer_model)
     sha = subprocess.run(
         ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=False,
     ).stdout.strip() or "nogit"
@@ -499,6 +574,7 @@ def main(argv: list[str] | None = None) -> int:
         ) else "",
         "include_adversarial": args.include_adversarial,
         "minutes": round((time.monotonic() - t0) / 60, 2),
+        **({"answer_model": args.answer_model} if args.answer else {}),
     }
 
     md = markdown(summary, meta)
@@ -506,7 +582,7 @@ def main(argv: list[str] | None = None) -> int:
     stem_name = args.out_stem or f"{meta['date']}-{sha}-locomo-{meta['embedder']}"
     out_md = RESULTS / f"{stem_name}.md"
     out_md.write_text(md)
-    out_md.with_suffix(".json").write_text(json.dumps({"meta": meta, "summary": summary}, indent=1))
+    out_md.with_suffix(".json").write_text(json.dumps({"meta": meta, "summary": summary, "answers": answers}, indent=1))
     print(md)
     return 0
 

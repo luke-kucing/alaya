@@ -8,7 +8,10 @@ on whether the gold evidence sessions are among the notes it returned:
 - recall_all: every evidence session returned
 - evidence_hit: at least one gold ``has_answer`` turn appears in the recalled chunks
 
-No LLM or API key is needed. Abstention questions (``*_abs``) have no evidence
+No LLM or API key is needed. With ``--answer`` (needs ``OPENAI_API_KEY``), a reader LLM also
+answers each question from the recalled context and a judge grades it, using LongMemEval's
+official prompts (``tests/eval/answer.py``, docs/benchmarks/accuracy.md); an ``oracle`` row
+answers from the gold sessions only. Abstention questions (``*_abs``) have no evidence
 sessions; they are scored on ``abstain_rate`` (share returning nothing), next to
 ``false_abstain_rate`` on answerable questions. Pass ``--no-include-abstention``
 to skip them. Full output goes to a log file; only the summary is printed.
@@ -33,6 +36,8 @@ from datetime import date
 from functools import lru_cache, partial
 from pathlib import Path
 from unittest.mock import patch
+
+from tests.eval.answer import DEFAULT_MODEL, Answerer, accuracy_markdown, accuracy_summary, answer_all, make_answerer
 
 HERE = Path(__file__).parent
 DATA = HERE / "data" / "longmemeval_s_cleaned.json"
@@ -191,8 +196,16 @@ def abstention_markdown(summary: list[dict]) -> list[str]:
     return lines + [""]
 
 
-def summarize(rows: list[dict], retrieval: list[dict] | None = None, questions: list[dict] | None = None) -> dict:
-    """Mean recall per (variant, budget), overall and per question type, plus cost, ranked recall, and abstention."""
+def answer_groups(a: dict) -> list[str]:
+    """Upstream scores abstention questions in overall and in their type; they also get their own row."""
+    return ["all", a["question_type"]] + (["abstention"] if a.get("is_abstention") else [])
+
+
+def summarize(rows: list[dict], retrieval: list[dict] | None = None, questions: list[dict] | None = None,
+              answers: list[dict] | None = None, answer_model: str = "") -> dict:
+    """Mean recall per (variant, budget), overall and per question type, plus cost, ranked recall, and abstention.
+
+    With *answers* (``--answer``), adds end-to-end QA accuracy per (variant, budget, type)."""
     answerable = [r for r in rows if not r.get("is_abstention")]
 
     groups: dict[tuple, list[dict]] = defaultdict(list)
@@ -237,6 +250,8 @@ def summarize(rows: list[dict], retrieval: list[dict] | None = None, questions: 
     result = {"rows": out, "ranked": ranked_rows, "cost": cost}
     if rows:
         result["abstention"] = abstention_summary(rows)
+    if answers:
+        result["accuracy"] = accuracy_summary(answers, answer_groups, answer_model)
     return result
 
 
@@ -261,6 +276,8 @@ def markdown(summary: dict, meta: dict) -> str:
             lines.append(f"| {r['variant']} | {r['recall_any@5']:.3f} | {r['recall_all@5']:.3f} | "
                          f"{r['recall_any@10']:.3f} | {r['recall_all@10']:.3f} | {r['median_query_ms']} | {r['p95_query_ms']} |")
         lines.append("")
+    if summary.get("accuracy"):
+        lines += accuracy_markdown(summary["accuracy"], meta.get("answer_model", ""))
     if summary.get("abstention"):
         lines += abstention_markdown(summary["abstention"])
     has_evidence = any("evidence_hit" in r for r in summary["rows"])
@@ -349,8 +366,11 @@ def _warmup_models(variants: dict[str, dict]) -> None:
         _get_cross_encoder()
 
 
-def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> tuple[list[dict], list[dict], dict]:
-    """Rows per (variant, budget), ranked retrieval per variant, and per-question cost."""
+def run_question(entry: dict, budgets: list[int], variants: dict[str, dict], answerer: Answerer | None = None,
+                 answers: list[dict] | None = None) -> tuple[list[dict], list[dict], dict]:
+    """Rows per (variant, budget), ranked retrieval per variant, and per-question cost.
+
+    With *answerer*, graded answers per (variant, budget), plus an ``oracle`` row, go to *answers*."""
     from alaya.index import corrective as corrective_mod
     from alaya.index.embedder import clear_query_cache
     from alaya.index.reindex import reindex_all
@@ -363,6 +383,9 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
     gold = [note_name(s) for s in entry.get("answer_session_ids") or []]
     ans_turns = _answer_turns(entry)
     rows, retrieval = [], []
+    jobs: list = []
+    base = {"question_id": entry["question_id"], "question_type": entry["question_type"],
+            **({"is_abstention": True} if is_abs else {})}
     with tempfile.TemporaryDirectory(prefix="alaya-lme-") as tmp:
         vault = Path(tmp)
         (vault / "sessions").mkdir()
@@ -469,6 +492,10 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
                     else:
                         row["evidence_hit"] = evidence_hit(out, ans_turns)
                     rows.append(row)
+                    if answerer:
+                        jobs.append(({**base, "variant": variant, "budget": budget,
+                                      "context_tokens": row["context_tokens"]},
+                                     partial(answerer.longmemeval, entry, out)))
             ranked = list(dict.fromkeys(Path(h["path"]).stem for h in seen.get("hits") or []))[:20]
             ret_entry = {"question_id": entry["question_id"], "question_type": entry["question_type"],
                          "variant": variant, "gold": gold, "ranked": ranked,
@@ -477,7 +504,26 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
                 ret_entry["is_abstention"] = True
             retrieval.append(ret_entry)
         reset_store()  # drop this vault's LanceDB handle before the next
+    if answerer:
+        answers += answer_all(jobs + oracle_job(entry, base, answerer))
     return rows, retrieval, cost
+
+
+def oracle_job(entry: dict, base: dict, answerer: Answerer) -> list[tuple[dict, partial]]:
+    """The ceiling: gold sessions only, in haystack order, as the notes alaya indexed them.
+
+    There is no full-context row: a LongMemEval-S haystack (~115k tokens) plus prompt and answer
+    does not reliably fit gpt-4o-mini's 128k window, and upstream truncates it, a different test.
+    """
+    from alaya.tokens import count_tokens
+
+    gold = set(entry.get("answer_session_ids") or [])
+    oracle = "\n\n".join(session_note(sid, when, turns) for sid, when, turns in zip(
+        entry["haystack_session_ids"], entry["haystack_dates"], entry["haystack_sessions"]) if sid in gold)
+    if not oracle:  # no gold sessions: upstream's oracle has nothing to show either
+        return []
+    return [({**base, "variant": "oracle", "budget": 0, "context_tokens": count_tokens(oracle)},
+             partial(answerer.longmemeval, entry, oracle))]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -491,9 +537,16 @@ def main(argv: list[str] | None = None) -> int:
                    help="evaluate the *_abs abstention questions (default: on)")
     p.add_argument("--shard", default=None, help="run only shard I of N, as I/N (0-based), for CI fan-out")
     p.add_argument("--merge", nargs="+", type=Path, default=None, help="merge shard JSON files and summarize")
+    p.add_argument("--answer", action="store_true",
+                   help="also answer and grade each question with an LLM reader + judge (needs OPENAI_API_KEY)")
+    p.add_argument("--answer-model", default=DEFAULT_MODEL, help="reader and judge model for --answer")
     args = p.parse_args(argv)
     if args.merge:
         return merge(args.merge)
+    answerer = make_answerer(args.answer_model) if args.answer else None
+    if args.answer and answerer is None:
+        print("--answer needs OPENAI_API_KEY.", file=sys.stderr)
+        return 2
 
     if not args.data.exists():
         print(f"No data at {args.data}. Run `make eval-data` first.", file=sys.stderr)
@@ -524,10 +577,10 @@ def main(argv: list[str] | None = None) -> int:
 
     _warmup_models(variants)
     start = time.monotonic()
-    rows, retrieval, costs = [], [], []
+    rows, retrieval, costs, answers = [], [], [], []
     for i, entry in enumerate(questions, 1):
         logger.info("question %d/%d %s", i, len(questions), entry["question_id"])
-        r, ret, cost = run_question(entry, budgets, variants)
+        r, ret, cost = run_question(entry, budgets, variants, answerer, answers)
         rows += r
         retrieval += ret
         costs.append(cost)
@@ -542,10 +595,12 @@ def main(argv: list[str] | None = None) -> int:
         "reranker": os.environ.get("ALAYA_RERANKER_MODEL", DEFAULT_RERANKER_MODEL) if needs_ce else None,
         "include_abstention": args.include_abstention,
         "minutes": round((time.monotonic() - start) / 60, 1),
+        **({"answer_model": args.answer_model} if args.answer else {}),
     }
-    summary = summarize(rows, retrieval, costs)
+    summary = summarize(rows, retrieval, costs, answers, args.answer_model)
     Path(f"{stem}.json").write_text(json.dumps(
-        {"meta": meta, "summary": summary, "rows": rows, "retrieval": retrieval, "questions": costs}, indent=1))
+        {"meta": meta, "summary": summary, "rows": rows, "retrieval": retrieval, "questions": costs,
+         "answers": answers}, indent=1))
     text = markdown(summary, meta)
     Path(f"{stem}.md").write_text(text)
     print(text)
@@ -559,14 +614,16 @@ def merge(paths: list[Path]) -> int:
     rows = [r for d in parts for r in d["rows"]]
     retrieval = [r for d in parts for r in d.get("retrieval", [])]
     costs = [q for d in parts for q in d.get("questions", [])]
+    answers = [a for d in parts for a in d.get("answers", [])]
     first = parts[0]["meta"]
     meta = {**first, "questions": len(costs) or sum(d["meta"]["questions"] for d in parts),
             "shards": len(parts), "minutes": max(d["meta"]["minutes"] for d in parts)}
-    summary = summarize(rows, retrieval, costs)
+    summary = summarize(rows, retrieval, costs, answers, meta.get("answer_model", ""))
     stem = RESULTS / f"{meta['date']}-{meta['git_sha']}"
     RESULTS.mkdir(parents=True, exist_ok=True)
     Path(f"{stem}.json").write_text(json.dumps(
-        {"meta": meta, "summary": summary, "rows": rows, "retrieval": retrieval, "questions": costs}, indent=1))
+        {"meta": meta, "summary": summary, "rows": rows, "retrieval": retrieval, "questions": costs,
+         "answers": answers}, indent=1))
     text = markdown(summary, meta)
     Path(f"{stem}.md").write_text(text)
     print(text)

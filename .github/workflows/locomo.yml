@@ -19,6 +19,13 @@ on:
       sparse_model:
         description: "Optional learned-sparse encoder (blank = off, or minicoil, splade)"
         default: ""
+      answer:
+        description: "Also answer + grade categories 1-4 with an LLM reader and judge, Mem0's J-score (needs the OPENAI_API_KEY secret). gpt-4o-mini, 1,540 questions: about $3.20 per variant at budgets 500,1000,2000,4000, plus $6 for the oracle and full-context rows (about $25 for the 6 default variants). Check current pricing. The 6-variant default is ~80k calls / ~150M tokens and must finish in 6 h: on a rate-limited key, pass fewer variants."
+        type: boolean
+        default: false
+      answer_model:
+        description: "Reader and judge model for answer mode"
+        default: "gpt-4o-mini-2024-07-18"
 
 permissions:
   contents: read
@@ -27,7 +34,8 @@ jobs:
   locomo:
     name: LoCoMo (${{ inputs.embedding_model }})
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Answer mode adds about 80k reader + judge calls at the defaults (16 threads); 360 is the hosted-runner cap.
+    timeout-minutes: ${{ inputs.answer && 360 || 90 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -54,18 +62,29 @@ jobs:
           ALAYA_EMBEDDING_MODEL: ${{ inputs.embedding_model }}
           ALAYA_RERANKER_MODEL: ${{ inputs.reranker_model }}
           ALAYA_SPARSE_MODEL: ${{ inputs.sparse_model }}
+          ANSWER: ${{ inputs.answer }}
+          ANSWER_MODEL: ${{ inputs.answer_model }}
+          OPENAI_API_KEY: ${{ inputs.answer && secrets.OPENAI_API_KEY || '' }}
         run: |
           [[ "$ALAYA_EMBEDDING_MODEL" =~ ^[a-z0-9.-]+$ ]] || { echo "bad embedding_model"; exit 1; }
           [[ "$ALAYA_RERANKER_MODEL" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "bad reranker_model"; exit 1; }
           [[ -z "$ALAYA_SPARSE_MODEL" || "$ALAYA_SPARSE_MODEL" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "bad sparse_model"; exit 1; }
           [[ "$VARIANTS" =~ ^[a-z0-9.,-]+$ ]] || { echo "bad variants"; exit 1; }
           [[ "$BUDGETS" =~ ^[0-9,]+$ ]] || { echo "bad budgets"; exit 1; }
+          [[ "$ANSWER_MODEL" =~ ^[A-Za-z0-9._:-]+$ ]] || { echo "bad answer_model"; exit 1; }
+          ANSWER_FLAGS=()
+          if [ "$ANSWER" = "true" ]; then
+            [[ -n "$OPENAI_API_KEY" ]] || { echo "answer mode needs the OPENAI_API_KEY secret"; exit 1; }
+            ANSWER_FLAGS=(--answer --answer-model "$ANSWER_MODEL")
+          fi
           uv run --no-sync python -m tests.eval.locomo.run \
-            --variants "$VARIANTS" --budgets "$BUDGETS" | tee locomo-summary.md
+            --variants "$VARIANTS" --budgets "$BUDGETS" "${ANSWER_FLAGS[@]}" | tee locomo-summary.md
           cat locomo-summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: locomo-${{ inputs.embedding_model }}
-          path: tests/eval/results/*-locomo-*.md
+          path: |
+            tests/eval/results/*-locomo-*.md
+            tests/eval/results/*-locomo-*.json
           retention-days: 14
