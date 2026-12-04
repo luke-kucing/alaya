@@ -103,3 +103,36 @@ def test_summarize_scores_adversarial_as_unanswerable() -> None:
     all_row = next(r for r in summary["rows"] if r["category"] == "all")
     assert all_row["n"] == 2  # adversarial stays out of the answerable average
     assert "false_abstain_rate" in markdown(summary, {"date": "d", "git_sha": "x", "embedder": "e", "minutes": 0})
+
+
+def test_merge_shards_matches_single_run(tmp_path, monkeypatch) -> None:
+    import json
+
+    from tests.eval.locomo import run
+
+    monkeypatch.setattr(run, "RESULTS", tmp_path)
+    meta = {"date": "2026-12-04", "git_sha": "abc", "embedder": "e", "reranker": "", "minutes": 1.0}
+
+    def row(sid: str, i: int, hit: bool) -> dict:
+        return {"sample_id": sid, "qa_idx": i, "category": "single-hop", "variant": "base", "budget": 500,
+                "conv_tokens": 1000, "context_tokens": 100, "session_recall_any": hit,
+                "session_recall_all": hit, "evidence_hit_any": hit, "evidence_hit_all": hit, "returned": 1}
+
+    def lat(r: dict) -> dict:
+        return {k: r[k] for k in ("sample_id", "qa_idx", "category", "variant")} | {"query_ms": 10.0 * (r["qa_idx"] + 1)}
+
+    def cost(sid: str) -> dict:
+        return {"sample_id": sid, "sessions": 2, "conv_tokens": 1000, "chunks": 5, "index_seconds": 1.0}
+
+    # Shard 0 has one question, shard 1 has three: merged means must weight by question count.
+    shards = [[row("a", 0, True)], [row("b", i, False) for i in range(3)]]
+    for i, rows in enumerate(shards):
+        (tmp_path / f"s{i}.json").write_text(json.dumps({
+            "meta": {**meta, "minutes": 1.0 + i}, "rows": rows, "latencies": [lat(r) for r in rows],
+            "conversations": [cost(rows[0]["sample_id"])], "answers": []}))
+    assert run.merge([tmp_path / "s0.json", tmp_path / "s1.json"]) == 0
+    out = json.loads((tmp_path / "2026-12-04-abc-locomo-e.json").read_text())
+    every = [r for rs in shards for r in rs]
+    assert out["summary"] == run.summarize(every, [lat(r) for r in every], [cost("a"), cost("b")])
+    assert out["meta"]["shards"] == 2 and out["meta"]["minutes"] == 2.0
+    assert out["summary"]["rows"][0]["n"] == 4 and out["summary"]["rows"][0]["evidence_hit_any"] == 0.25
