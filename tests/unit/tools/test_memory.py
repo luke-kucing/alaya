@@ -552,3 +552,74 @@ class TestRelevanceMargin:
             memory.memory_recall("test", vault, relevance_margin=0.0)
         with pytest.raises(ValueError, match="relevance_margin"):
             memory.get_memory_context("test", vault, relevance_margin=-1.0)
+
+
+class TestMinScore:
+    # Logits 2.2 / -1.0 / -4.6 are probabilities ~0.90 / ~0.27 / ~0.01.
+    HITS = [
+        {"path": "a.md", "title": "A", "score": 0.90, "_logit": 2.2, "text": "alpha"},
+        {"path": "b.md", "title": "B", "score": 0.27, "_logit": -1.0, "text": "beta"},
+        {"path": "c.md", "title": "C", "score": 0.01, "_logit": -4.6, "text": "gamma"},
+    ]
+
+    def _recall(self, vault: Path, hits: list[dict], **kw) -> tuple[str, dict]:
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.index.reranker.can_rerank", return_value=True), \
+             patch("alaya.tools.search._run_corrective_search", return_value=hits) as mock_search:
+            out = memory.memory_recall("test", vault, **kw)
+        return out, mock_search.call_args.kwargs
+
+    def test_partial_keeps_hits_at_or_above_floor_and_forces_rerank(self, vault: Path) -> None:
+        out, kw = self._recall(vault, self.HITS, min_score=0.2)
+        assert kw["rerank"] is True
+        assert "a.md" in out and "b.md" in out
+        assert "c.md" not in out
+
+    def test_all_filtered_returns_nothing(self, vault: Path) -> None:
+        out, _ = self._recall(vault, self.HITS, min_score=0.95)
+        assert "No vault context found" in out
+        assert "sources: 0" in out
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.index.reranker.can_rerank", return_value=True), \
+             patch("alaya.tools.search._run_corrective_search", return_value=self.HITS):
+            assert memory.get_memory_context("test", vault, k=None, min_score=0.95) == []
+
+    def test_floor_uses_raw_logit_not_rounded_score(self, vault: Path) -> None:
+        # Both round to score 0.001; only the logit tells them apart.
+        hits = [
+            {"path": "a.md", "title": "A", "score": 0.001, "_logit": -6.5, "text": "alpha"},
+            {"path": "b.md", "title": "B", "score": 0.001, "_logit": -7.2, "text": "beta"},
+        ]
+        out, _ = self._recall(vault, hits, min_score=0.001)
+        assert "a.md" in out and "b.md" not in out
+
+    def test_hits_without_logit_are_kept(self, vault: Path) -> None:
+        # The reranker's exception fallback returns un-reranked hits; don't drop them all.
+        hits = [{"path": "a.md", "title": "A", "score": 0.016, "text": "alpha"}]
+        out, _ = self._recall(vault, hits, min_score=0.5)
+        assert "a.md" in out
+
+    def test_default_is_off(self, vault: Path) -> None:
+        out, kw = self._recall(vault, self.HITS)
+        assert kw["rerank"] is False
+        assert "c.md" in out
+
+    @pytest.mark.parametrize("bad", [0.0, 1.0, -0.1, 2.0, float("nan")])
+    def test_out_of_range_raises(self, vault: Path, bad: float) -> None:
+        with pytest.raises(ValueError, match="min_score"):
+            memory.memory_recall("test", vault, min_score=bad)
+        with pytest.raises(ValueError, match="min_score"):
+            memory.get_memory_context("test", vault, min_score=bad)
+
+    def test_without_reranker_raises(self, vault: Path) -> None:
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.index.reranker.can_rerank", return_value=False), \
+             pytest.raises(ValueError, match="reranker"):
+            memory.memory_recall("test", vault, min_score=0.1)
+
+    @pytest.mark.asyncio
+    async def test_mcp_tool_returns_error_for_invalid_value(self, vault: Path, backend) -> None:
+        test_mcp = FastMCP(name="alaya-test")
+        memory._register(test_mcp, vault, backend=backend)
+        tool = {t.name: t for t in await test_mcp.list_tools()}["memory_recall"]
+        assert tool.fn(query="q", min_score=1.5).startswith("ERROR [")

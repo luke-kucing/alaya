@@ -12,6 +12,9 @@ every QA question is evaluated with ``memory_recall(question, budget_tokens=N)``
 - ``evidence_hit_all``: every gold ``dia_id`` turn appears in recalled chunks
 - ``avg_context_tokens`` & compression ratio vs full conversation history
 - ``median_query_ms`` (local ONNX, $0 per query, zero LLM calls)
+- ``abstain_rate`` on adversarial (category 5) questions, whose premise is false,
+  next to ``false_abstain_rate`` on categories 1-4 (share returning nothing).
+  Pass ``--no-include-adversarial`` to skip category 5.
 
     make eval-locomo
     uv run python -m tests.eval.locomo.run --budgets 500,1000,2000,4000
@@ -35,6 +38,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from tests.eval.longmemeval.run import FLOORS, abstention_markdown, abstention_summary
+
 HERE = Path(__file__).parent
 DATA = HERE / "data" / "locomo10.json"
 RESULTS = HERE.parent / "results"
@@ -57,6 +62,8 @@ VARIANTS: dict[str, dict[str, Any]] = {
     "decide-rel-2": {"relevance_margin": 2.0, "rerank": True},
     "bm25": {"baseline": "bm25"},
     "dense": {"baseline": "dense"},
+    # Floors come from LongMemEval calibration; LoCoMo is the holdout, never tune them here.
+    **{f"floor-{p}": {"min_score": p, "rerank": True} for p in FLOORS},
 }
 _BASELINE_NOTES = 20
 
@@ -202,7 +209,7 @@ def run_sample(
     budgets: list[int],
     variants: dict[str, dict[str, Any]],
     *,
-    include_adversarial: bool = False,
+    include_adversarial: bool = True,
     max_qa_per_conv: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Index one LoCoMo conversation and evaluate all its QA pairs across variants & budgets."""
@@ -268,6 +275,7 @@ def run_sample(
             max_chunks_per_note = opts.pop("max_chunks_per_note", None)
             rerank = opts.pop("rerank", None)
             relevance_margin = opts.pop("relevance_margin", None)
+            min_score = opts.pop("min_score", None)
 
             fetch = memory.get_memory_context if baseline is None else partial(_baseline_context, baseline)
 
@@ -301,6 +309,8 @@ def run_sample(
                     recall_kw["rerank"] = rerank
                 if relevance_margin is not None:
                     recall_kw["relevance_margin"] = relevance_margin
+                if min_score is not None:
+                    recall_kw["min_score"] = min_score
 
                 with patch.object(search, "_run_corrective_search", partial(corrective, **opts)), \
                      patch.object(memory, "get_memory_context", fetch_once):
@@ -316,6 +326,7 @@ def run_sample(
                             "conv_tokens": conv_tokens,
                             "context_tokens": count_tokens(out),
                             **metrics,
+                            **({"is_abstention": True} if cat_num == 5 else {}),
                         })
                 latencies.append({
                     "sample_id": sample_id,
@@ -383,7 +394,8 @@ def summarize(
             "mean_chunks": round(sum(c["chunks"] for c in conv_costs) / nc),
             "total_index_seconds": round(sum(c["index_seconds"] for c in conv_costs), 2),
         }
-    return {"rows": summary_rows, "timing": timing_rows, "cost": cost}
+    return {"rows": summary_rows, "timing": timing_rows, "cost": cost,
+            "abstention": abstention_summary(rows)}
 
 
 def markdown(summary: dict[str, Any], meta: dict[str, Any]) -> str:
@@ -411,6 +423,9 @@ def markdown(summary: dict[str, Any], meta: dict[str, Any]) -> str:
             lines.append(f"| `{t['variant']}` | {t['n']} | {t['median_query_ms']} | {t['p95_query_ms']} |")
         lines.append("")
 
+    if summary.get("abstention"):
+        lines += abstention_markdown(summary["abstention"])
+
     lines += [
         "| variant | budget | category | n | session_recall_all | evidence_hit_any | evidence_hit_all | avg tokens | compression |",
         "|---|---|---|---|---|---|---|---|---|",
@@ -431,7 +446,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--variants", default="base,c1,trim-0.15,trim-0.25,bm25,dense")
     parser.add_argument("--max-convs", type=int, default=None)
     parser.add_argument("--max-qa-per-conv", type=int, default=None)
-    parser.add_argument("--include-adversarial", action="store_true")
+    parser.add_argument("--include-adversarial", action=argparse.BooleanOptionalAction, default=True,
+                        help="evaluate category 5 (adversarial, unanswerable) questions (default: on)")
     parser.add_argument("--out-stem", type=str, default=None)
     args = parser.parse_args(argv)
 
@@ -481,6 +497,7 @@ def main(argv: list[str] | None = None) -> int:
         "reranker": os.environ.get("ALAYA_RERANKER_MODEL", "") if any(
             o.get("rerank") for o in variants.values()
         ) else "",
+        "include_adversarial": args.include_adversarial,
         "minutes": round((time.monotonic() - t0) / 60, 2),
     }
 
@@ -489,6 +506,7 @@ def main(argv: list[str] | None = None) -> int:
     stem_name = args.out_stem or f"{meta['date']}-{sha}-locomo-{meta['embedder']}"
     out_md = RESULTS / f"{stem_name}.md"
     out_md.write_text(md)
+    out_md.with_suffix(".json").write_text(json.dumps({"meta": meta, "summary": summary}, indent=1))
     print(md)
     return 0
 

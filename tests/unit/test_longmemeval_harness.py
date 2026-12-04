@@ -2,8 +2,10 @@
 from pathlib import Path
 
 from tests.eval.longmemeval.run import (
+    VARIANTS,
     decided_context,
     evidence_hit,
+    markdown,
     note_name,
     recalled_sessions,
     sample,
@@ -149,4 +151,44 @@ def test_sample_and_summarize_abstention() -> None:
         {"variant": "base", "budget": 1000, "question_type": "t", "recall_any": False, "recall_all": False, "returned": 0, "context_tokens": 20, "is_abstention": True},
     ])
     assert len(s["rows"]) == 2  # "all" + "t" for answerable only
-    assert s["abstention"] == [{"variant": "base", "budget": 1000, "n": 1, "abstain_rate": 1.0, "avg_returned": 0.0, "avg_context_tokens": 20}]
+    assert s["abstention"] == [{"variant": "base", "budget": 1000, "n": 1, "abstain_rate": 1.0,
+                                "answerable_n": 1, "false_abstain_rate": 0.0,
+                                "avg_returned": 0.0, "avg_context_tokens": 20}]
+
+
+def _row(variant, returned, abstention=False, budget=1000):
+    r = {"variant": variant, "budget": budget, "question_type": "t", "recall_any": returned > 0,
+         "recall_all": returned > 0, "returned": returned, "context_tokens": 10 + 100 * returned}
+    return {**r, "is_abstention": True} if abstention else r
+
+
+def test_summarize_abstain_and_false_abstain_per_variant_and_budget() -> None:
+    rows = [
+        # floor: abstains on 2/2 unanswerable, but also on 1/4 answerable
+        _row("floor", 0, abstention=True), _row("floor", 0, abstention=True),
+        _row("floor", 0), _row("floor", 1), _row("floor", 2), _row("floor", 3),
+        # base never abstains
+        _row("base", 3, abstention=True), _row("base", 2), _row("base", 1, budget=4000),
+    ]
+    by_key = {(a["variant"], a["budget"]): a for a in summarize(rows)["abstention"]}
+    floor = by_key[("floor", 1000)]
+    assert (floor["n"], floor["abstain_rate"], floor["answerable_n"], floor["false_abstain_rate"]) == (2, 1.0, 4, 0.25)
+    assert (by_key[("base", 1000)]["abstain_rate"], by_key[("base", 1000)]["false_abstain_rate"]) == (0.0, 0.0)
+    # A (variant, budget) with no unanswerable rows still reports false_abstain_rate.
+    assert by_key[("base", 4000)]["n"] == 0 and by_key[("base", 4000)]["abstain_rate"] is None
+    assert by_key[("base", 4000)]["false_abstain_rate"] == 0.0
+
+
+def test_markdown_shows_abstain_pair() -> None:
+    s = summarize([_row("floor", 0, abstention=True), _row("floor", 0), _row("floor", 2, budget=4000)])
+    text = markdown(s, {"date": "d", "git_sha": "x", "questions": 2, "per_type": 1, "seed": 0,
+                        "embedder": "e", "minutes": 0})
+    assert "| abstain_rate | answerable n | false_abstain_rate |" in text
+    assert "| floor | 1000 | 1 | 1.000 | 1 | 1.000 |" in text
+    assert "| floor | 4000 | 0 | — | 1 | 0.000 |" in text
+
+
+def test_floor_variants_pass_min_score_with_rerank() -> None:
+    floors = {k: v for k, v in VARIANTS.items() if k.startswith("floor-")}
+    assert floors and all(v["rerank"] is True and 0 < v["min_score"] < 1 for v in floors.values())
+
