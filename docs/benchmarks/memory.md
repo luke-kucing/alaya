@@ -94,7 +94,7 @@ unless all of these hold:
 - **The entity is specific.** At most half the hits name it. A chat's speakers are in every hit, so they
   say nothing about which hits are about the same thing.
 
-Hits that name the whole entity, have a date and score within 60% of the best of them swap slots newest
+Hits that name the whole entity, have a date and score at least 60% of the best of them swap slots newest
 first. The date comes from frontmatter `date`, then `updated`, then a `YYYY-MM-DD` in the filename. Every
 other hit keeps its slot and no score changes.
 
@@ -105,6 +105,10 @@ other hit keeps its slot and no score changes.
 | 500 | 0.595 → **0.020** | 1.000 → 1.000 | 1.000 → 0.985 |
 | 1000 | 0.595 → **0.020** | 1.000 → 1.000 | 1.000 → 1.000 |
 | 2000 | 0.595 → **0.020** | 1.000 → 1.000 | 1.000 → 1.000 |
+
+All five query templates contain a present-state word, so this suite does not measure the gate's
+coverage. A query like "What is X's mailing address?", or an entity written in lower case, gets no
+tiebreak and keeps the old wording-driven order.
 
 Regression checks, `base` variant, before → after:
 
