@@ -44,8 +44,8 @@ $(LOCOMO_DATA):
 eval-locomo: $(LOCOMO_DATA) ## Retrieval & token-efficiency eval on LoCoMo (10 convs, 1,986 QA pairs)
 	uv run python -m tests.eval.locomo.run $(EVAL_ARGS)
 
-eval-graph-dream: ## Eval Phase 3 (bi-temporal graph PPR) & Phase 4 (sleep-time dreaming)
-	uv run python -m tests.eval.graph_and_dream.run
+eval-graph-dream: ## Graph PPR, consolidation smoke test, outdated facts (EVAL_ARGS="--facts 200"; dream mode needs OPENAI_API_KEY)
+	uv run python -m tests.eval.graph_and_dream.run $(EVAL_ARGS)
 
 eval-vault: ## Synthetic zk + Obsidian vault eval, graph expansion on/off (EVAL_ARGS="--sizes 1000,5000")
 	uv run python -m tests.eval.vault.run $(EVAL_ARGS)

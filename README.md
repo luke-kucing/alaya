@@ -152,6 +152,10 @@ at **17.8 ms**, trading multi-hop `evidence_hit_all` (`0.543 → 0.259`) and ses
 a controlled 6-question-per-suite regression check confirming `graph_expand=True` resolves
 2-hop links (`4/6 → 6/6`, 0% future-chapter leaks) and `memory_commit_consolidation` +
 `relevance_margin=0.25` filters superseded decisions and trims recalled cards (`1,000 → 86 tokens`).
+The same target runs a generated outdated-facts suite. With `memory_checkpoint(supersedes=...)`, none of
+the 200 changed facts recalls the stale value. Without supersession, both versions come back, and which
+one ranks first depends on wording. A superseding checkpoint that has expired hides the fact entirely.
+See [docs/benchmarks/memory.md](docs/benchmarks/memory.md).
 
 ## Philosophy
 

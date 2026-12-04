@@ -1,0 +1,87 @@
+name: Outdated facts eval
+
+# Graph PPR, the consolidation smoke test and the outdated-facts suite
+# (tests/eval/graph_and_dream, docs/benchmarks/memory.md). Manual only.
+# The dream mode calls a real LLM: it runs only when the OPENAI_API_KEY secret is set.
+on:
+  workflow_dispatch:
+    inputs:
+      facts:
+        description: "Changing entities in the outdated-facts suite"
+        default: "100"
+      fact_modes:
+        description: "Ingest modes (explicit,dream,raw)"
+        default: "explicit,dream,raw"
+      budgets:
+        description: "Token budgets"
+        default: "500,1000,2000"
+      seed:
+        description: "Generator seed"
+        default: "0"
+      dream_batch:
+        description: "Notes per memory_dream call"
+        default: "25"
+      llm_model:
+        description: "Dream model on the OpenAI API"
+        default: "gpt-4o-mini"
+
+# Least privilege: nothing here writes to the repo.
+permissions:
+  contents: read
+
+concurrency:
+  group: facts-eval
+  cancel-in-progress: false
+
+# Actions are pinned to commit SHAs (tags can be moved); Dependabot keeps them current.
+# Inputs reach shell steps only through env, never interpolated into scripts.
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.10"
+          enable-cache: true
+
+      - name: Install
+        run: |
+          uv python install 3.12
+          uv sync --locked --extra tokenizer
+
+      - name: Run
+        env:
+          FACTS: ${{ inputs.facts }}
+          FACT_MODES: ${{ inputs.fact_modes }}
+          BUDGETS: ${{ inputs.budgets }}
+          SEED: ${{ inputs.seed }}
+          DREAM_BATCH: ${{ inputs.dream_batch }}
+          ALAYA_LLM_MODEL: ${{ inputs.llm_model }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          [[ "$FACTS" =~ ^([5-9]|[1-9][0-9]+)$ ]] || { echo "facts must be a number >= 5"; exit 1; }
+          [[ "$FACT_MODES" =~ ^(explicit|dream|raw)(,(explicit|dream|raw))*$ ]] || { echo "bad fact_modes"; exit 1; }
+          [[ "$BUDGETS" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "bad budgets"; exit 1; }
+          [[ "$SEED" =~ ^[0-9]+$ ]] || { echo "seed must be a number"; exit 1; }
+          [[ "$DREAM_BATCH" =~ ^[1-9][0-9]*$ ]] || { echo "dream_batch must be a number"; exit 1; }
+          [[ "$ALAYA_LLM_MODEL" =~ ^[A-Za-z0-9._:-]+$ ]] || { echo "bad llm_model"; exit 1; }
+          [[ -n "$OPENAI_API_KEY" ]] || echo "OPENAI_API_KEY secret not set: the dream mode will be skipped"
+          rm -f tests/eval/results/facts-*  # only this run's files are summarized and uploaded
+          uv run --no-sync python -m tests.eval.graph_and_dream.run --facts "$FACTS" --fact-modes "$FACT_MODES" \
+            --budgets "$BUDGETS" --seed "$SEED" --dream-batch "$DREAM_BATCH" > run.out
+          cat tests/eval/results/facts-*.md >> "$GITHUB_STEP_SUMMARY"
+          tail -3 run.out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: facts-eval-results
+          path: |
+            tests/eval/results/facts-*.json
+            tests/eval/results/facts-*.md
+          retention-days: 90
