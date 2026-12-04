@@ -1,6 +1,6 @@
 # LoCoMo: Retrieval & Token-Efficiency Results
 
-**alaya `main` (`9736937`), 2026-11-29. All 10 Snap Research LoCoMo conversations (1,540 answerable QA pairs across single-hop, multi-hop, temporal, and open-domain; avg 27.2 sessions / 21,836 tokens per conversation).**
+**alaya `main` (`9736937`), 2026-11-29; retrieval numbers reproduced on CI at `44a13b2`, 2026-12-04. All 10 Snap Research LoCoMo conversations (1,540 answerable QA pairs across single-hop, multi-hop, temporal, and open-domain; avg 27.2 sessions / 21,836 tokens per conversation).**
 
 LoCoMo was added **after** defaults (`embeddinggemma-300m`, `default_hybrid_weight=0.7`, `max_chunks_per_note=3`, `rank_penalty=3`, `trim-0.25`) were tuned on LongMemEval, making it our **untouched holdout set**. As expected on a holdout set with shorter sessions (~800 tokens/session vs ~2,100 in LongMemEval), gains remain positive but are smaller than on LongMemEval.
 
@@ -13,7 +13,9 @@ For each conversation, its sessions are indexed once into a local vault and ever
 
 ## Headline (`embeddinggemma-300m` default & `potion-retrieval-32m`)
 
-| Configuration | Avg Tokens | Compression | `session_recall_all` | `evidence_hit_any` | `evidence_hit_all` | Median ms |
+The `embeddinggemma-300m` retrieval numbers below were reproduced on CI at `44a13b2` (single job, default variants): every `session_recall_all`, `evidence_hit_any`, `evidence_hit_all` and token cell matches the `9736937` run exactly. Latency differs because the CI runner is slower than the earlier machine: `base` median 89.5 ms (p95 117.6 ms), `trim-0.25` 89.1 ms, dense 56.7 ms, BM25 10.1 ms on CI. The median ms column below is from the earlier run, not CI. This is a machine difference, not a regression.
+
+| Configuration | Avg Tokens | Compression | `session_recall_all` | `evidence_hit_any` | `evidence_hit_all` | Median ms (earlier run) |
 |---|---:|---:|---:|---:|---:|---:|
 | Full conversation history | 21,836 | 1.0× | 1.000 | 1.000 | 1.000 | — |
 | **alaya `base`, 4k (`embeddinggemma-300m`)** | **3,969** | **5.6×** | **0.913** | **0.956** | **0.864** | **17.9 ms** |
@@ -55,11 +57,23 @@ For each conversation, its sessions are indexed once into a local vault and ever
 
 The harness now includes the 446 adversarial (category 5) questions by default (`--no-include-adversarial` skips them). They are scored as unanswerable: `abstain_rate` is the share where `memory_recall` returns nothing, reported per variant and budget next to `false_abstain_rate` (share of answerable categories 1–4 that return nothing), in the markdown table and the `.json` summary written beside it. They stay out of the answerable `all` row.
 
-The `floor-<p>` variants (`memory_recall(min_score=p)`) reuse the floors **calibrated on LongMemEval only** (see [longmemeval.md](longmemeval.md#abstention-floor-min_score)). They were frozen before any LoCoMo run and must not be tuned here: LoCoMo is the holdout. Expect low `abstain_rate`: every category 5 question has an `evidence` turn, because it asks about something that was said, but attributes it to the wrong speaker ("What did Caroline realize after her charity race?" when Melanie ran it). A relevance floor sees a highly relevant turn and keeps it; catching a wrong premise needs an answer-level check. No LoCoMo floor numbers have been published yet. Floor variants rerank every question, so they are not in the workflow's default `variants`; add them by hand:
+The `floor-<p>` variants (`memory_recall(min_score=p)`) reuse the floors **calibrated on LongMemEval only** (see [longmemeval.md](longmemeval.md#abstention-floor-min_score)). They were frozen before any LoCoMo run and must not be tuned here: LoCoMo is the holdout. Expect low `abstain_rate`: every category 5 question has an `evidence` turn, because it asks about something that was said, but attributes it to the wrong speaker ("What did Caroline realize after her charity race?" when Melanie ran it). A relevance floor sees a highly relevant turn and keeps it; catching a wrong premise needs an answer-level check. Floor variants rerank every question, so they are not in the workflow's default `variants`; add them by hand:
 
 ```bash
 make eval-locomo EVAL_ARGS="--variants base,rerank,floor-0.1,floor-0.2,floor-0.4"
 ```
+
+**Results (CI, `25e1aeb`, sharded run, `embeddinggemma-300m`, `jina-reranker-v1-turbo-en`).** 446 adversarial questions and 1,540 answerable questions from categories 1-4. The floors were not tuned on these numbers. Rates are identical at every budget, so one row per floor. Evidence and token columns are for the 1,540 answerable questions at 2k.
+
+| variant | abstain_rate (n=446) | false_abstain_rate (n=1,540) | `evidence_hit_any`, 2k | `evidence_hit_all`, 2k | tokens, 2k |
+|---|---|---|---|---|---|
+| `base` (no floor) | 0.000 | 0.000 | 0.897 | 0.767 | 1,979 |
+| `rerank` (no floor) | 0.000 | 0.000 | 0.869 | 0.736 | 1,977 |
+| `floor-0.1` | 0.000 | 0.001 | 0.868 | 0.734 | 1,942 |
+| `floor-0.2` | 0.018 | 0.014 | 0.854 | 0.716 | 1,734 |
+| `floor-0.4` | 0.177 | 0.147 | 0.725 | 0.616 | 994 |
+
+At budget 2000, `floor-0.2` abstains on 1.8% of adversarial questions and wrongly abstains on 1.4% of answerable ones. `floor-0.4` abstains on 17.7% and wrongly abstains on 14.7%. In counts, `floor-0.2` empties about 8 adversarial and 22 answerable questions, and `floor-0.4` about 79 and 226. The floors lose more answerable questions than adversarial ones. This matches the expectation above, since a floor cannot see the wrong speaker. Latency for the floor variants is the reranker's (about 6.8 s median per query on the CI runner).
 
 ## Reproduce
 
@@ -68,4 +82,4 @@ make eval-locomo-data
 make eval-locomo
 ```
 
-Or run the `LoCoMo` workflow from the GitHub Actions tab: it shards by conversation (`shards`, default 10, max 10) and merges the results. Locally, `--shard I/N` runs one shard and `--merge shard*.json` combines them; the floor variants rerank each question once and share that ranked list. Archived summaries live in `tests/eval/results/2026-11-29-9736937-locomo-*.md`.
+Or run the `LoCoMo` workflow from the GitHub Actions tab: it shards by conversation (`shards`, default 10, max 10) and merges the results. Locally, `--shard I/N` runs one shard and `--merge shard*.json` combines them; the floor variants rerank each question once and share that ranked list. Archived summaries live in `tests/eval/results/2026-11-29-9736937-locomo-*.md`, `tests/eval/results/2026-12-04-44a13b2-locomo-embeddinggemma-300m.md` (default variants, single job) and `tests/eval/results/2026-12-04-25e1aeb-locomo-floors.md` (sharded: `base`, `rerank`, `floor-*`).
