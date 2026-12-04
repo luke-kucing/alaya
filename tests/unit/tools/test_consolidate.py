@@ -1,7 +1,7 @@
 """Unit tests for sleep-time consolidation / vault dreaming tools."""
 import json
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from alaya.index.graph_store import get_graph_store, reset_graph_store
 from alaya.tools.consolidate import (
@@ -144,6 +144,41 @@ class TestConsolidationWorkflow:
         assert "superseded_by" not in (v / "projects/plan.md").read_text()
         assert [s["old"] for s in out["supersessions_skipped"]] == ["projects/plan.md"]
         assert [s["old"] for s in out["supersessions_applied"]] == ["memory/facts/residence.md"]
+
+    def test_memory_dream_supersedes_only_offered_candidates(self, tmp_path: Path) -> None:
+        # #345: earlier notes retrieved for the batch become targets; nothing else does
+        v = tmp_path / "v"
+        v.mkdir()
+        done = "consolidated_at: 2099-01-01T00:00:00+00:00\n"
+        _write(v, "daily/2026-11-28.md", "---\ntitle: Nov 28\ndate: 2026-11-28\n---\nMoved to Austin.\n")
+        _write(v, "notes/old-city.md", f"---\ntitle: Old City\ndate: 2026-01-05\n{done}---\nLives in Seattle.\n")
+        _write(v, "notes/later.md", f"---\ntitle: Later\ndate: 2026-12-01\n{done}---\nLives in Denver.\n")
+        _write(v, "projects/plan.md", f"---\ntitle: Plan\n{done}---\nKeep me.\n")
+        _write(v, ".git/config", "[core]\n")
+        before = {rel: (v / rel).read_bytes() for rel in ("projects/plan.md", ".git/config", "notes/later.md")}
+        hits = [{"path": p, "title": p, "score": 1.0 - i / 10, "text": (v / p).read_text().split("---")[-1]}
+                for i, p in enumerate(["daily/2026-11-28.md", "notes/later.md", "notes/old-city.md"])]
+
+        fake_llm = MagicMock()
+        fake_llm.model = "m"
+        fake_llm.max_context_tokens = 500_000
+        fake_llm.complete.return_value = json.dumps({
+            "facts": [], "preferences": [], "relations": [],
+            "supersessions": [{"old": old, "new": "daily/2026-11-28.md"} for old in (
+                "notes/old-city.md", "../../etc/passwd.md", ".git/config", "projects/plan.md", "notes/later.md")],
+        })
+        with patch.multiple("alaya.tools.search", _hybrid_search_available=lambda _v: True,
+                            _run_corrective_search=lambda *_a, **_kw: hits):
+            out = json.loads(memory_dream(v, dry_run=False, llm=fake_llm))
+
+        prompt = fake_llm.complete.call_args.args[0]
+        assert "`notes/old-city.md` 2026-01-05: Lives in Seattle." in prompt
+        assert "notes/later.md" not in prompt  # dated after the batch note: not an earlier version
+        assert [s["old"] for s in out["supersessions_applied"]] == ["notes/old-city.md"]
+        assert [s["old"] for s in out["supersessions_skipped"]] == [
+            "../../etc/passwd.md", ".git/config", "projects/plan.md", "notes/later.md"]
+        assert {rel: (v / rel).read_bytes() for rel in before} == before
+        assert "superseded_by" in (v / "notes/old-city.md").read_text()
 
 
 class TestMemoryCardCollision:

@@ -64,7 +64,12 @@ Rules:
 - Only extract high-signal, factual claims or explicit user preferences grounded verbatim in the notes.
 - Every fact/preference MUST cite its source note path(s) in "sources".
 - Only emit a supersession when a newer note directly contradicts or updates an older note.
+- A supersession's "old" must be a path shown in this prompt: a batch note or a listed earlier note.
 - Return valid JSON only."""
+# Supersession candidates offered per batch note (#345): small k and short excerpts bound the prompt.
+DREAM_CANDIDATES_PER_NOTE = 3
+_CANDIDATE_CHARS = 200
+_CANDIDATE_QUERY_CHARS = 1000
 
 
 def _parse_fm(content: str) -> tuple[dict[str, Any], str]:
@@ -344,8 +349,47 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     return parsed
 
 
+def _supersession_candidates(
+    vault: Path, notes: list[dict[str, Any]], *, scope: str | None = None, k: int = DREAM_CANDIDATES_PER_NOTE,
+) -> list[dict[str, str]]:
+    """Up to *k* earlier notes most like each batch note, offered to the dream as "old" targets (#345).
+
+    Retrieval is ``get_memory_context``, which already drops superseded notes; no vector
+    index means no candidates. A note dated after the batch note is not "earlier"; memory/
+    cards are exempt, since their date is when they were consolidated. Sorted by path.
+    """
+    from alaya.tools.memory import _note_day, get_memory_context
+    from alaya.tools.search import _snippet
+
+    batch = {n["path"] for n in notes}
+    offered: dict[str, dict[str, str]] = {}
+    for note in notes:
+        note_day = _note_day(resolve_note_path(note["path"], vault))
+        try:
+            hits = get_memory_context(note["body"][:_CANDIDATE_QUERY_CHARS], vault, k=None, scope=scope) or []
+        except Exception as e:  # noqa: BLE001 — a search failure must not stop the dream; it just offers fewer candidates
+            logger.warning("Dream candidate search failed for %s: %s", note["path"], e)
+            hits = []
+        taken = 0
+        for hit in hits:
+            rel = hit["path"]
+            if taken >= k:
+                break
+            if rel in batch:
+                continue
+            try:
+                day = _note_day(resolve_note_path(rel, vault))
+            except ValueError:
+                continue
+            if day and note_day and day > note_day and not rel.startswith("memory/"):
+                continue
+            taken += 1
+            offered.setdefault(rel, {"path": rel, "date": day, "excerpt": _snippet(hit.get("text", ""), _CANDIDATE_CHARS)})
+    return sorted(offered.values(), key=lambda c: c["path"])
+
+
 def _dream_may_supersede(sup: Any, vault: Path, batch: set[str], backend=None) -> bool:
-    """True when *sup*'s old note is in this dream batch or is a memory/ card."""
+    """True when *sup*'s old note was shown to the LLM (*batch*: notes + candidates) or is a memory/ card."""
     from alaya.tools.memory import _note_path
 
     if not isinstance(sup, dict) or not sup.get("old"):
@@ -412,6 +456,15 @@ def memory_dream(
         for n in selected
     )
     prompt = f"Consolidate these {len(selected)} vault notes:\n\n{corpus}"
+    offered: list[dict[str, str]] = []
+    for cand in _supersession_candidates(vault, selected, scope=scope):
+        line = f"- `{cand['path']}` {cand['date']}: {cand['excerpt']}"
+        cost = count_tokens(line)
+        if used + cost > prompt_budget:
+            break
+        offered.append(cand)
+        prompt += ("\n\n## Earlier notes (a batch note may supersede these)\n\n" if len(offered) == 1 else "\n") + line
+        used += cost
     raw_output = active_llm.complete(
         prompt,
         system=_DREAM_SYSTEM_PROMPT,
@@ -431,12 +484,13 @@ def memory_dream(
             "extracted": extracted,
         }, indent=2)
 
-    # LLM output can carry prompt injection from an ingested page: let it supersede only
-    # this batch's notes or memory cards, and hand anything else back for the host to confirm (#270).
+    # LLM output can carry prompt injection from an ingested page: let it supersede only notes
+    # it was shown (batch + candidates) or memory cards, and hand anything else back for the host to confirm (#270).
+    shown = set(source_paths) | {c["path"] for c in offered}
     allowed: list[Any] = []
     skipped: list[Any] = []
     for sup in extracted.get("supersessions") or []:
-        (allowed if _dream_may_supersede(sup, vault, set(source_paths), backend) else skipped).append(sup)
+        (allowed if _dream_may_supersede(sup, vault, shown, backend) else skipped).append(sup)
 
     committed = json.loads(memory_commit_consolidation(
         vault,

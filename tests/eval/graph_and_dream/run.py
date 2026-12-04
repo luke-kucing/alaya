@@ -643,6 +643,9 @@ def run_fact_update_eval(n_entities: int = 100, seed: int = 0, modes: tuple[str,
             else:
                 fact_gen.write(vault, fs["notes"])
             if mode == "dream":
+                store = get_store(vault)  # dream retrieves supersession candidates from the index (#345)
+                reindex_all(vault, store)
+                store.ensure_fts_index()
                 stats = _run_dream(vault, llm, dream_batch, max_calls=len(fs["notes"]) // dream_batch + 5)
                 stats.update(supersession_scores(stats.pop("applied_pairs"), {e["v1_path"] for e in changing}))
                 info["dream"] = stats
@@ -678,8 +681,8 @@ def format_facts_markdown(res: dict[str, Any]) -> str:
         lines += ["", f"`dream` ({d['model']}, {d['batch']} notes per call): {d['llm_calls']} LLM calls, "
                       f"{d['prompt_tokens']} prompt + {d['output_tokens']} output tokens, {d['cards_written']} cards; "
                       f"supersessions applied {d['applied']} (correct {d['correct']}), precision "
-                      f"{d['precision']:.3f}, recall {d['recall']:.3f}; {d['guard_skipped']} skipped by the batch "
-                      f"guard; {d['left_unconsolidated']} notes left unconsolidated"
+                      f"{d['precision']:.3f}, recall {d['recall']:.3f}; {d['guard_skipped']} skipped as never "
+                      f"offered; {d['left_unconsolidated']} notes left unconsolidated"
                       + (f"; errors: {'; '.join(d['errors'])}" if d["errors"] else "") + "."]
     return "\n".join(lines) + "\n"
 

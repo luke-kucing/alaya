@@ -3,6 +3,7 @@ import json
 import re
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
 from tests.eval.graph_and_dream import facts
 from tests.eval.graph_and_dream.run import (
@@ -106,7 +107,7 @@ def test_supersession_scores():
 
 
 class _StubLLM:
-    """Supersedes v1 by v2 when both are in the batch, plus one wrong pick per batch."""
+    """Supersedes v1 by v2 when both paths are in the prompt, plus one wrong pick per batch."""
 
     model, max_context_tokens = "stub", 64_000
 
@@ -124,23 +125,49 @@ class _StubLLM:
         return json.dumps({"facts": [], "preferences": [], "relations": [], "supersessions": sups})
 
 
+def _lexical_search(vault: Path):
+    """Stand-in for the vector index: notes ranked by shared capitalised words, rarer words
+    weighing more. Reads only the vault (never gold); ties break by path, so runs are repeatable."""
+    def words(text: str) -> set[str]:
+        return set(re.findall(r"\b[A-Z][a-z]+\b", text))
+
+    def search(query, _vault, directory=None, limit=20, **_kw):
+        docs = {str(p.relative_to(vault)): p.read_text() for p in sorted(vault.rglob("*.md"))}
+        docs = {rel: text for rel, text in docs.items() if not directory or rel.startswith(directory.strip("/") + "/")}
+        df: dict[str, int] = {}
+        for text in docs.values():
+            for w in words(text):
+                df[w] = df.get(w, 0) + 1
+        q = words(query)
+        scored = [(sum(1 / df[w] for w in q & words(text)), rel, text) for rel, text in docs.items()]
+        hits = sorted((s, rel, text) for s, rel, text in scored if s > 0)
+        hits.sort(key=lambda h: -h[0])
+        return [{"path": rel, "title": rel, "score": s, "text": text.split("---", 2)[-1]}
+                for s, rel, text in hits[:limit]]
+
+    return patch.multiple("alaya.tools.search", _hybrid_search_available=lambda _v: True,
+                          _run_corrective_search=search)
+
+
 def test_dream_wiring_with_stub_llm(tmp_path: Path):
     tmp_path = tmp_path / "v"
     fs = facts.generate(20, 0)
     facts.write(tmp_path, fs["notes"])
     stub = _StubLLM(fs["entities"])
-    out = _run_dream(tmp_path, stub, batch=10, max_calls=20)
+    with _lexical_search(tmp_path):
+        out = _run_dream(tmp_path, stub, batch=10, max_calls=20)
     assert out["errors"] == []
-    assert out["llm_calls"] == -(-len(fs["notes"]) // 10)  # every note seen once, then the queue is empty
+    # every note is seen once, then the queue is empty; a v1 superseded as a candidate leaves it early
+    assert out["llm_calls"] <= -(-len(fs["notes"]) // 10)
     gold = {e["v1_path"] for e in fs["entities"] if e["changes"]}
     scores = supersession_scores(out["applied_pairs"], gold)
     assert 0 < scores["precision"] < 1
-    # only pairs that landed in one newest-first batch can be superseded
-    assert scores["correct"] < len(gold)
+    # #345: v1 is offered as a candidate when its v2 is read, even weeks apart (main: 0.1; here: 1.0)
+    assert scores["recall"] >= 0.8
     superseded = {str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*.md")
                   if "superseded_by:" in p.read_text()}
     assert {a["old"] for a in out["applied_pairs"]} == superseded
-    assert out["guard_skipped"] == out["llm_calls"]  # the out-of-batch pick each call is refused
+    assert out["guard_skipped"] == out["llm_calls"]  # the never-offered pick each call is refused
     assert out["left_unconsolidated"] == 0
 
     out.update(scores)
