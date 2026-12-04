@@ -2,6 +2,7 @@
 from tests.eval.locomo.run import (
     extract_sessions,
     format_session_note,
+    markdown,
     parse_evidence_ids,
     parse_locomo_date,
     score_qa,
@@ -83,3 +84,22 @@ def test_score_qa_and_summarize() -> None:
     all_row = next(r for r in summary["rows"] if r["category"] == "all")
     assert all_row["compression_x"] == 20.0
     assert summary["timing"][0]["median_query_ms"] == 42.0
+
+
+def test_summarize_scores_adversarial_as_unanswerable() -> None:
+    def row(category, returned, **extra):
+        return {"sample_id": "c1", "qa_idx": 0, "category": category, "variant": "floor", "budget": 1000,
+                "conv_tokens": 2000, "context_tokens": 100 * returned, "session_recall_any": False,
+                "session_recall_all": False, "evidence_hit_any": False, "evidence_hit_all": False,
+                "returned": returned, **extra}
+
+    summary = summarize(
+        rows=[row("adversarial", 0, is_abstention=True), row("adversarial", 2, is_abstention=True),
+              row("single-hop", 0), row("multi-hop", 3)],
+        latencies=[], conv_costs=[],
+    )
+    (ab,) = summary["abstention"]
+    assert (ab["n"], ab["abstain_rate"], ab["answerable_n"], ab["false_abstain_rate"]) == (2, 0.5, 2, 0.5)
+    all_row = next(r for r in summary["rows"] if r["category"] == "all")
+    assert all_row["n"] == 2  # adversarial stays out of the answerable average
+    assert "false_abstain_rate" in markdown(summary, {"date": "d", "git_sha": "x", "embedder": "e", "minutes": 0})

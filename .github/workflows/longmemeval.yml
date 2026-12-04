@@ -13,8 +13,8 @@ on:
         description: "Questions per type (blank = all 470)"
         default: ""
       variants:
-        description: "Variants (base,c1,c2,rrf,lcr-0.7,lcr-0.8,lcr-0.9,rerank,decide-rel-2,decide-rel-4,trim-0.15,trim-0.25,decide-0.1,hyde,bm25,dense)"
-        default: "base,c1,rrf,rerank,decide-rel-2,trim-0.15,trim-0.25,bm25,dense"
+        description: "Variants (base,c1,c2,rrf,lcr-0.7,lcr-0.8,lcr-0.9,rerank,decide-rel-2,decide-rel-4,trim-0.15,trim-0.25,decide-0.1,floor-0.1,floor-0.2,floor-0.4,hyde,bm25,dense)"
+        default: "base,c1,rrf,rerank,decide-rel-2,trim-0.15,trim-0.25,floor-0.1,floor-0.2,floor-0.4,bm25,dense"
       budgets:
         description: "Token budgets"
         default: "1000,2000,4000"
@@ -28,9 +28,9 @@ on:
         description: "Optional learned-sparse encoder (blank = off, or minicoil, splade, opensearch-v3, bm42)"
         default: ""
       include_abstention:
-        description: "Also evaluate the 30 *_abs abstention questions"
+        description: "Also evaluate the 30 *_abs abstention questions (abstain_rate / false_abstain_rate)"
         type: boolean
-        default: false
+        default: true
 
 # Least privilege: nothing here writes to the repo.
 permissions:
@@ -135,9 +135,9 @@ jobs:
           ALAYA_SPARSE_MODEL: ${{ inputs.sparse_model }}
           INCLUDE_ABSTENTION: ${{ inputs.include_abstention }}
         run: |
-          ABS_FLAG=""
-          if [ "$INCLUDE_ABSTENTION" = "true" ]; then
-            ABS_FLAG="--include-abstention"
+          ABS_FLAG="--include-abstention"
+          if [ "$INCLUDE_ABSTENTION" = "false" ]; then
+            ABS_FLAG="--no-include-abstention"
           fi
           uv run --no-sync python -m tests.eval.longmemeval.run --shard "$SHARD" \
             --variants "$VARIANTS" --budgets "$BUDGETS" $ABS_FLAG ${PER_TYPE:+--per-type "$PER_TYPE"} > shard.out

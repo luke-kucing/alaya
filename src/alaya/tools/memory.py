@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import math
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -95,6 +96,23 @@ def _apply_relevance_margin(results: list[dict], margin: float) -> list[dict]:
     return [r for r in results if float(r.get("score", 0.0)) >= floor]
 
 
+def _apply_min_score(results: list[dict], min_score: float) -> list[dict]:
+    """Drop hits whose cross-encoder relevance probability is below *min_score*.
+
+    Compares raw logits (``_logit``), not the rounded ``score``: a reranker's
+    probability is an absolute scale for that model, unlike fused hybrid scores,
+    which are min-max normalised (or RRF ranks) per query. Hits without a
+    ``_logit`` (reranker failed and logged a warning) are kept.
+    """
+    floor = math.log(min_score / (1.0 - min_score))
+    return [r for r in results if "_logit" not in r or float(r["_logit"]) >= floor]
+
+
+def _check_min_score(min_score: float | None) -> None:
+    if min_score is not None and not 0.0 < min_score < 1.0:
+        raise ValueError("min_score must be between 0 and 1 (exclusive)")
+
+
 def get_memory_context(
     query: str,
     vault: Path,
@@ -109,12 +127,14 @@ def get_memory_context(
     rerank: bool = False,
     graph_expand: bool = False,
     relevance_margin: float | None = None,
+    min_score: float | None = None,
 ) -> list[dict] | None:
     """Top-*k* chunks for *query* as dicts (path, title, score, text, superseded_by?).
 
     The one retrieval path behind ``memory_recall`` and any non-tool surface (#146):
     routed + corrective search, optional bi-temporal PPR graph expansion, memory
-    weighting, optional adaptive *relevance_margin* trimming, and up to
+    weighting, optional absolute *min_score* floor (reranks; returns ``[]`` when
+    nothing passes), optional adaptive *relevance_margin* trimming, and up to
     *max_chunks_per_note* chunks per note. ``k=None`` returns every hit.
     Returns None when there is no vector index.
 
@@ -132,9 +152,16 @@ def get_memory_context(
         raise ValueError("max_chunks_per_note must be positive")
     if relevance_margin is not None and relevance_margin <= 0:
         raise ValueError("relevance_margin must be positive")
+    _check_min_score(min_score)
     if not _hybrid_search_available(vault):
         return None
     use_rerank = rerank
+    if min_score is not None and not use_rerank:
+        from alaya.index.reranker import can_rerank
+
+        if not can_rerank():
+            raise ValueError("min_score needs a reranker: install the rerank extra")
+        use_rerank = True
     if relevance_margin is not None and relevance_margin >= 1.0 and not use_rerank:
         from alaya.index.reranker import can_rerank
 
@@ -153,6 +180,8 @@ def get_memory_context(
     results = _weigh_memory(
         results, vault, include_expired, include_superseded, max_chapter=max_chapter,
     )
+    if min_score is not None:
+        results = _apply_min_score(results, min_score)
     if relevance_margin is not None and results:
         results = _apply_relevance_margin(results, relevance_margin)
     if graph_expand and results:
@@ -199,6 +228,7 @@ def memory_recall(
     rerank: bool = False,
     graph_expand: bool = False,
     relevance_margin: float | None = None,
+    min_score: float | None = None,
     backend=None,
     cache=None,
 ) -> str:
@@ -211,6 +241,8 @@ def memory_recall(
     *rerank=True* for cross-encoder/late-interaction second-stage reranking,
     *relevance_margin* for adaptive token trimming (e.g. ``2.0`` for logit-margin
     cutoff with reranking, or ``0.15``–``0.25`` for fast score-ratio trimming),
+    *min_score* to abstain (return nothing) when no hit's reranker relevance
+    probability reaches it (off by default; see docs/benchmarks/longmemeval.md),
     or *graph_expand=True* for HippoRAG-2 style bi-temporal PPR graph expansion.
     Agent memory past its ``ttl_days`` is dropped unless *include_expired*, and
     its score is weighted by its ``confidence``. Notes with ``superseded_by``
@@ -225,12 +257,14 @@ def memory_recall(
         raise ValueError("max_chunks_per_note must be positive")
     if relevance_margin is not None and relevance_margin <= 0:
         raise ValueError("relevance_margin must be positive")
+    _check_min_score(min_score)
 
     results = get_memory_context(
         query, vault, k=None, scope=scope, include_types=include_types, since=since,
         include_expired=include_expired, include_superseded=include_superseded,
         max_chapter=max_chapter, max_chunks_per_note=max_chunks_per_note,
         rerank=rerank, graph_expand=graph_expand, relevance_margin=relevance_margin,
+        min_score=min_score,
     )
     if results is None:
         return _envelope(
@@ -837,6 +871,7 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         rerank: bool = False,
         graph_expand: bool = False,
         relevance_margin: float | None = None,
+        min_score: float | None = None,
     ) -> str:
         """Retrieve vault context for a query, trimmed to a token budget.
 
@@ -846,7 +881,9 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         under one heading in document order. Set rerank=True for second-stage
         reranking, relevance_margin for adaptive token trimming (e.g. 2.0 for
         reranker logit-margin cutoff that saves ~40% tokens, or 0.15-0.25 for
-        fast zero-reranker score trimming), or graph_expand=True for
+        fast zero-reranker score trimming), min_score (0-1, reranks) to return
+        nothing when no hit's reranker relevance probability reaches it, or
+        graph_expand=True for
         bi-temporal PPR graph expansion. Restrict to a directory with scope, to
         specific frontmatter types with include_types, or to notes modified on
         or after since (YYYY-MM-DD). Agent memory past its ttl_days is left out
@@ -862,7 +899,8 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
                 include_expired=include_expired, include_superseded=include_superseded,
                 max_chapter=max_chapter, max_chunks_per_note=max_chunks_per_note,
                 rerank=rerank, graph_expand=graph_expand,
-                relevance_margin=relevance_margin, backend=backend, cache=cache,
+                relevance_margin=relevance_margin, min_score=min_score,
+                backend=backend, cache=cache,
             )
         except ValueError as e:
             return error(INVALID_ARGUMENT, str(e))

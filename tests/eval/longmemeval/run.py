@@ -9,9 +9,9 @@ on whether the gold evidence sessions are among the notes it returned:
 - evidence_hit: at least one gold ``has_answer`` turn appears in the recalled chunks
 
 No LLM or API key is needed. Abstention questions (``*_abs``) have no evidence
-sessions and are skipped by default; pass ``--include-abstention`` to measure
-how often each variant returns empty context on them. Full output goes to a log
-file; only the summary is printed.
+sessions; they are scored on ``abstain_rate`` (share returning nothing), next to
+``false_abstain_rate`` on answerable questions. Pass ``--no-include-abstention``
+to skip them. Full output goes to a log file; only the summary is printed.
 
     uv run python -m tests.eval.longmemeval.run --per-type 5 --budgets 1000,2000,4000
 """
@@ -46,6 +46,9 @@ logger = logging.getLogger("longmemeval")
 # "lcr-<w>" uses LanceDB's LinearCombinationReranker with vector weight <w> instead of 50/50 RRF.
 # "decide-<t>" keeps base's hits whose cross-encoder sigmoid probability >= <t>.
 # "decide-rel-<m>" keeps base's hits whose raw cross-encoder logit is within <m> of the top hit.
+# "floor-<p>" is memory_recall(min_score=<p>): an absolute reranker-probability floor that can abstain.
+# FLOORS were calibrated on a LongMemEval slice only; LoCoMo reuses them as its holdout. Never tune on LoCoMo.
+FLOORS = (0.1, 0.2, 0.4)
 VARIANTS: dict[str, dict] = {
     "base": {},
     "c1": {"max_chunks_per_note": 1},
@@ -65,6 +68,7 @@ VARIANTS: dict[str, dict] = {
     "decide-rel-4": {"decide_rel": 4.0},
     "trim-0.15": {"relevance_margin": 0.15},
     "trim-0.25": {"relevance_margin": 0.25},
+    **{f"floor-{p}": {"min_score": p, "rerank": True} for p in FLOORS},
 }
 _BASELINE_NOTES = 20  # get_memory_context's candidate limit (max(20, k))
 
@@ -151,10 +155,45 @@ def ranked_recall(ranked: list[str], gold: list[str], k: int) -> dict:
     return score(ranked[:k], gold)
 
 
+def _empty_rate(rs: list[dict]) -> float | None:
+    return round(sum(r["returned"] == 0 for r in rs) / len(rs), 3) if rs else None
+
+
+def abstention_summary(rows: list[dict]) -> list[dict]:
+    """Per (variant, budget): ``abstain_rate`` on unanswerable rows (``is_abstention``)
+    and ``false_abstain_rate`` on answerable ones; both are the share returning nothing."""
+    groups: dict[tuple, tuple[list, list]] = defaultdict(lambda: ([], []))
+    for r in rows:
+        groups[(r["variant"], r["budget"])][0 if r.get("is_abstention") else 1].append(r)
+    out = []
+    for (variant, budget), (un, an) in sorted(groups.items()):
+        out.append({
+            "variant": variant, "budget": budget, "n": len(un), "abstain_rate": _empty_rate(un),
+            "answerable_n": len(an), "false_abstain_rate": _empty_rate(an),
+            "avg_returned": round(sum(r["returned"] for r in un) / len(un), 1) if un else None,
+            "avg_context_tokens": round(sum(r.get("context_tokens", 0) for r in un) / len(un)) if un else None,
+        })
+    return out
+
+
+def abstention_markdown(summary: list[dict]) -> list[str]:
+    def fmt(v):
+        return "—" if v is None else f"{v:.3f}"
+
+    lines = ["| variant | budget | unanswerable n | abstain_rate | answerable n | false_abstain_rate | "
+             "avg returned (unanswerable) | context tokens (unanswerable) |",
+             "|---|---|---|---|---|---|---|---|"]
+    for r in summary:
+        lines.append(f"| {r['variant']} | {r['budget']} | {r['n']} | {fmt(r['abstain_rate'])} | "
+                     f"{r['answerable_n']} | {fmt(r['false_abstain_rate'])} | "
+                     f"{'—' if r['avg_returned'] is None else r['avg_returned']} | "
+                     f"{'—' if r['avg_context_tokens'] is None else r['avg_context_tokens']} |")
+    return lines + [""]
+
+
 def summarize(rows: list[dict], retrieval: list[dict] | None = None, questions: list[dict] | None = None) -> dict:
     """Mean recall per (variant, budget), overall and per question type, plus cost, ranked recall, and abstention."""
     answerable = [r for r in rows if not r.get("is_abstention")]
-    abstention_rows = [r for r in rows if r.get("is_abstention")]
 
     groups: dict[tuple, list[dict]] = defaultdict(list)
     for r in answerable:
@@ -173,19 +212,6 @@ def summarize(rows: list[dict], retrieval: list[dict] | None = None, questions: 
         if any("evidence_hit" in r for r in rs):
             row["evidence_hit"] = round(sum(bool(r.get("evidence_hit")) for r in rs) / n, 3)
         out.append(row)
-
-    abstention_summary = []
-    abs_groups: dict[tuple, list[dict]] = defaultdict(list)
-    for r in abstention_rows:
-        abs_groups[(r["variant"], r["budget"])].append(r)
-    for (variant, budget), rs in sorted(abs_groups.items()):
-        n = len(rs)
-        abstention_summary.append({
-            "variant": variant, "budget": budget, "n": n,
-            "abstain_rate": round(sum(r["returned"] == 0 for r in rs) / n, 3),
-            "avg_returned": round(sum(r["returned"] for r in rs) / n, 1),
-            "avg_context_tokens": round(sum(r.get("context_tokens", 0) for r in rs) / n),
-        })
 
     ranked_rows = []
     by_variant: dict[str, list[dict]] = defaultdict(list)
@@ -209,8 +235,8 @@ def summarize(rows: list[dict], retrieval: list[dict] | None = None, questions: 
                 "mean_index_seconds": round(sum(q["index_seconds"] for q in questions) / nq, 1),
                 "mean_chunks": round(sum(q["chunks"] for q in questions) / nq)}
     result = {"rows": out, "ranked": ranked_rows, "cost": cost}
-    if abstention_summary:
-        result["abstention"] = abstention_summary
+    if rows:
+        result["abstention"] = abstention_summary(rows)
     return result
 
 
@@ -236,12 +262,7 @@ def markdown(summary: dict, meta: dict) -> str:
                          f"{r['recall_any@10']:.3f} | {r['recall_all@10']:.3f} | {r['median_query_ms']} | {r['p95_query_ms']} |")
         lines.append("")
     if summary.get("abstention"):
-        lines += ["| variant | budget | abstention n | abstain_rate (0 returned) | avg returned | context tokens |",
-                  "|---|---|---|---|---|---|"]
-        for r in summary["abstention"]:
-            lines.append(f"| {r['variant']} | {r['budget']} | {r['n']} | {r['abstain_rate']:.3f} | "
-                         f"{r['avg_returned']} | {r['avg_context_tokens']} |")
-        lines.append("")
+        lines += abstention_markdown(summary["abstention"])
     has_evidence = any("evidence_hit" in r for r in summary["rows"])
     if has_evidence:
         lines += [
@@ -376,6 +397,7 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
             max_chunks_per_note = opts.pop("max_chunks_per_note", None)
             rerank = opts.pop("rerank", None)
             relevance_margin = opts.pop("relevance_margin", None)
+            min_score = opts.pop("min_score", None)
             filt = relevant if threshold is None else partial(relevant, threshold=threshold)
             fetch = memory.get_memory_context if baseline is None else partial(baseline_context, baseline)
 
@@ -428,6 +450,8 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict]) -> 
                 recall_kw["rerank"] = rerank
             if relevance_margin is not None:
                 recall_kw["relevance_margin"] = relevance_margin
+            if min_score is not None:
+                recall_kw["min_score"] = min_score
             with patch.object(search, "_run_corrective_search", partial(corrective, **opts)), \
                  patch.object(corrective_mod, "filter_relevant", filt), \
                  patch.object(memory, "get_memory_context", fetch_once):
@@ -463,7 +487,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--budgets", default="1000,2000,4000")
     p.add_argument("--variants", default=",".join(VARIANTS))
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--include-abstention", action="store_true", help="also evaluate *_abs abstention questions")
+    p.add_argument("--include-abstention", action=argparse.BooleanOptionalAction, default=True,
+                   help="evaluate the *_abs abstention questions (default: on)")
     p.add_argument("--shard", default=None, help="run only shard I of N, as I/N (0-based), for CI fan-out")
     p.add_argument("--merge", nargs="+", type=Path, default=None, help="merge shard JSON files and summarize")
     args = p.parse_args(argv)
