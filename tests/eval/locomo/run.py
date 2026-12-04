@@ -26,6 +26,7 @@ every QA question is evaluated with ``memory_recall(question, budget_tokens=N)``
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
 import os
@@ -293,6 +294,7 @@ def run_sample(
             qa_items = qa_items[:max_qa_per_conv]
 
         corrective = search._run_corrective_search
+        ranked: dict[str, tuple[Any, float]] = {}  # reranked candidates, shared by every variant
 
         for variant, raw_opts in variants.items():
             opts = dict(raw_opts)
@@ -324,8 +326,20 @@ def run_sample(
                 def fetch_once(*a, _cached=cached_fetch, _seen=seen, **kw):
                     t = time.perf_counter()
                     res = _cached(*a, **kw)
-                    _seen.setdefault("ms", (time.perf_counter() - t) * 1000)
+                    _seen.setdefault("ms", (time.perf_counter() - t) * 1000 + _seen.get("rerank_ms", 0.0))
                     return res
+
+                def search_once(*a, _seen=seen, _opts=opts, **kw):
+                    # min_score is applied after search, so floor-* variants reuse one reranked list.
+                    if not kw.get("rerank"):
+                        return corrective(*a, **_opts, **kw)
+                    key = repr((a, sorted(kw.items(), key=lambda kv: kv[0])))
+                    if key not in ranked:
+                        t = time.perf_counter()
+                        ranked[key] = (corrective(*a, **_opts, **kw), (time.perf_counter() - t) * 1000)
+                    res, ms = ranked[key]
+                    _seen["rerank_ms"] = ms  # a cache hit still reports the rerank cost it saved
+                    return copy.deepcopy(res)
 
                 recall_kw: dict[str, Any] = {}
                 if max_chunks_per_note is not None:
@@ -337,7 +351,7 @@ def run_sample(
                 if min_score is not None:
                     recall_kw["min_score"] = min_score
 
-                with patch.object(search, "_run_corrective_search", partial(corrective, **opts)), \
+                with patch.object(search, "_run_corrective_search", search_once), \
                      patch.object(memory, "get_memory_context", fetch_once):
                     for budget in budgets:
                         out = memory_recall(question, vault, budget_tokens=budget, **recall_kw)
@@ -504,6 +518,27 @@ def markdown(summary: dict[str, Any], meta: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _write_results(stem_name: str, summary: dict[str, Any], meta: dict[str, Any], **raw: Any) -> None:
+    md = markdown(summary, meta)
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    out_md = RESULTS / f"{stem_name}.md"
+    out_md.write_text(md)
+    out_md.with_suffix(".json").write_text(json.dumps({"meta": meta, "summary": summary, **raw}, indent=1))
+    print(md)
+
+
+def merge(paths: list[Path]) -> int:
+    """Combine shard outputs into one summary, weighted by question count like a single run."""
+    parts = [json.loads(p.read_text()) for p in paths]
+    rows, lats, costs, answers = ([x for d in parts for x in d.get(k, [])]
+                                  for k in ("rows", "latencies", "conversations", "answers"))
+    meta = {**parts[0]["meta"], "shards": len(parts), "minutes": max(d["meta"]["minutes"] for d in parts)}
+    summary = summarize(rows, lats, costs, answers, meta.get("answer_model", ""))
+    stem = f"{meta['date']}-{meta['git_sha']}-locomo-{meta['embedder']}"
+    _write_results(stem, summary, meta, rows=rows, latencies=lats, conversations=costs, answers=answers)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LoCoMo retrieval & token-efficiency benchmark.")
     parser.add_argument("--data", type=Path, default=DATA)
@@ -517,7 +552,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--answer", action="store_true",
                         help="also answer and grade categories 1-4 with an LLM reader + judge (needs OPENAI_API_KEY)")
     parser.add_argument("--answer-model", default=DEFAULT_MODEL, help="reader and judge model for --answer")
+    parser.add_argument("--shard", default=None, help="run only shard I of N, as I/N (0-based), by conversation")
+    parser.add_argument("--merge", nargs="+", type=Path, default=None, help="merge shard JSON files and summarize")
     args = parser.parse_args(argv)
+    if args.merge:
+        return merge(args.merge)
     answerer = make_answerer(args.answer_model) if args.answer else None
     if args.answer and answerer is None:
         print("--answer needs OPENAI_API_KEY.", file=sys.stderr)
@@ -533,6 +572,15 @@ def main(argv: list[str] | None = None) -> int:
     samples = json.loads(args.data.read_text())
     if args.max_convs is not None:
         samples = samples[: args.max_convs]
+    indexed = list(enumerate(samples))
+    shard_suffix = ""
+    if args.shard:
+        i, n = (int(x) for x in args.shard.split("/"))
+        if not 0 <= i < n:
+            print(f"Bad --shard {args.shard}: need 0 <= I < N", file=sys.stderr)
+            return 2
+        indexed = indexed[i::n]
+        shard_suffix = f"-shard{i}of{n}"
 
     from alaya.index.embedder import clear_query_cache, embed_query
     from alaya.index.models import get_active_model
@@ -546,7 +594,7 @@ def main(argv: list[str] | None = None) -> int:
     conv_costs: list[dict[str, Any]] = []
     answers: list[dict[str, Any]] = []
 
-    for idx, sample in enumerate(samples):
+    for idx, sample in indexed:
         rows, lats, cost = run_sample(
             sample,
             idx,
@@ -577,13 +625,9 @@ def main(argv: list[str] | None = None) -> int:
         **({"answer_model": args.answer_model} if args.answer else {}),
     }
 
-    md = markdown(summary, meta)
-    RESULTS.mkdir(parents=True, exist_ok=True)
-    stem_name = args.out_stem or f"{meta['date']}-{sha}-locomo-{meta['embedder']}"
-    out_md = RESULTS / f"{stem_name}.md"
-    out_md.write_text(md)
-    out_md.with_suffix(".json").write_text(json.dumps({"meta": meta, "summary": summary, "answers": answers}, indent=1))
-    print(md)
+    stem_name = (args.out_stem or f"{meta['date']}-{sha}-locomo-{meta['embedder']}") + shard_suffix
+    _write_results(stem_name, summary, meta, rows=all_rows, latencies=all_latencies,
+                   conversations=conv_costs, answers=answers)
     return 0
 
 

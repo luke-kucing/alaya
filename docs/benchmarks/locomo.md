@@ -68,4 +68,4 @@ make eval-locomo-data
 make eval-locomo
 ```
 
-Or run the `LoCoMo` workflow from the GitHub Actions tab. Archived summaries live in `tests/eval/results/2026-11-29-9736937-locomo-*.md`.
+Or run the `LoCoMo` workflow from the GitHub Actions tab: it shards by conversation (`shards`, default 10, max 10) and merges the results. Locally, `--shard I/N` runs one shard and `--merge shard*.json` combines them; the floor variants rerank each question once and share that ranked list. Archived summaries live in `tests/eval/results/2026-11-29-9736937-locomo-*.md`.
