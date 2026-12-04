@@ -1,0 +1,127 @@
+# Note-vault retrieval with graph expansion
+
+**alaya `main` (`e3ae650`), 2026-12-04. Synthetic 1,000-note vaults, seed 0, embedder `embeddinggemma-300m`, local CPU run.**
+
+LongMemEval and LoCoMo are chat logs with no `[[wikilinks]]`, so they never exercise graph
+expansion. This eval generates a vault that does (`tests/eval/vault/generate.py`) and scores
+retrieval against gold notes taken from the generator's own facts. No queries are handwritten or
+LLM-written, and no LLM or API key is needed.
+
+## The vault
+
+`generate(dest, n_notes, seed, link_mode)` writes people, services, projects, decisions,
+incidents, meetings and daily notes that link to each other, and returns the queries.
+The same arguments always produce the same files and the same queries.
+
+- **zk:** `.zk/config.toml`, slug filenames, `title:` frontmatter, title links.
+- **Obsidian:** `.obsidian/`, title-as-filename and no `title:`, filename links in mixed
+  spellings (`[[Plover Relay]]`, `[[plover relay]]`, `[[services/Plover Relay]]`,
+  `[[Plover Relay#Ownership|the impacted service]]`), and YAML block and flow `tags:`.
+  It also has stem collisions: every project overview is `projects/<Name>/Overview.md`,
+  linked folder-qualified, and archived people share a stem with the live person note,
+  so bare links resolve to the shorter path.
+
+Queries come in three hop types, 50 of each:
+
+| hops | example | gold note |
+|---|---|---|
+| 0 | "Which cluster does Plover Relay run on?" | the service note (named in the query) |
+| 1 | "Which cluster runs the service that incident INC-10031 hit?" | incident → **service** |
+| 1 | "What is the budget code of the project reviewed in meeting MTG-60012?" | meeting → **project** |
+| 2 | "What is the badge number of the person who owns the service that incident INC-10031 hit?" | incident → service → **owner** |
+| 2 | "What is the badge number of the lead of the project that decision DEC-20012 applies to?" | decision → project → **lead** |
+
+For 1-hop and 2-hop queries, the gold note shares no distinctive term with the query, and its
+graph distance from the anchor note is exactly the hop count. Unit tests check both
+(`tests/unit/test_vault_eval_generator.py`, with Obsidian links resolved by `pick_wikilink_path`).
+
+## Variants and metrics
+
+The two graph features sit on different tools, so each is compared with its own no-graph baseline:
+
+- `search` / `search+graph`: `search_notes(limit=20)` without and with `graph_expand`. This is
+  the 1-hop `expand_with_graph`, called exactly as the MCP tool calls it, with a warm `VaultMetadataCache`.
+- `recall` / `recall+ppr`: `memory_recall` without and with `graph_expand`. This is the
+  bi-temporal Personalized PageRank in `graph_store`.
+
+Metrics:
+
+- `recall@k`: the gold note is in the top *k* ranked notes.
+- `anchor@10`: the note the query names was retrieved in the top 10.
+- `gold@B`: the gold note is visible within a budget of *B* tokens. For `memory_recall`, that
+  is its output at `budget_tokens=B`. For `search_notes`, it is the first *B* tokens of the
+  result table.
+- `tokens@4000`: output tokens.
+- `median ms`: median query latency.
+
+## Results (1,000 notes, 150 queries per link mode)
+
+Both vaults have 1,150 chunks and index in about 40 s.
+
+| link mode | variant | hops | recall@5 | recall@10 | gold@1k | gold@2k | gold@4k | tokens@4k | median ms |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| zk | search | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 768 | 45.6 |
+| zk | search | 1 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 1060 | 47.2 |
+| zk | search | 2 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 1083 | 47.2 |
+| zk | **search+graph** | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 641 | 45.9 |
+| zk | **search+graph** | 1 | 0.300 | **0.740** | 0.880 | 0.880 | 0.880 | 882 | 47.5 |
+| zk | **search+graph** | 2 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 903 | 47.7 |
+| zk | recall | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 3367 | 57.3 |
+| zk | recall | 1 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 3905 | 59.2 |
+| zk | recall | 2 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 3919 | 59.6 |
+| zk | **recall+ppr** | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 3714 | 71.0 |
+| zk | **recall+ppr** | 1 | 0.520 | **0.860** | 0.840 | 0.920 | 0.920 | 3910 | 73.1 |
+| zk | **recall+ppr** | 2 | 0.020 | 0.020 | 0.020 | 0.020 | 0.020 | 3912 | 73.9 |
+| obsidian | search | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 782 | 45.7 |
+| obsidian | search | 1 | 0.000 | 0.000 | 0.020 | 0.020 | 0.020 | 1015 | 47.2 |
+| obsidian | search | 2 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 1055 | 47.2 |
+| obsidian | **search+graph** | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 666 | 46.3 |
+| obsidian | **search+graph** | 1 | 0.140 | **0.200** | 0.280 | 0.280 | 0.280 | 878 | 47.2 |
+| obsidian | **search+graph** | 2 | 0.000 | 0.000 | 0.020 | 0.020 | 0.020 | 903 | 47.5 |
+| obsidian | recall | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 3349 | 56.8 |
+| obsidian | recall | 1 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 3909 | 58.1 |
+| obsidian | recall | 2 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 3917 | 58.8 |
+| obsidian | **recall+ppr** | 0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 3730 | 71.2 |
+| obsidian | **recall+ppr** | 1 | 0.360 | **0.700** | 0.640 | 0.820 | 0.860 | 3912 | 72.7 |
+| obsidian | **recall+ppr** | 2 | 0.020 | 0.020 | 0.020 | 0.020 | 0.020 | 3918 | 73.5 |
+
+`anchor@10` is 1.000 in every row: retrieval always finds the note the query names. Every miss
+below is a graph miss, not a retrieval miss.
+
+## What this shows
+
+1. **Without the graph, link-only answers are unreachable.** Both baselines score 0 on 1-hop and
+   2-hop queries, and the generator guarantees there is nothing lexical to find.
+2. **Both graph features recover 1-hop answers in zk.** recall@10 on 1-hop queries is 0.74 with
+   `expand_with_graph` and 0.86 with PPR, and PPR puts the gold note in a 2k budget 92% of the time.
+   Neither hurts direct queries. The cost is roughly 0 ms for `expand_with_graph` and about 14 ms for PPR.
+3. **`search_notes(graph_expand=True)` is mostly broken on Obsidian vaults.** 1-hop recall@10 is
+   0.20 on Obsidian against 0.74 on zk. The cause is that `search_notes` calls
+   `expand_with_graph(results, vault, cache=cache)` without `link_resolution`, so it runs in TITLE
+   mode on every vault. There, links are keyed by the case-sensitive cache title, which is the stem.
+   This has two effects:
+   - The `Overview.md` stem collisions all map to one project, so project hits are 0 of 30.
+   - Lowercase `[[plover relay]]` links miss, so service hits are 10 of 20.
+
+   The function itself handles Obsidian correctly when given `LinkResolution.FILENAME` (#328/#330),
+   so the fix belongs at the `search_notes` call site, like `vault_graph` in `tools/graph.py`.
+   It is not fixed in this PR.
+4. **PPR does not reach 2 hops.** It scores 0.02 in both modes. PPR seeds from the top two hits
+   and keeps at most five new notes. The likely cause, which is not yet traced, is that mass from
+   the anchor spreads over its 1-hop neighbours, and over tag and entity nodes shared by every
+   person note, before it reaches the owner or lead.
+5. **PPR is weaker on Obsidian at 1 hop (0.70 vs 0.86).** Its graph resolves link targets by
+   lowercase stem with last-writer-wins, so links to `Overview` collisions resolve to one project:
+   18 of 30 project hits on Obsidian against 22 of 27 on zk.
+
+## Reproduce
+
+```bash
+make eval-vault                                  # 1,000 notes, zk and Obsidian
+make eval-vault EVAL_ARGS="--sizes 1000,5000 --per-hop 20"
+uv run python -m tests.eval.vault.run --merge tests/eval/results/vault-*.json
+```
+
+The manual workflow **Vault eval** (`.github/workflows/vault-eval.yml`) runs one job per
+(link mode, size), with sizes 1000 and 5000 by default, and merges them into a step summary.
+Generated vaults go to a temp dir and are never committed.

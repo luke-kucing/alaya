@@ -1,0 +1,147 @@
+name: Vault eval
+
+# Synthetic note-vault retrieval with graph expansion (tests/eval/vault, docs/benchmarks/vault.md).
+# Manual only. Each (link mode, size) builds and indexes its own vault, so the matrix runs
+# one job per pair; a merge job combines them into one summary and uploads it.
+on:
+  workflow_dispatch:
+    inputs:
+      sizes:
+        description: "Vault sizes in notes, comma-separated"
+        default: "1000,5000"
+      link_modes:
+        description: "Link modes (zk,obsidian)"
+        default: "zk,obsidian"
+      variants:
+        description: "Variants (search,search+graph,recall,recall+ppr)"
+        default: "search,search+graph,recall,recall+ppr"
+      budgets:
+        description: "Token budgets"
+        default: "1000,2000,4000"
+      per_hop:
+        description: "Queries per hop type (blank = all, up to 50)"
+        default: ""
+      seed:
+        description: "Generator seed"
+        default: "0"
+      embedding_model:
+        description: "Embedder key (embeddinggemma-300m, nomic-v1.5, qwen3-0.6b, ...)"
+        default: "embeddinggemma-300m"
+
+# Least privilege: nothing here writes to the repo.
+permissions:
+  contents: read
+
+concurrency:
+  group: vault-eval-${{ inputs.embedding_model }}
+  cancel-in-progress: false
+
+# Actions are pinned to commit SHAs (tags can be moved); Dependabot keeps them current.
+# Inputs reach shell steps only through env, never interpolated into scripts.
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          SIZES: ${{ inputs.sizes }}
+          LINK_MODES: ${{ inputs.link_modes }}
+          VARIANTS: ${{ inputs.variants }}
+          BUDGETS: ${{ inputs.budgets }}
+          PER_HOP: ${{ inputs.per_hop }}
+          SEED: ${{ inputs.seed }}
+          EMBEDDING_MODEL: ${{ inputs.embedding_model }}
+        run: |
+          [[ "$SIZES" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "bad sizes"; exit 1; }
+          [[ "$LINK_MODES" =~ ^(zk|obsidian)(,(zk|obsidian))?$ ]] || { echo "bad link_modes"; exit 1; }
+          [[ "$VARIANTS" =~ ^[a-z+,]+$ ]] || { echo "bad variants"; exit 1; }
+          [[ "$BUDGETS" =~ ^[0-9,]+$ ]] || { echo "bad budgets"; exit 1; }
+          [[ -z "$PER_HOP" || "$PER_HOP" =~ ^[0-9]+$ ]] || { echo "per_hop must be a number"; exit 1; }
+          [[ "$SEED" =~ ^[0-9]+$ ]] || { echo "seed must be a number"; exit 1; }
+          [[ "$EMBEDDING_MODEL" =~ ^[a-z0-9.-]+$ ]] || { echo "bad embedding_model"; exit 1; }
+          echo "matrix=$(jq -nc --arg s "$SIZES" --arg m "$LINK_MODES" \
+            '{size: ($s | split(",") | map(tonumber)), link_mode: ($m | split(","))}')" >> "$GITHUB_OUTPUT"
+
+  run:
+    name: ${{ matrix.link_mode }} ${{ matrix.size }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.10"
+          enable-cache: true
+
+      - name: Install
+        run: |
+          uv python install 3.12
+          uv sync --locked --extra tokenizer
+
+      - name: Run
+        env:
+          SIZE: ${{ matrix.size }}
+          LINK_MODE: ${{ matrix.link_mode }}
+          VARIANTS: ${{ inputs.variants }}
+          BUDGETS: ${{ inputs.budgets }}
+          PER_HOP: ${{ inputs.per_hop }}
+          SEED: ${{ inputs.seed }}
+          ALAYA_EMBEDDING_MODEL: ${{ inputs.embedding_model }}
+        run: |
+          uv run --no-sync python -m tests.eval.vault.run --sizes "$SIZE" --link-modes "$LINK_MODE" \
+            --variants "$VARIANTS" --budgets "$BUDGETS" --seed "$SEED" ${PER_HOP:+--per-hop "$PER_HOP"} > run.out
+          tail -3 run.out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: vault-${{ matrix.link_mode }}-${{ matrix.size }}
+          path: tests/eval/results/vault-*.json
+          retention-days: 14
+
+  merge:
+    needs: [plan, run]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.10"
+          enable-cache: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: vault-*
+          path: parts
+          merge-multiple: true
+
+      - name: Merge and summarize
+        run: |
+          uv python install 3.12
+          uv sync --locked
+          ls parts/*.json > /dev/null 2>&1 || { echo "No results produced" >&2; exit 1; }
+          rm -f tests/eval/results/vault-*  # only this run's files are summarized and uploaded
+          uv run --no-sync python -m tests.eval.vault.run --merge parts/*.json > /dev/null
+          cat tests/eval/results/vault-*.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: vault-eval-results
+          path: |
+            tests/eval/results/vault-*.json
+            tests/eval/results/vault-*.md
+          retention-days: 90

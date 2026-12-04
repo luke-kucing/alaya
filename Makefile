@@ -1,4 +1,4 @@
-.PHONY: help install test test-unit test-integration eval eval-locomo eval-graph-dream lint serve publish
+.PHONY: help install test test-unit test-integration eval eval-locomo eval-graph-dream eval-vault lint serve publish
 .DEFAULT_GOAL := help
 
 help:
@@ -46,6 +46,9 @@ eval-locomo: $(LOCOMO_DATA) ## Retrieval & token-efficiency eval on LoCoMo (10 c
 
 eval-graph-dream: ## Eval Phase 3 (bi-temporal graph PPR) & Phase 4 (sleep-time dreaming)
 	uv run python -m tests.eval.graph_and_dream.run
+
+eval-vault: ## Synthetic zk + Obsidian vault eval, graph expansion on/off (EVAL_ARGS="--sizes 1000,5000")
+	uv run python -m tests.eval.vault.run $(EVAL_ARGS)
 
 ##@ Development
 lint: ## Lint source and tests
