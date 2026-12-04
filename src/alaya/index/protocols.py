@@ -137,6 +137,7 @@ class GraphStore(Protocol):
         seed_paths: list[str],
         *,
         seed_terms: list[str] | None = None,
+        seed_weights: list[float] | None = None,
         max_chapter: int | None = None,
         as_of: str | None = None,
         limit: int = 10,

@@ -244,6 +244,44 @@ class TestSqliteGraphStore:
         assert paths.index("decisions/tikv.md") < paths.index("decisions/decoy.md")
         assert "projects/horizon.md" in paths
 
+    def test_seed_weights_set_each_seeds_share_of_ppr_mass(self, tmp_path: Path) -> None:
+        store = SqliteGraphStore(tmp_path / "g.db")
+        index_note_to_graph("a.md", "---\ntitle: A\n---\n[[A1]]\n", store)
+        index_note_to_graph("d.md", "---\ntitle: D\n---\n[[D1]]\n", store)
+        index_note_to_graph("a1.md", "---\ntitle: A1\n---\nx\n", store)
+        index_note_to_graph("d1.md", "---\ntitle: D1\n---\nx\n", store)
+
+        def order(weights):
+            return [h["path"] for h in store.ppr_search(["a.md", "d.md"], seed_weights=weights)]
+
+        assert order([1.0, 0.2]) == ["a1.md", "d1.md"]
+        assert order([0.2, 1.0]) == ["d1.md", "a1.md"]
+
+    def test_ppr_reaches_two_hop_note_past_one_hop_fanout(self, tmp_path: Path) -> None:
+        """#339: incident -> service -> owner must make the top 10 despite 1-hop neighbours,
+        a lookalike second hit with its own neighbours, and weak direct hits."""
+        from alaya.index.graph_rag import expand_with_bitemporal_graph
+
+        vault = tmp_path / "v"
+        _write(vault, "incidents/inc-1.md", "---\ntitle: INC-1\n---\nHit [[Svc]]. Responders: [[R1]], [[R2]].\n")
+        _write(vault, "incidents/inc-2.md", "---\ntitle: INC-2\n---\nHit [[Svc2]]. Responders: [[R3]], [[R4]].\n")
+        _write(vault, "services/svc.md", "---\ntitle: Svc\n---\nOwner: [[Owner]].\n")
+        _write(vault, "services/svc2.md", "---\ntitle: Svc2\n---\nOwner: [[Owner2]].\n")
+        for name in ("R1", "R2", "R3", "R4", "Owner", "Owner2"):
+            _write(vault, f"people/{name.lower()}.md", f"---\ntitle: {name}\n---\n{name} badge.\n")
+        initial = [
+            {"path": "incidents/inc-1.md", "title": "INC-1", "score": 1.0, "text": "INC-1"},
+            {"path": "incidents/inc-2.md", "title": "INC-2", "score": 0.55, "text": "INC-2"},
+        ] + [
+            {"path": f"misc/w{i}.md", "title": f"W{i}", "score": 0.3, "text": "weak"} for i in range(8)
+        ]
+        expanded = expand_with_bitemporal_graph(
+            initial, vault, query="owner of the service INC-1 hit", graph_store=SqliteGraphStore(vault / "g.db"),
+        )
+        paths = [r["path"] for r in expanded]
+        assert "people/owner.md" in paths[:10]
+        assert paths[0] == "incidents/inc-1.md"
+
 
 class TestSameStemLinkResolution:
     """#340: notes sharing a filename stem must stay distinct graph nodes."""

@@ -172,7 +172,7 @@ def expand_with_bitemporal_graph(
     vault: Path,
     *,
     query: str = "",
-    max_expansion: int = 5,
+    max_expansion: int = 10,
     max_chapter: int | None = None,
     as_of: str | None = None,
     graph_store=None,
@@ -180,10 +180,11 @@ def expand_with_bitemporal_graph(
     """HippoRAG-2 style multi-hop time-gated PPR expansion returning real note text.
 
     Runs Personalized PageRank over the vault's bi-temporal ``GraphStore`` seeded
-    from the top retrieved note paths and query terms, filtering future/superseded
-    edges *before* traversal. Appends newly discovered notes with real body text
-    at a score scaled below the weakest seed hit so graph hops enrich context
-    without displacing top direct hits.
+    from the top two retrieved note paths (weighted by retrieval score) and query
+    terms, filtering future/superseded edges *before* traversal. Appends up to
+    *max_expansion* newly discovered notes with real body text, scored below the
+    top hit by the fourth root of their relative PPR mass, so 1- and 2-hop notes
+    can outrank weak direct hits but never the top one.
     """
     if not results:
         return results
@@ -193,11 +194,18 @@ def expand_with_bitemporal_graph(
     store = graph_store if graph_store is not None else get_graph_store(vault)
     _ensure_graph_populated(vault, store)
 
-    seed_paths = list(dict.fromkeys(r["path"] for r in results))[:2]
+    best: dict[str, float] = {}
+    for r in results:
+        best[r["path"]] = max(best.get(r["path"], 0.0), float(r.get("score", 0.0)))
+    seed_paths = list(best)[:2]
+    raw_top = max(best.values())
     seed_terms = [query] + [w for w in query.split() if len(w) >= 4] if query else None
     ppr_hits = store.ppr_search(
         seed_paths,
         seed_terms=seed_terms,
+        # Seed mass follows retrieval score (HippoRAG-2): a lookalike second hit
+        # well below the first no longer floods PPR with its own neighbours (#339).
+        seed_weights=[best[p] / raw_top for p in seed_paths] if raw_top > 0 else None,
         max_chapter=max_chapter,
         as_of=as_of,
         limit=max(max_expansion * 3, 15),
@@ -207,7 +215,7 @@ def expand_with_bitemporal_graph(
 
     ppr_by_path = {h["path"]: float(h["score"]) for h in ppr_hits}
     top_ppr = max(ppr_by_path.values()) or 1.0
-    top_score = max(float(r.get("score", 0.0)) for r in results) or 1.0
+    top_score = raw_top or 1.0
 
     # Re-rank existing candidates with HippoRAG-2 PPR boost so 1-2 hop graph
     # neighbors connected to the top seeds rise ahead of unconnected decoys.
@@ -234,7 +242,9 @@ def expand_with_bitemporal_graph(
         if not text:
             continue
         directory = path.split("/")[0] if "/" in path else ""
-        scaled_score = round(top_score * 0.85 * (float(hit["score"]) / top_ppr), 4)
+        # PPR mass falls ~3x per hop; the 4th root keeps a 2-hop note within reach
+        # of the top 10 instead of below every direct hit (#339).
+        scaled_score = round(top_score * 0.85 * (float(hit["score"]) / top_ppr) ** 0.25, 4)
         expanded.append({
             "path": path,
             "title": hit["title"],
