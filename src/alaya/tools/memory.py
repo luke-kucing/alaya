@@ -407,7 +407,13 @@ def _weight(meta: dict, now: datetime, include_expired: bool, dropped: bool) -> 
 
 
 def _expired(meta: dict, now: datetime) -> bool:
-    """Past ``updated + ttl_days``; a note without a usable ttl never expires."""
+    """Past ``updated + ttl_days``; a note without a usable ttl never expires.
+
+    Nor does a note that supersedes another: it holds the current version, and
+    expiring it would hide the fact while the old version stays superseded (#344).
+    """
+    if meta.get("supersedes"):
+        return False
     try:
         updated = datetime.fromisoformat(meta["updated"])
         if updated.tzinfo is None:

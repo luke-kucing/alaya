@@ -154,7 +154,7 @@ a controlled 6-question-per-suite regression check confirming `graph_expand=True
 `relevance_margin=0.25` filters superseded decisions and trims recalled cards (`1,000 → 86 tokens`).
 The same target runs a generated outdated-facts suite. With `memory_checkpoint(supersedes=...)`, none of
 the 200 changed facts recalls the stale value. Without supersession, both versions come back, and which
-one ranks first depends on wording. A superseding checkpoint that has expired hides the fact entirely.
+one ranks first depends on wording.
 See [docs/benchmarks/memory.md](docs/benchmarks/memory.md).
 
 ## Philosophy
