@@ -15,6 +15,7 @@ import hmac
 import logging
 import math
 import os
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -108,6 +109,60 @@ def _apply_min_score(results: list[dict], min_score: float) -> list[dict]:
     return [r for r in results if "_logit" not in r or float(r["_logit"]) >= floor]
 
 
+_ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+# Recency only wins when the question asks for the present state; "when did…" or "previous…" must not.
+_ASKS_CURRENT = re.compile(r"\b(now|current|currently|these days|nowadays|at the moment|latest|anymore|still)\b",
+                           re.IGNORECASE)
+# A same-entity hit below this fraction of the entity's top score is not a tie and keeps its place.
+RECENCY_SCORE_RATIO = 0.6
+
+
+def _note_day(path: Path) -> str:
+    """``YYYY-MM-DD`` from frontmatter ``date`` or ``updated``, else from the filename; "" if none."""
+    from alaya.cache import _parse_frontmatter
+
+    try:
+        meta = _parse_frontmatter(path.read_text())
+    except OSError:
+        meta = {}
+    for raw in (meta.get("date"), meta.get("updated"), path.stem):
+        if m := _ISO_DAY.search(str(raw or "")):
+            return m.group()
+    return ""
+
+
+def _query_names(query: str) -> list[str]:
+    """Capitalised words after the first one (names, products), without a possessive ``'s``."""
+    words = (w.strip(".,;:!?\"'()[]") for w in query.split()[1:])
+    return [re.sub(r"['’]s$", "", w) for w in words if len(w) > 1 and w[0].isupper()]
+
+
+def _prefer_newer(results: list[dict], query: str, vault: Path) -> list[dict]:
+    """Put the newest first among close-scoring dated hits about the query's named entity (#346).
+
+    Only for queries asking for the present state ("now", "current", "these days"...). Hits
+    naming every capitalised query word are about the same entity; those within
+    ``RECENCY_SCORE_RATIO`` of the best of them swap places newest-first, so a changed fact
+    leads with its current version. Every other hit keeps its slot. Off when the entity is in
+    more than half the hits (a chat's speakers, a vault's own project): that says nothing.
+    """
+    names = _query_names(query) if _ASKS_CURRENT.search(query) else []
+    if not names:
+        return results
+    pats = [re.compile(rf"\b{re.escape(n)}\b", re.IGNORECASE) for n in names]
+    about = [i for i, r in enumerate(results) if all(p.search(r.get("text", "")) for p in pats)]
+    if len(about) < 2 or 2 * len(about) > len(results):
+        return results
+    top = float(results[about[0]]["score"])
+    # nosemgrep: semgrep.alaya-path-traversal -- r["path"] comes from the vault index, not the caller
+    days = {results[i]["path"]: _note_day(vault / results[i]["path"]) for i in about}
+    tied = [i for i in about if days[results[i]["path"]] and float(results[i]["score"]) >= top * RECENCY_SCORE_RATIO]
+    out = list(results)
+    for slot, i in zip(tied, sorted(tied, key=lambda i: days[results[i]["path"]], reverse=True)):
+        out[slot] = results[i]
+    return out
+
+
 def _check_min_score(min_score: float | None) -> None:
     if min_score is not None and not 0.0 < min_score < 1.0:
         raise ValueError("min_score must be between 0 and 1 (exclusive)")
@@ -134,7 +189,9 @@ def get_memory_context(
     The one retrieval path behind ``memory_recall`` and any non-tool surface (#146):
     routed + corrective search, optional bi-temporal PPR graph expansion, memory
     weighting, optional absolute *min_score* floor (reranks; returns ``[]`` when
-    nothing passes), optional adaptive *relevance_margin* trimming, and up to
+    nothing passes), optional adaptive *relevance_margin* trimming, a newest-first
+    tiebreak for "current" questions between close hits about the query's named entity
+    (``_prefer_newer``), and up to
     *max_chunks_per_note* chunks per note. ``k=None`` returns every hit.
     Returns None when there is no vector index.
 
@@ -204,6 +261,7 @@ def get_memory_context(
             key=lambda r: float(r.get("score", 0.0)),
             reverse=True,
         )
+    results = _prefer_newer(results, query, vault)
     counts: dict[str, int] = {}
     selected: list[dict] = []
     for r in results:
@@ -247,7 +305,9 @@ def memory_recall(
     Agent memory past its ``ttl_days`` is dropped unless *include_expired*, and
     its score is weighted by its ``confidence``. Notes with ``superseded_by``
     set are dropped unless *include_superseded*. When *max_chapter* is provided,
-    notes beyond that chapter window are excluded.
+    notes beyond that chapter window are excluded. When the query asks for the
+    current state ("now", "current"...), the newest of close-scoring dated hits that
+    all name the query's entity is listed first.
     """
     from alaya.index.contextual import strip_context_prefix
 
@@ -668,8 +728,6 @@ def memory_stale(
     alaya only finds these; the calling model decides what to merge,
     supersede or delete.
     """
-    import re
-
     from alaya.cache import _parse_frontmatter
     from alaya.vault import iter_vault_md
 
@@ -779,8 +837,6 @@ def memory_resume(
 
 def _linked_notes(content: str, vault: Path, backend=None) -> list[tuple[str, str]]:
     """Resolve wikilinks in *content* to (relative_path, text) pairs."""
-    import re
-
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     for link in re.findall(r"\[\[([^\]|#]+)", content):
@@ -895,7 +951,8 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         or after since (YYYY-MM-DD). Agent memory past its ttl_days is left out
         unless include_expired; low-confidence memory ranks lower. Notes
         replaced via memory_supersede are left out unless include_superseded.
-        Pass max_chapter to enforce reveal-safe temporal gating (drops notes
+        Notes with a frontmatter date show it; for "now"/"current" questions, of
+        close hits about the same named entity, the newest comes first. Pass max_chapter to enforce reveal-safe temporal gating (drops notes
         beyond that chapter). The response ends with a token_count comment.
         """
         try:

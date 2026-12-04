@@ -635,3 +635,76 @@ class TestMinScore:
         memory._register(test_mcp, vault, backend=backend)
         tool = {t.name: t for t in await test_mcp.list_tools()}["memory_recall"]
         assert tool.fn(query="q", min_score=1.5).startswith("ERROR [")
+
+
+class TestPreferNewer:
+    """#346: between close hits about the same named entity, the newer note goes first."""
+
+    QUERY = "What is Bastian Blackwood's current mailing address?"
+
+    def _hits(self, vault: Path, *specs: tuple[str, str, str, float], filler: bool = True) -> list[dict]:
+        hits = []
+        for rel, front, body, score in specs:
+            (vault / rel).parent.mkdir(parents=True, exist_ok=True)
+            (vault / rel).write_text(f"---\n{front}\n---\n{body}\n" if front else f"{body}\n")
+            hits.append({"path": rel, "title": rel, "score": score, "text": body})
+        # the entity must be in at most half the hits
+        return hits + [{"path": f"f{i}.md", "title": "F", "score": 0.1, "text": "unrelated"}
+                       for i in range(len(hits) if filler else 0)]
+
+    def _search(self, hits: list[dict]):
+        return patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+            patch("alaya.tools.search._run_corrective_search", return_value=hits)
+
+    def _order(self, vault: Path, hits: list[dict], query: str = QUERY) -> list[str]:
+        available, search = self._search(hits)
+        with available, search:
+            return [r["path"] for r in get_memory_context(query, vault, k=None)]
+
+    def test_newer_near_duplicate_goes_first(self, vault: Path) -> None:
+        hits = self._hits(
+            vault,
+            ("log/old.md", "title: Meeting: Q3 plan\ndate: 2025-06-26", "Bastian Blackwood's address is 1 Copper Lane.", 1.0),
+            ("log/new.md", "date: 2026-01-15", "Bastian Blackwood moved; post goes to 9 Linden Road.", 0.7),
+        )
+        assert self._order(vault, hits)[:2] == ["log/new.md", "log/old.md"]
+        available, search = self._search(hits)
+        with available, search:
+            out = memory_recall(self.QUERY, vault, budget_tokens=2000)
+        assert out.index("9 Linden Road") < out.index("1 Copper Lane")
+
+    def test_dates_from_updated_and_daily_filename(self, vault: Path) -> None:
+        hits = self._hits(
+            vault,
+            ("agents/s1/checkpoint.md", "updated: 2025-03-01T10:00:00+00:00", "Bastian Blackwood lives on Copper Lane.", 0.9),
+            ("daily/2026-02-01.md", "", "Bastian Blackwood now lives on Linden Road.", 0.8),
+        )
+        assert self._order(vault, hits)[:2] == ["daily/2026-02-01.md", "agents/s1/checkpoint.md"]
+
+    def test_other_hits_keep_their_slots(self, vault: Path) -> None:
+        hits = self._hits(
+            vault,
+            ("log/old.md", "date: 2025-01-01", "Bastian Blackwood's address is 1 Copper Lane.", 1.0),
+            ("log/other.md", "date: 2026-06-01", "Desmond Castellanos's address is 3 Harbor Street.", 0.9),
+            ("log/new.md", "date: 2026-01-15", "Bastian Blackwood moved to 9 Linden Road.", 0.8),
+            ("log/far.md", "date: 2026-12-01", "Bastian Blackwood was mentioned in passing.", 0.3),
+        )
+        assert self._order(vault, hits)[:4] == ["log/new.md", "log/other.md", "log/old.md", "log/far.md"]
+
+    def test_notes_without_dates_keep_their_order(self, vault: Path) -> None:
+        hits = self._hits(
+            vault,
+            ("ideas/one.md", "title: One", "Bastian Blackwood's address is 1 Copper Lane.", 1.0),
+            ("ideas/two.md", "title: Two", "Bastian Blackwood moved to 9 Linden Road.", 0.9),
+        )
+        assert self._order(vault, hits)[:2] == ["ideas/one.md", "ideas/two.md"]
+
+    def test_no_op_without_names_or_when_the_entity_is_everywhere(self, vault: Path) -> None:
+        specs = [("log/old.md", "date: 2025-01-01", "Bastian Blackwood: hello", 1.0),
+                 ("log/new.md", "date: 2026-01-01", "Bastian Blackwood: bye", 0.9)]
+        # a chat's speaker is in every hit, so naming them says nothing about sameness
+        assert self._order(vault, self._hits(vault, *specs, filler=False)) == ["log/old.md", "log/new.md"]
+        assert self._order(vault, self._hits(vault, *specs), "where does he live now?")[:2] == ["log/old.md", "log/new.md"]
+        # past-tense questions want the older note as often as the newer one
+        past = "Where did Bastian Blackwood live before he moved?"
+        assert self._order(vault, self._hits(vault, *specs), past)[:2] == ["log/old.md", "log/new.md"]
