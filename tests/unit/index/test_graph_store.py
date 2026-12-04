@@ -243,3 +243,35 @@ class TestSqliteGraphStore:
         paths = [r["path"] for r in expanded]
         assert paths.index("decisions/tikv.md") < paths.index("decisions/decoy.md")
         assert "projects/horizon.md" in paths
+
+
+class TestSameStemLinkResolution:
+    """#340: notes sharing a filename stem must stay distinct graph nodes."""
+
+    @staticmethod
+    def _targets(tmp_path: Path, body: str) -> set[str]:
+        store = SqliteGraphStore(tmp_path / "graph.db")
+        for rel in ("projects/Plan.md", "areas/deep/x/Plan.md"):  # deep indexed last
+            index_note_to_graph(rel, "plain\n", store)
+        index_note_to_graph("notes/src.md", body, store)
+        _, edges = store._load_resolved_graph()
+        return {dst for src, _, dst, _, _ in edges if src == "note:notes/src.md"}
+
+    def test_folder_qualified_link_hits_only_the_deep_file(self, tmp_path: Path) -> None:
+        assert self._targets(tmp_path, "[[areas/deep/x/Plan]]") == {"note:areas/deep/x/Plan.md"}
+
+    def test_heading_and_alias_link_hits_only_the_deep_file(self, tmp_path: Path) -> None:
+        got = self._targets(tmp_path, "[[areas/deep/x/Plan#Sec|alias]]")
+        assert got == {"note:areas/deep/x/Plan.md"}
+
+    def test_lowercase_bare_link_picks_shortest_path(self, tmp_path: Path) -> None:
+        assert self._targets(tmp_path, "[[plan]]") == {"note:projects/Plan.md"}
+
+    def test_neighbors_start_by_bare_stem_picks_shortest_path(self, tmp_path: Path) -> None:
+        store = SqliteGraphStore(tmp_path / "graph.db")
+        for rel in ("projects/Plan.md", "areas/deep/x/Plan.md"):
+            index_note_to_graph(rel, "plain\n", store)
+        index_note_to_graph("notes/a.md", "[[projects/Plan]]\n", store)
+        index_note_to_graph("notes/b.md", "[[areas/deep/x/Plan]]\n", store)
+        out = store.neighbors("plan")
+        assert out and {e["src"] for e in out} == {"note:notes/a.md"}
