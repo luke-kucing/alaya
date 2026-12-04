@@ -333,7 +333,7 @@ def run_sample(
                     # min_score is applied after search, so floor-* variants reuse one reranked list.
                     if not kw.get("rerank"):
                         return corrective(*a, **_opts, **kw)
-                    key = repr((a, sorted(kw.items(), key=lambda kv: kv[0])))
+                    key = repr((a, sorted({**_opts, **kw}.items())))  # variant opts too, or two rerank variants could share a list
                     if key not in ranked:
                         t = time.perf_counter()
                         ranked[key] = (corrective(*a, **_opts, **kw), (time.perf_counter() - t) * 1000)
