@@ -73,11 +73,59 @@ Ingest plus indexing took 22.3 s for `explicit` and 17.4 s for `raw`.
   | preference | 11/40 | |
 
   The ranking path (`router.py`, `memory.py`) only reads dates when a query carries a temporal phrase.
-  Nothing in it prefers the newer of two conflicting notes, so the baseline is decided by wording.
+  Nothing in it preferred the newer of two conflicting notes, so the baseline was decided by wording.
+  #346 adds a recency tiebreak; see below.
 - **`current_hit` saturates, and the budget axis carries no information here.** Every query names its
   entity, and entity names are unique, so retrieval is easy at 500 tokens. Notes are about 70 tokens,
   so both versions already fit at 500. This suite measures which version wins, not whether the entity
   is found at all.
+
+## Fixed: the newer of two conflicting notes leads for "current" questions (#346)
+
+Dates were already shown. With the default contextual chunk prefix, each recalled note prints
+`Date: <frontmatter date>`, so the reader could tell the versions apart, but the older one often came first.
+
+`get_memory_context` now runs `_prefer_newer` after weighting, trimming and graph expansion. It does nothing
+unless all of these hold:
+
+- **The query asks for the present state.** It contains *now*, *current(ly)*, *these days*, *nowadays*,
+  *at the moment*, *latest*, *anymore* or *still*.
+- **It names an entity.** The entity is the capitalised words after the first.
+- **The entity is specific.** At most half the hits name it. A chat's speakers are in every hit, so they
+  say nothing about which hits are about the same thing.
+
+Hits that name the whole entity, have a date and score at least 60% of the best of them swap slots newest
+first. The date comes from frontmatter `date`, then `updated`, then a `YYYY-MM-DD` in the filename. Every
+other hit keeps its slot and no score changes.
+
+`raw` mode, 200 changing entities, seed 0, same machine and embedder as above:
+
+| Budget | `stale_rate` before → after | `current_hit` | `both_rate` |
+|---|---|---|---|
+| 500 | 0.595 → **0.020** | 1.000 → 1.000 | 1.000 → 0.985 |
+| 1000 | 0.595 → **0.020** | 1.000 → 1.000 | 1.000 → 1.000 |
+| 2000 | 0.595 → **0.020** | 1.000 → 1.000 | 1.000 → 1.000 |
+
+All five query templates contain a present-state word, so this suite does not measure the gate's
+coverage. A query like "What is X's mailing address?", or an entity written in lower case, gets no
+tiebreak and keeps the old wording-driven order.
+
+Regression checks, `base` variant, before → after:
+
+- **LongMemEval-S** (`--per-type 10`, 60 questions):
+  - Unchanged at every budget, except one knowledge-update question at budget 1000 ("What company is
+    Rachel … currently working at?").
+  - On that question the newer session now leads. It pushes the older evidence session out of the
+    budget, so knowledge-update `recall_all` goes 1.000 → 0.900 while `evidence_hit` goes 0.900 → 1.000.
+  - Temporal-reasoning is unchanged.
+- **LoCoMo** (1,540 questions): every row is identical or better. Single-hop `session_recall_all` gains
+  0.001 at budgets 500 and 1000.
+
+The query-intent gate is what makes this neutral. Without it, the same tiebreak also fired on
+past-tense questions ("When did Caroline go to …", "What was my previous goal …"):
+
+- **LoCoMo:** `session_recall_all` fell 0.726 → 0.701 at budget 500, with temporal 0.804 → 0.754.
+- **LongMemEval:** knowledge-update `recall_all` fell 1.000 → 0.700 at budget 1000.
 
 ## Fixed: an expired superseding checkpoint used to hide the fact (#344)
 
