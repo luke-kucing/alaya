@@ -79,17 +79,13 @@ Ingest plus indexing took 22.3 s for `explicit` and 17.4 s for `raw`.
   so both versions already fit at 500. This suite measures which version wins, not whether the entity
   is found at all.
 
-## Known issue: an expired superseding checkpoint hides the fact entirely (not fixed here)
+## Fixed: an expired superseding checkpoint used to hide the fact (#344)
 
 `memory_checkpoint` writes agent memory with `ttl_days=30` by default, and recall drops expired agent
-memory. The v1 note stays superseded. So 30 days after an agent records an update the explicit way,
-neither the old value nor the new one is recalled.
+memory. The v1 note stays superseded, so 30 days after an agent recorded an update the explicit way,
+neither value was recalled. A scratch run with `ttl_days=0` gave `current_hit` 0.000.
 
-A scratch run of the `explicit` mode with `ttl_days=0` (10 entities, budget 2000) confirmed it:
-`current_hit` 0.000 and `stale_rate` 0.000, while `constant_hit` stayed at 1.000. The results above
-use fresh checkpoints, so they do not show it. Possible fixes are not expiring a checkpoint that
-supersedes something, or clearing `superseded_by` when the replacement expires. That decision belongs
-in a separate issue.
+Since #344, a note that supersedes another never expires: it holds the current version of the fact.
 
 ## Known limitation in `memory_dream` (not fixed here)
 

@@ -279,6 +279,18 @@ class TestMemoryRecallFreshness:
         assert "agents/old/checkpoint.md" not in _recall(vault, backend, fake)
         assert "agents/old/checkpoint.md" in _recall(vault, backend, fake, include_expired=True)
 
+    def test_expired_superseder_still_recalled(self, vault: Path, backend) -> None:
+        """#344: an expired checkpoint that superseded a note must not hide the fact."""
+        _note(vault, "facts/v1.md")
+        path = memory_checkpoint("v2", "a", "moved to Oslo", vault, ttl_days=0,
+                                 supersedes=["facts/v1.md"], backend=backend)
+        fake = [
+            {"path": "facts/v1.md", "title": "V1", "score": 0.9, "text": "lives in Bergen"},
+            {"path": path, "title": "V2", "score": 0.8, "text": "moved to Oslo"},
+        ]
+        out = _recall(vault, backend, fake)
+        assert path in out and "facts/v1.md" not in out
+
     def test_fresh_checkpoint_kept(self, vault: Path, backend) -> None:
         path = memory_checkpoint("s1", "a", "summary", vault, ttl_days=1, backend=backend)
         fake = [{"path": path, "title": "C", "score": 0.9, "text": "summary"}]
