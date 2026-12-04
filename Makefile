@@ -1,4 +1,4 @@
-.PHONY: help install test test-unit test-integration eval eval-locomo eval-graph-dream eval-vault lint serve publish
+.PHONY: help install test test-unit test-integration eval eval-locomo eval-graph-dream eval-vault eval-ops lint serve publish
 .DEFAULT_GOAL := help
 
 help:
@@ -49,6 +49,9 @@ eval-graph-dream: ## Eval Phase 3 (bi-temporal graph PPR) & Phase 4 (sleep-time 
 
 eval-vault: ## Synthetic zk + Obsidian vault eval, graph expansion on/off (EVAL_ARGS="--sizes 1000,5000")
 	uv run python -m tests.eval.vault.run $(EVAL_ARGS)
+
+eval-ops: ## Running costs: cold start, RSS, index time, edit-to-searchable, recall latency (EVAL_ARGS="--sizes 100,1000")
+	uv run python -m tests.eval.ops.run $(EVAL_ARGS)
 
 ##@ Development
 lint: ## Lint source and tests
