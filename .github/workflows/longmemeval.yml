@@ -13,8 +13,8 @@ on:
         description: "Questions per type (blank = all 470)"
         default: ""
       variants:
-        description: "Variants (base,c1,c2,rrf,lcr-0.7,lcr-0.8,lcr-0.9,rerank,decide-rel-2,decide-rel-4,trim-0.15,trim-0.25,decide-0.1,hyde,bm25,dense)"
-        default: "base,c1,rrf,rerank,decide-rel-2,trim-0.15,trim-0.25,bm25,dense"
+        description: "Variants (base,c1,c2,rrf,lcr-0.7,lcr-0.8,lcr-0.9,rerank,decide-rel-2,decide-rel-4,trim-0.15,trim-0.25,decide-0.1,floor-0.1,floor-0.2,floor-0.4,hyde,bm25,dense)"
+        default: "base,c1,rrf,rerank,decide-rel-2,trim-0.15,trim-0.25,floor-0.1,floor-0.2,floor-0.4,bm25,dense"
       budgets:
         description: "Token budgets"
         default: "1000,2000,4000"

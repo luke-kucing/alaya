@@ -48,7 +48,7 @@ logger = logging.getLogger("longmemeval")
 # "decide-rel-<m>" keeps base's hits whose raw cross-encoder logit is within <m> of the top hit.
 # "floor-<p>" is memory_recall(min_score=<p>): an absolute reranker-probability floor that can abstain.
 # FLOORS were calibrated on a LongMemEval slice only; LoCoMo reuses them as its holdout. Never tune on LoCoMo.
-FLOORS = (0.001, 0.005, 0.02)
+FLOORS = (0.1, 0.2, 0.4)
 VARIANTS: dict[str, dict] = {
     "base": {},
     "c1": {"max_chunks_per_note": 1},

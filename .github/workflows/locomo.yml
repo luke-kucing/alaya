@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       variants:
-        description: "Variants (base,c1,trim-0.15,trim-0.25,rerank,decide-rel-2,bm25,dense)"
+        description: "Variants (base,c1,trim-0.15,trim-0.25,rerank,decide-rel-2,floor-0.1,floor-0.2,floor-0.4,bm25,dense)"
         default: "base,c1,trim-0.15,trim-0.25,bm25,dense"
       budgets:
         description: "Token budgets"

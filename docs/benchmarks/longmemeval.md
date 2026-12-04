@@ -113,19 +113,50 @@ LongMemEval-S sessions have no `[[wikilinks]]`, `relations:`, or consolidated me
 - **Multi-hop & reveal-safe Graph PPR (`budget_tokens=500`, 6 queries):** `baseline_hybrid` hits 4/6 (`0.667`), `graph_expand=True` hits 6/6 (`1.000`) with 0/1 future-chapter spoiler leaks (`19.6 ms`).
 - **Consolidation + `relevance_margin=0.25` (`budget_tokens=1000`, 6 queries):** committing distilled cards + `supersessions` removes outdated superseded decisions (`stale_leak_rate` `2/2 → 0/2`, by design of `superseded_by` filtering) and trims recalled context from `1,000 → 86 tokens` (`14.1 ms`).
 
+## Abstention floor (`min_score`)
+
+`memory_recall(min_score=p)` returns nothing when no hit's reranker relevance probability reaches `p`. It is off by default, accepts `0 < p < 1`, and forces reranking. Abstention questions (`*_abs`) are now included by default (`--no-include-abstention` skips them). Each variant and budget reports `abstain_rate` (share of unanswerable questions returning nothing) next to `false_abstain_rate` (share of answerable questions returning nothing). Together they trace the tradeoff curve.
+
+**Which score.** The floor needs a score that means the same thing in every query:
+
+- **Fused hybrid score: no.** The default `lcr-0.7` min-max normalises vector and BM25 scores per query, so the top hit scores about 0.9–1.0 whether or not it is relevant (0.885–1.000 on every question in the slice below). RRF scores are ranks.
+- **Cosine similarity: yes, per embedder, but not on every path.** The keyword route, BM25-only hybrid hits, and Qdrant's fused results carry no cosine.
+- **Cross-encoder probability: yes, per reranker model, and on every path.** It is used on both store backends. The floor compares raw `_logit`s, so it isn't affected by the rounded `score` or by confidence weighting.
+
+The floor therefore uses the reranker. A value is tied to `ALAYA_RERANKER_MODEL` (default `jina-reranker-v1-turbo-en`); recalibrate if you change the reranker.
+
+**Calibration (LongMemEval only).** `--per-type 3`, seed 0: 18 answerable and 3 abstention questions, `embeddinggemma-300m`, commit `13e6b08` ([summary](../../tests/eval/results/2026-12-04-13e6b08-gemma-floor-calibration.md)). A first pass with floors from 0.0005 to 0.1 never abstained. The top hit's probability on answerable questions ranged 0.11–0.84, and on the three abstention questions it was 0.20, 0.40 and 0.77, because LongMemEval's `_abs` questions are near-miss edits of real ones. The floors were then frozen at values spanning that range:
+
+| variant | abstain_rate (n=3) | false_abstain_rate (n=18) | recall_all, 4k | evidence_hit, 4k | tokens, 4k |
+|---|---|---|---|---|---|
+| `rerank` (no floor) | 0.000 | 0.000 | 1.000 | 0.889 | 3,955 |
+| `floor-0.1` | 0.000 | 0.000 | 0.944 | 0.944 | 2,282 |
+| `floor-0.2` | 0.333 | 0.111 | 0.833 | 0.778 | 1,329 |
+| `floor-0.4` | 0.667 | 0.333 | 0.500 | 0.667 | 591 |
+
+The same slice's top-1 cosine did no better: 0.27 / 0.46 / 0.51 on abstention against 0.31–0.67 on answerable.
+
+**How to choose a value.** Three abstention questions are far too few to fit a threshold. Read these values as the shape of the curve, not as tuned defaults.
+
+- Use `0.1` to trim weak trailing hits (about 40% fewer tokens here) without abstaining.
+- Use `0.2` when an empty answer is cheaper than noise. Expect about 1 in 10 answerable queries to come back empty.
+- Above `0.4`, the floor loses half the answerable questions.
+
+To pick your own value, run the `floor-*` variants with abstention on, for your embedder and reranker, and choose the highest floor whose `false_abstain_rate` you can accept. Calibrate on LongMemEval only: LoCoMo is the holdout, and its adversarial questions are reported out of sample ([locomo.md](locomo.md#abstention-category-5-out-of-sample)).
+
 ## Caveats
 
 - **In-sample tuning:** `default_hybrid_weight=0.7`, `max_chunks_per_note=3`, `rank_penalty=3`, and `trim-0.25` were selected by inspecting LongMemEval results. See [locomo.md](locomo.md) for untouched holdout numbers.
 - **Retrieval only.** No answer generation and no LLM judge.
 - **`evidence_hit` prefix matching:** `evidence_hit` checks whether the first 80 whitespace-normalized characters of any gold `has_answer` turn appear in the recalled context. If a chunk boundary splits a long turn after character 80, the check still counts as a hit; if the answer lies past character 80 of a turn whose start was truncated, it counts as a miss.
-- **Relative-margin abstention:** `decide-rel-2` trims ~40% of 4k tokens (`3,980 → 2,406`) while raising `evidence_hit` to `0.917`, but relative margins cannot abstain (`abstain_rate = 0.000` on the 30 `*_abs` questions) because the top hit is always `0.0` from itself; true abstention needs a calibrated absolute floor or an LLM verifier.
+- **Relative-margin abstention:** `decide-rel-2` trims ~40% of 4k tokens (`3,980 → 2,406`) while raising `evidence_hit` to `0.917`, but relative margins cannot abstain (`abstain_rate = 0.000` on the 30 `*_abs` questions) because the top hit is always `0.0` from itself; for true abstention, see the absolute `min_score` floor above.
 - **Latency comes from shared CI runners.** Local CPUs/Apple Silicon are typically 2–5× faster. Compact summaries are archived in `tests/eval/results/2026-11-29-*.md`.
 
 ## Reproduce
 
 ```bash
 make eval-data
-ALAYA_EMBEDDING_MODEL=embeddinggemma-300m make eval EVAL_ARGS="--variants base,c1,rrf,rerank,decide-rel-2,trim-0.25,bm25,dense --include-abstention"
+ALAYA_EMBEDDING_MODEL=embeddinggemma-300m make eval EVAL_ARGS="--variants base,c1,rrf,rerank,decide-rel-2,trim-0.25,floor-0.1,floor-0.2,floor-0.4,bm25,dense"
 ```
 
 Or run the `LongMemEval` workflow from the Actions tab (20 parallel shards).

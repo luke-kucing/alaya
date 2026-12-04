@@ -47,9 +47,19 @@ For each conversation, its sessions are indexed once into a local vault and ever
 
 ## Caveats
 
-- **Retrieval only.** No answer generation and no LLM judge; adversarial (category 5) questions are excluded from the answerable averages above.
+- **Retrieval only.** No answer generation and no LLM judge; adversarial (category 5) questions are excluded from the answerable averages above and scored separately for abstention (below).
 - **Paired significance tests** have not yet been computed on LoCoMo per-question diffs (unlike LongMemEval).
 - **80-char prefix match:** `evidence_hit_*` checks the first 80 whitespace-normalized characters of each gold turn inside recalled chunks.
+
+## Abstention (category 5, out of sample)
+
+The harness now includes the 446 adversarial (category 5) questions by default (`--no-include-adversarial` skips them). They are scored as unanswerable: `abstain_rate` is the share where `memory_recall` returns nothing, reported per variant and budget next to `false_abstain_rate` (share of answerable categories 1–4 that return nothing), in the markdown table and the `.json` summary written beside it. They stay out of the answerable `all` row.
+
+The `floor-<p>` variants (`memory_recall(min_score=p)`) reuse the floors **calibrated on LongMemEval only** (see [longmemeval.md](longmemeval.md#abstention-floor-min_score)). They were frozen before any LoCoMo run and must not be tuned here: LoCoMo is the holdout. Expect low `abstain_rate`: every category 5 question has an `evidence` turn, because it asks about something that was said, but attributes it to the wrong speaker ("What did Caroline realize after her charity race?" when Melanie ran it). A relevance floor sees a highly relevant turn and keeps it; catching a wrong premise needs an answer-level check. No LoCoMo floor numbers have been published yet. Floor variants rerank every question, so they are not in the workflow's default `variants`; add them by hand:
+
+```bash
+make eval-locomo EVAL_ARGS="--variants base,rerank,floor-0.1,floor-0.2,floor-0.4"
+```
 
 ## Reproduce
 
