@@ -1,6 +1,6 @@
 # Note-vault retrieval with graph expansion
 
-**alaya `fix/339-ppr-2hop` (`51e188f`), 2026-12-04. Synthetic 1,000-note vaults, seed 0, embedder `embeddinggemma-300m`, local CPU run.**
+**alaya `main` (`0716f87`) + #339, 2026-12-04. Synthetic 1,000-note vaults, seed 0, embedder `embeddinggemma-300m`, local CPU run.**
 
 LongMemEval and LoCoMo are chat logs with no `[[wikilinks]]`, so they never exercise graph
 expansion. This eval generates a vault that does (`tests/eval/vault/generate.py`) and scores
@@ -101,15 +101,15 @@ below is a graph miss, not a retrieval miss.
    mode on every vault. There, links are keyed by the case-sensitive cache title, which is the stem.
    This has two effects:
    - The `Overview.md` stem collisions all map to one project, so project hits are 0 of 30.
-   - Lowercase `[[plover relay]]` links miss, so service hits are 10 of 20.
+   - Lowercase `[[plover relay]]` links miss, so service hits are 9 of 20.
 
    The function itself handles Obsidian correctly when given `LinkResolution.FILENAME` (#328/#330),
    so the fix belongs at the `search_notes` call site, like `vault_graph` in `tools/graph.py`.
    It is not fixed in this PR.
 4. **PPR reaches 2 hops only some of the time** (recall@10 0.26 zk, 0.14 Obsidian; 0.34 and 0.24
    on seed 1). The gold note *is* in the gold@2k/4k budget 50-84% of the time. Traced in #339:
-   - The 2-hop gold was always in PPR's top 15 but never in its top 5, so `max_expansion=5` cut
-     it on every query. It is now 10.
+   - On zk, the 2-hop gold was always in PPR's top 15 but never in its top 5, so
+     `max_expansion=5` cut it on every query. It is now 10.
    - PPR mass falls about 3x per hop, so every 1-hop neighbour of a seed outranks a 2-hop note. An
      incident links its service *and* its responders, so the owner is about the 4th graph note
      from the anchor alone. This is inherent to PPR: it has no idea which relation the query
@@ -119,16 +119,18 @@ below is a graph miss, not a retrieval miss.
      retrieval score, as in HippoRAG 2.
    - New graph notes were scored at `0.85 * top * ppr/top_ppr`, which put a 2-hop note (~0.35 of the
      top PPR) below most direct hits. They now use the fourth root of that ratio, so 1- and 2-hop
-     notes can outrank weak direct hits but never the top hit. This eval has no query whose gold is
-     a direct hit at rank 2-10, so it cannot measure what that displacement costs.
+     notes can outrank weak direct hits but never the top hit. **The cost is displacement:** on
+     0-hop queries, 3.8 of the 10 direct (`recall`) top-10 notes stay in the `recall+ppr` top 10,
+     against 6.4 before. This eval has no query whose gold is a direct hit at rank 2-10, so it cannot
+     say whether that loses answers; real vaults with several relevant direct hits may.
 
    The rest of the 2-hop gap is the 1-hop fan-out above; closing it needs a query-aware signal
    (relation types or a reranker over graph notes), not PPR tuning.
 5. **Obsidian 1-hop now matches zk** (0.96 vs 0.90; it was 0.76 vs 0.86 before this fix). The gap
-   was not link resolution (#340 fixed that). In the Obsidian misses, a lookalike meeting often
-   outranked the anchor, so the anchor was the weaker seed and the project landed 6th-8th among
-   graph notes, past `max_expansion=5`; the rest were expanded but scored below the top 10 direct
-   hits. Score-weighted seeds, the wider cut and the fourth-root score recover them.
+   was not link resolution (#340 fixed that). In all 12 Obsidian misses before the fix the anchor
+   was the top hit; 9 golds were expanded but scored below the 10th note, and 3 were not in the top 20
+   at all. The fourth-root score and the wider cut recover them. The PPR overhead over `recall`
+   went from 15-16 ms to 16-17 ms (five more excerpt reads).
 
 ## Reproduce
 
