@@ -19,6 +19,21 @@ class TestSearchNotesHybrid:
         assert "kubernetes-notes" in result
         assert "0.9" in result  # relevance score
 
+    def test_graph_expand_uses_backend_link_resolution(self, tmp_path: Path) -> None:
+        """Obsidian filename links must resolve in graph expansion (#338)."""
+        from types import SimpleNamespace
+        from alaya.backend.protocol import LinkResolution
+
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "a.md").write_text("# Alpha\n\nsee [[sub/Target]]\n")
+        (tmp_path / "sub/Target.md").write_text("---\ntitle: Some Other Title\n---\nbody\n")
+        backend = SimpleNamespace(config=SimpleNamespace(link_resolution=LinkResolution.FILENAME))
+        hit = [{"path": "a.md", "title": "Alpha", "directory": "", "score": 0.9}]
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.tools.search._run_corrective_search", return_value=hit):
+            result = search_notes("alpha", tmp_path, graph_expand=True, backend=backend)
+        assert "sub/Target.md" in result
+
     def test_falls_back_to_zk_when_no_index(self, vault: Path) -> None:
         with patch("alaya.tools.search._hybrid_search_available", return_value=False), \
              patch("alaya.zk.run_zk", return_value="resources/kubernetes-notes.md\tkubernetes-notes\t2026-02-01"):
