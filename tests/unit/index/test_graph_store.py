@@ -266,3 +266,12 @@ class TestSameStemLinkResolution:
 
     def test_lowercase_bare_link_picks_shortest_path(self, tmp_path: Path) -> None:
         assert self._targets(tmp_path, "[[plan]]") == {"note:projects/Plan.md"}
+
+    def test_neighbors_start_by_bare_stem_picks_shortest_path(self, tmp_path: Path) -> None:
+        store = SqliteGraphStore(tmp_path / "graph.db")
+        for rel in ("projects/Plan.md", "areas/deep/x/Plan.md"):
+            index_note_to_graph(rel, "plain\n", store)
+        index_note_to_graph("notes/a.md", "[[projects/Plan]]\n", store)
+        index_note_to_graph("notes/b.md", "[[areas/deep/x/Plan]]\n", store)
+        out = store.neighbors("plan")
+        assert out and {e["src"] for e in out} == {"note:notes/a.md"}

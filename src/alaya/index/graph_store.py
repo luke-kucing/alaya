@@ -198,6 +198,32 @@ def _normalize_node_ref(ref: str, default_kind: str = "entity") -> tuple[str, st
     return f"{default_kind}:{key}", default_kind, raw
 
 
+def _note_index(nodes: dict[str, dict[str, Any]]) -> tuple[dict[str, str], Any]:
+    """Map normalized labels/stems/paths to note node ids, plus ``pick(target)``.
+
+    ``pick`` resolves a wikilink target to a note id with Obsidian rules when several
+    notes share its stem (folder-suffix match, else shortest path); None otherwise (#340).
+    """
+    label_to_note: dict[str, str] = {}
+    paths: list[str] = []
+    for nid, info in nodes.items():
+        if info["kind"] == "note" and info["path"]:
+            path = info["path"]
+            paths.append(path)
+            label_to_note[_norm_key(info["label"])] = nid
+            label_to_note[_norm_key(Path(path).stem)] = nid
+            label_to_note[_norm_key(path)] = nid
+            label_to_note[_norm_key(str(Path(path).with_suffix("")))] = nid
+    candidates_for = stem_groups([p for p in paths if p.endswith(".md")])
+
+    def pick(target: str) -> str | None:
+        cands = candidates_for(wikilink_stem(target))
+        chosen = pick_wikilink_path(target, cands) if len(cands) > 1 else None
+        return f"note:{chosen}" if chosen and f"note:{chosen}" in nodes else None
+
+    return label_to_note, pick
+
+
 class SqliteGraphStore:
     """Embedded SQLite bi-temporal knowledge graph with NumPy Personalized PageRank."""
 
@@ -503,27 +529,15 @@ class SqliteGraphStore:
                 conn.close()
 
         nodes: dict[str, dict[str, Any]] = {}
-        label_to_note: dict[str, str] = {}
         for nid, kind, label, path, raw_meta in node_rows:
             meta = json.loads(raw_meta) if raw_meta else {}
             nodes[nid] = {"id": nid, "kind": kind, "label": label, "path": path, "metadata": meta}
-            if kind == "note" and path:
-                label_to_note[_norm_key(label)] = nid
-                label_to_note[_norm_key(Path(path).stem)] = nid
-                label_to_note[_norm_key(path)] = nid
-                label_to_note[_norm_key(str(Path(path).with_suffix("")))] = nid
-
-        note_paths = [n["path"] for n in nodes.values() if n["kind"] == "note" and n["path"]]
-        candidates_for = stem_groups([p for p in note_paths if p.endswith(".md")])
+        label_to_note, pick = _note_index(nodes)
 
         def resolve(nid: str) -> str:
             if nid.startswith("link:"):
-                # Same-stem notes: resolve as Obsidian does instead of letting the last one win (#340).
                 label = nodes.get(nid, {}).get("label") or nid[5:]
-                cands = candidates_for(wikilink_stem(label))
-                if len(cands) > 1 and f"note:{pick_wikilink_path(label, cands)}" in nodes:
-                    return f"note:{pick_wikilink_path(label, cands)}"
-                return label_to_note.get(nid[5:], nid)
+                return pick(label) or label_to_note.get(nid[5:], nid)
             if nid.startswith("entity:"):
                 return label_to_note.get(nid[7:], nid)
             return nid
@@ -570,13 +584,7 @@ class SqliteGraphStore:
         # Resolve flexible target input: path, title, entity name, or canonical id.
         # Prefer the canonical note: node when an entity/link shares a note's label/stem,
         # matching _load_resolved_graph's edge canonicalization.
-        label_to_note: dict[str, str] = {}
-        for nid, info in nodes.items():
-            if info["kind"] == "note" and info["path"]:
-                label_to_note[_norm_key(info["label"])] = nid
-                label_to_note[_norm_key(Path(info["path"]).stem)] = nid
-                label_to_note[_norm_key(info["path"])] = nid
-                label_to_note[_norm_key(str(Path(info["path"]).with_suffix("")))] = nid
+        label_to_note, pick = _note_index(nodes)
 
         start = node_id
         if start not in nodes:
@@ -585,8 +593,8 @@ class SqliteGraphStore:
                 start = cand
             else:
                 norm = _norm_key(node_id)
-                if norm in label_to_note:
-                    start = label_to_note[norm]
+                if pick(node_id) or norm in label_to_note:
+                    start = pick(node_id) or label_to_note[norm]
                 else:
                     for nid, info in nodes.items():
                         if _norm_key(info["label"]) == norm or (info["path"] and _norm_key(info["path"]) == norm):
@@ -595,7 +603,8 @@ class SqliteGraphStore:
         if start.startswith("entity:"):
             start = label_to_note.get(start[7:], start)
         elif start.startswith("link:"):
-            start = label_to_note.get(start[5:], start)
+            label = nodes.get(start, {}).get("label") or start[5:]
+            start = pick(label) or label_to_note.get(start[5:], start)
         if start not in nodes:
             return []
 
