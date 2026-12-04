@@ -1,6 +1,8 @@
 """Tests for graph RAG: wikilink-based search expansion."""
 from pathlib import Path
 
+import pytest
+
 from alaya.index.graph_rag import expand_with_graph, _build_link_index, _invert_links
 
 
@@ -114,3 +116,28 @@ class TestInvertLinks:
         inlinks = _invert_links(outlinks, title_to_path)
         assert "a.md" in inlinks["b.md"]
         assert "c.md" in inlinks["b.md"]
+
+
+def _fs_expand(tmp_path: Path, src_body: str, use_cache: bool) -> list[str]:
+    from alaya.backend.protocol import LinkResolution
+    from alaya.cache import VaultMetadataCache
+
+    vault = tmp_path / "vault"
+    _write_note(vault, "projects/Plan.md", "Plan.")
+    _write_note(vault, "areas/deep/x/Plan.md", "Deep plan.")
+    _write_note(vault, "src.md", src_body)
+    cache = VaultMetadataCache(vault) if use_cache else None
+    results = [{"path": "src.md", "title": "src", "directory": "", "score": 0.8, "text": ""}]
+    expanded = expand_with_graph(results, vault, link_resolution=LinkResolution.FILENAME, cache=cache)
+    return sorted(r["path"] for r in expanded)
+
+
+@pytest.mark.parametrize("use_cache", [False, True])
+@pytest.mark.parametrize("link", ["[[areas/deep/x/Plan]]", "[[Areas/Deep/X/plan]]", "[[areas/deep/x/Plan#Sec|alias]]"])
+def test_filename_mode_folder_link_expands_to_deep_file_only(tmp_path: Path, link: str, use_cache: bool) -> None:
+    assert _fs_expand(tmp_path, f"See {link}.", use_cache) == ["areas/deep/x/Plan.md", "src.md"]
+
+
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_filename_mode_lowercase_link_resolves(tmp_path: Path, use_cache: bool) -> None:
+    assert "projects/Plan.md" in _fs_expand(tmp_path, "See [[plan]].", use_cache)

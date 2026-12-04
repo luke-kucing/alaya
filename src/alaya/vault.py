@@ -80,6 +80,29 @@ def pick_wikilink_path(target: str, candidates: list[str]) -> str | None:
     return candidates[0] if candidates else None
 
 
+def resolve_filename_links(
+    links: dict[str, set[str]], candidates_for,
+) -> dict[str, set[str]]:
+    """Map each note's raw wikilink targets to resolved rel paths (Obsidian rules); unresolved targets stay raw.
+
+    *candidates_for(stem)* returns same-stem rel paths, shortest first.
+    """
+    out: dict[str, set[str]] = {}
+    for src, targets in links.items():
+        out[src] = {
+            pick_wikilink_path(t, candidates_for(wikilink_stem(t))) or t for t in targets
+        }
+    return out
+
+
+def stem_groups(paths) -> "callable":
+    """Return candidates_for(stem) over *paths*, grouped by lowercase stem, shortest first."""
+    groups: dict[str, list[str]] = {}
+    for p in sorted(paths, key=lambda r: (len(r), r)):
+        groups.setdefault(p.rsplit("/", 1)[-1][:-3].lower(), []).append(p)
+    return lambda stem: groups.get(stem, [])
+
+
 def wikilink_prefix_pattern(key: str) -> re.Pattern[str]:
     """Match the ``[[<key>`` prefix of exact, aliased, and heading wikilinks."""
     return re.compile(r"\[\[" + re.escape(key) + r"(?=[|#\]])")

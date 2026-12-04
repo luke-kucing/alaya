@@ -1,8 +1,11 @@
 """Unit tests for vault_graph tool."""
 import json
+
+import pytest
 from pathlib import Path
 
 
+from alaya.backend.protocol import LinkResolution
 from alaya.tools.graph import vault_graph
 
 
@@ -100,3 +103,38 @@ class TestGraphAddRelationsMalformed:
         rels = parse_frontmatter(updated)[0]["relations"]
         assert {"src": "Alice", "relation": "manages", "dst": "Bob"} in rels
         assert {"src": "Bob", "relation": "manages", "dst": "Carol"} in rels
+
+
+DEEP = "areas/deep/x/Plan.md"
+
+
+def _plan_vault(tmp_path: Path, link: str) -> Path:
+    root = tmp_path / "plan_vault"
+    for rel in ("projects/Plan.md", DEEP):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text("Plan body.\n")
+    (root / "src.md").write_text(f"See {link}.\n")
+    (root / ".obsidian").mkdir()
+    return root
+
+
+def _fs_graph(vault: Path, use_cache: bool) -> dict:
+    from alaya.cache import VaultMetadataCache
+
+    cache = VaultMetadataCache(vault) if use_cache else None
+    return json.loads(vault_graph(vault, link_resolution=LinkResolution.FILENAME, cache=cache))
+
+
+@pytest.mark.parametrize("use_cache", [False, True])
+@pytest.mark.parametrize("link", [
+    "[[areas/deep/x/Plan]]", "[[Areas/Deep/X/plan]]", "[[areas/deep/x/Plan#Sec|alias]]",
+])
+def test_filename_mode_folder_link_hits_deep_file_only(tmp_path: Path, link: str, use_cache: bool) -> None:
+    data = _fs_graph(_plan_vault(tmp_path, link), use_cache)
+    assert [(h["path"], h["inlinks"]) for h in data["hubs"]] == [(DEEP, 1)]
+
+
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_filename_mode_lowercase_stem_resolves(tmp_path: Path, use_cache: bool) -> None:
+    data = _fs_graph(_plan_vault(tmp_path, "[[plan]]"), use_cache)
+    assert [h["path"] for h in data["hubs"]] == ["projects/Plan.md"]  # shortest path wins

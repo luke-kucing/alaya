@@ -9,7 +9,9 @@ from alaya.vault import (
     iter_vault_md as _iter_vault_md,
     parse_frontmatter,
     parse_note,
+    resolve_filename_links,
     resolve_note_path,
+    stem_groups,
     set_frontmatter_field,
 )
 from alaya.backend.protocol import LinkResolution
@@ -21,7 +23,7 @@ def _build_key_to_path(
 ) -> dict[str, str]:
     """Build a wikilink-key -> path lookup based on resolution strategy."""
     if link_resolution == LinkResolution.FILENAME:
-        return {Path(path).stem: path for path, meta in nodes.items()}
+        return {path: path for path in nodes}
     # Default: title-based (zk)
     return {meta["title"]: path for path, meta in nodes.items()}
 
@@ -40,6 +42,8 @@ def vault_graph(
     """
     nodes: dict[str, dict] = {}  # rel_path -> metadata
     edges: list[tuple[str, str]] = []  # (source_path, target_key)
+    filename = link_resolution == LinkResolution.FILENAME
+    raw_links: dict[str, set[str]] = {}  # src -> raw targets
 
     if cache:
         for n in cache.iter_notes():
@@ -49,8 +53,7 @@ def vault_graph(
                 break
             top_dir = n.path.split("/")[0] if "/" in n.path else ""
             nodes[n.path] = {"title": n.title, "tags": n.tags, "directory": top_dir}
-            for link in n.outlinks:
-                edges.append((n.path, link))
+            raw_links[n.path] = n.links if filename else n.outlinks
     else:
         for md_file in _iter_vault_md(vault):
             rel = str(md_file.relative_to(vault))
@@ -73,9 +76,13 @@ def vault_graph(
                 "directory": top_dir,
             }
 
-            strip_folder = link_resolution == LinkResolution.FILENAME
-            for target in extract_wikilinks(content, strip_folder=strip_folder):
-                edges.append((rel, target))
+            raw_links[rel] = set(extract_wikilinks(content))
+
+    if filename:
+        # Obsidian: folder-qualified, case-insensitive; edge keys become rel paths
+        candidates = cache.stem_candidates if cache else stem_groups(nodes)
+        raw_links = resolve_filename_links(raw_links, candidates)
+    edges = [(src, t) for src, ts in raw_links.items() for t in ts]
 
     # Build key -> path lookup based on link resolution strategy
     key_to_path = _build_key_to_path(nodes, link_resolution)

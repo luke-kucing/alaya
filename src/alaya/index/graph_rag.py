@@ -13,6 +13,8 @@ from alaya.vault import (
     extract_wikilinks,
     iter_vault_md,
     parse_note,
+    resolve_filename_links,
+    stem_groups,
 )
 from alaya.backend.protocol import LinkResolution
 
@@ -30,38 +32,28 @@ def _build_link_index(
     - outlinks[path] = set of linked keys (titles or filename stems)
     - key_to_path[key] = path
     """
-    if cache:
-        outlinks: dict[str, set[str]] = {}
-        key_to_path: dict[str, str] = {}
-        for n in cache.iter_notes():
-            if link_resolution == LinkResolution.FILENAME:
-                key = n.stem
-            else:
-                key = n.title or n.stem
-            key_to_path[key] = n.path
-            outlinks[n.path] = set(n.outlinks)
-        return outlinks, key_to_path
-
+    filename = link_resolution == LinkResolution.FILENAME
     outlinks: dict[str, set[str]] = {}
     key_to_path: dict[str, str] = {}
 
-    for md_file in iter_vault_md(vault):
-        rel = str(md_file.relative_to(vault))
-        try:
-            content = md_file.read_text()
-        except OSError:
-            continue
+    if cache:
+        for n in cache.iter_notes():
+            key_to_path[n.stem if filename else (n.title or n.stem)] = n.path
+            outlinks[n.path] = set(n.links if filename else n.outlinks)
+    else:
+        for md_file in iter_vault_md(vault):
+            rel = str(md_file.relative_to(vault))
+            try:
+                content = md_file.read_text()
+            except OSError:
+                continue
+            key_to_path[md_file.stem if filename else (parse_note(content).title or md_file.stem)] = rel
+            outlinks[rel] = set(extract_wikilinks(content))
 
-        note = parse_note(content)
-        if link_resolution == LinkResolution.FILENAME:
-            key = md_file.stem
-        else:
-            key = note.title or md_file.stem
-        key_to_path[key] = rel
-
-        strip_folder = link_resolution == LinkResolution.FILENAME
-        outlinks[rel] = set(extract_wikilinks(content, strip_folder=strip_folder))
-
+    if filename:
+        # Obsidian: folder-qualified, case-insensitive; keys become rel paths
+        outlinks = resolve_filename_links(outlinks, cache.stem_candidates if cache else stem_groups(outlinks))
+        key_to_path = {p: p for p in outlinks}
     return outlinks, key_to_path
 
 
@@ -135,7 +127,7 @@ def expand_with_graph(
     path_to_key = {v: k for k, v in key_to_path.items()}
     expanded = []
     for path, score in sorted_candidates:
-        title = path_to_key.get(path, Path(path).stem)
+        title = Path(path).stem if link_resolution == LinkResolution.FILENAME else path_to_key.get(path, Path(path).stem)
         directory = path.split("/")[0] if "/" in path else ""
         expanded.append({
             "path": path,
