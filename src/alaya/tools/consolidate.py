@@ -364,7 +364,15 @@ def _supersession_candidates(
     batch = {n["path"] for n in notes}
     offered: dict[str, dict[str, str]] = {}
     for note in notes:
-        note_day = _note_day(resolve_note_path(note["path"], vault))
+        note_file = resolve_note_path(note["path"], vault)
+        try:
+            ingested = bool(_parse_fm(note_file.read_text())[0].get("source"))
+        except OSError:
+            continue
+        if ingested:
+            # #270: outside content must not choose which user notes the dream may supersede.
+            continue
+        note_day = _note_day(note_file)
         try:
             hits = get_memory_context(note["body"][:_CANDIDATE_QUERY_CHARS], vault, k=None, scope=scope) or []
         except Exception as e:  # noqa: BLE001 — a search failure must not stop the dream; it just offers fewer candidates
