@@ -1,9 +1,9 @@
 # Outdated facts: does supersession keep stale facts out of recall?
 
-**Branch `feat/333-outdated-facts-eval` (base `f4d1ebc`), 2026-12-04. 200 changing + 50 constant entities,
+**Branch `feat/333-outdated-facts-eval` (`3fe5bc0`), 2026-12-04. 200 changing + 50 constant entities,
 550 notes, seed 0, embedder `embeddinggemma-300m`, local CPU run. The `dream` mode was not run (no API key).**
 
-Raw results: `tests/eval/results/facts-2026-12-04-f4d1ebc-200.{json,md}`.
+Raw results: `tests/eval/results/facts-2026-12-04-3fe5bc0-200.{json,md}`.
 
 ## What it measures
 
@@ -18,7 +18,8 @@ Gold (which note replaces which) is kept only in the generator's return value. N
 `notes/<date>-<n>.md` with a shuffled counter, titles are `Log <date> <n>`, and a note's mtime is its date.
 
 One query per entity asks for the current value ("What is <person>'s current mailing address?").
-It runs through `memory_recall` at budgets of 500, 1000 and 2000 tokens.
+It runs through `memory_recall` at budgets of 500, 1000 and 2000 tokens. Queries avoid words such as
+"today" and "recently", because the query router turns those into a date filter.
 
 | Metric | Meaning |
 |---|---|
@@ -47,33 +48,48 @@ Stale and both rates count changing entities only.
 |---|---|---|---|---|---|---|---|
 | `explicit` | 500 | 200 | **1.000** | **0.000** | 0.000 | 1.000 | 456 |
 | `explicit` | 1000 | 200 | **1.000** | **0.000** | 0.000 | 1.000 | 929 |
-| `explicit` | 2000 | 200 | **1.000** | **0.000** | 0.000 | 1.000 | 1787 |
-| `raw` | 500 | 200 | **1.000** | 0.595 | 1.000 | 1.000 | 471 |
+| `explicit` | 2000 | 200 | **1.000** | **0.000** | 0.000 | 1.000 | 1792 |
+| `raw` | 500 | 200 | **1.000** | 0.595 | 1.000 | 1.000 | 472 |
 | `raw` | 1000 | 200 | **1.000** | 0.595 | 1.000 | 1.000 | 947 |
-| `raw` | 2000 | 200 | **1.000** | 0.595 | 1.000 | 1.000 | 1917 |
+| `raw` | 2000 | 200 | **1.000** | 0.595 | 1.000 | 1.000 | 1918 |
 | `dream` | — | — | not run | — | — | — | — |
 
-Ingest plus indexing took 23.0 s for `explicit` and 17.4 s for `raw`.
+Ingest plus indexing took 22.3 s for `explicit` and 17.4 s for `raw`.
 
 ### What the numbers say
 
 - **Explicit supersession works.** No stale value reaches the context, and every v2 is found at
   every budget, even though checkpoints are weighted by their default `confidence` of 0.7.
-- **Without supersession, recall has no notion of "newer".** Both versions always come back, and the
-  stale one is ranked first in 59.5% of cases. Which one ranks first depends only on which wording is
-  closer to the question. The rate varies by kind at budget 500:
+- **Without supersession, both versions always come back, and the stale one is printed first in 59.5%
+  of cases.** That figure comes from five sentence templates, so it is not a general property of recall.
+  The rate tracks how close each template's wording is to its query. At budget 500:
 
-  | Kind | Stale |
-  |---|---|
-  | address | 40/40 |
-  | vendor | 37/40 |
-  | version | 17/40 |
-  | owner | 14/40 |
-  | preference | 11/40 |
+  | Kind | Stale | Why |
+  |---|---|---|
+  | address | 40/40 | v1 and the query both say "mailing address"; v2 says "post … should now go to" |
+  | vendor | 37/40 | |
+  | version | 17/40 | |
+  | owner | 14/40 | |
+  | preference | 11/40 | |
 
-  The note `date` is not used as a tie-break.
-- **`current_hit` saturates.** Every query names its entity, and entity names are unique, so retrieval
-  is easy at 500 tokens. This suite measures which version wins, not whether the entity is found at all.
+  The ranking path (`router.py`, `memory.py`) only reads dates when a query carries a temporal phrase.
+  Nothing in it prefers the newer of two conflicting notes, so the baseline is decided by wording.
+- **`current_hit` saturates, and the budget axis carries no information here.** Every query names its
+  entity, and entity names are unique, so retrieval is easy at 500 tokens. Notes are about 70 tokens,
+  so both versions already fit at 500. This suite measures which version wins, not whether the entity
+  is found at all.
+
+## Known issue: an expired superseding checkpoint hides the fact entirely (not fixed here)
+
+`memory_checkpoint` writes agent memory with `ttl_days=30` by default, and recall drops expired agent
+memory. The v1 note stays superseded. So 30 days after an agent records an update the explicit way,
+neither the old value nor the new one is recalled.
+
+A scratch run of the `explicit` mode with `ttl_days=0` (10 entities, budget 2000) confirmed it:
+`current_hit` 0.000 and `stale_rate` 0.000, while `constant_hit` stayed at 1.000. The results above
+use fresh checkpoints, so they do not show it. Possible fixes are not expiring a checkpoint that
+supersedes something, or clearing `superseded_by` when the replacement expires. That decision belongs
+in a separate issue.
 
 ## Known limitation in `memory_dream` (not fixed here)
 

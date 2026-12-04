@@ -35,7 +35,12 @@ from alaya.index.reindex import reindex_all
 from alaya.index.store import get_store, reset_store
 from alaya.tokens import count_tokens
 from alaya.tools import memory
-from alaya.tools.consolidate import memory_commit_consolidation, memory_consolidation_queue, memory_dream
+from alaya.tools.consolidate import (
+    _collect_unconsolidated,
+    memory_commit_consolidation,
+    memory_consolidation_queue,
+    memory_dream,
+)
 from alaya.tools.memory import memory_checkpoint, memory_recall
 from tests.eval.graph_and_dream import facts as fact_gen
 
@@ -592,7 +597,10 @@ def _run_dream(vault: Path, llm, batch: int, max_calls: int) -> dict[str, Any]:
         cards += len(out.get("facts_written") or []) + len(out.get("preferences_written") or [])
     return {"model": llm.model, "batch": batch, "llm_calls": counter.calls,
             "prompt_tokens": counter.prompt_tokens, "output_tokens": counter.output_tokens,
-            "cards_written": cards, "skipped": len(skipped), "errors": errors, "applied_pairs": applied}
+            "cards_written": cards, "guard_skipped": len(skipped), "errors": errors,
+            # an error stops the loop, leaving the rest raw: the row then drifts toward the raw baseline
+            "left_unconsolidated": len(_collect_unconsolidated(vault, limit=1_000_000)),
+            "applied_pairs": applied}
 
 
 def _recall_by_budget(query: str, vault: Path, budgets: list[int]) -> dict[int, str]:
@@ -623,7 +631,7 @@ def run_fact_update_eval(n_entities: int = 100, seed: int = 0, modes: tuple[str,
         if mode == "dream":
             llm = _dream_llm()
             if llm is None:
-                info["dream"] = {"skipped": "no LLM configured; set OPENAI_API_KEY or ALAYA_LLM_URL to run it"}
+                info["dream"] = {"not_run": "no LLM configured; set OPENAI_API_KEY or ALAYA_LLM_URL to run it"}
                 continue
         with tempfile.TemporaryDirectory(prefix=f"alaya-facts-{mode}-") as tmp:
             vault = Path(tmp)
@@ -664,13 +672,14 @@ def format_facts_markdown(res: dict[str, Any]) -> str:
         lines.append(f"| `{r['mode']}` | {r['budget']} | {r['n']} | **{r['current_hit']:.3f}** | "
                      f"{r['stale_rate']:.3f} | {r['both_rate']:.3f} | {r['constant_hit']:.3f} | {r['avg_tokens']} |")
     d = info.get("dream")
-    if d and "skipped" in d:
-        lines += ["", f"`dream` not run: {d['skipped']}."]
+    if d and "not_run" in d:
+        lines += ["", f"`dream` not run: {d['not_run']}."]
     elif d:
         lines += ["", f"`dream` ({d['model']}, {d['batch']} notes per call): {d['llm_calls']} LLM calls, "
                       f"{d['prompt_tokens']} prompt + {d['output_tokens']} output tokens, {d['cards_written']} cards; "
                       f"supersessions applied {d['applied']} (correct {d['correct']}), precision "
-                      f"{d['precision']:.3f}, recall {d['recall']:.3f}; {d['skipped']} skipped by the batch guard"
+                      f"{d['precision']:.3f}, recall {d['recall']:.3f}; {d['guard_skipped']} skipped by the batch "
+                      f"guard; {d['left_unconsolidated']} notes left unconsolidated"
                       + (f"; errors: {'; '.join(d['errors'])}" if d["errors"] else "") + "."]
     return "\n".join(lines) + "\n"
 

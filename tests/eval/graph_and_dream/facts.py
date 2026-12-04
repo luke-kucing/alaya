@@ -44,7 +44,7 @@ _TEMPLATES = {
                 "What is {s}'s current mailing address?"),
     "version": ("{s} runs on {v}.",
                 "{s} was upgraded over the weekend and runs on {v}.",
-                "Which {lib} version does {s} run today?"),
+                "Which {lib} version does {s} run at the moment?"),
     "owner": ("{s} is owned by {v}.",
               "Ownership of {s} was handed over to {v}.",
               "Who owns {s} now?"),

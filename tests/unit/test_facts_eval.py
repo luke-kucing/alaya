@@ -5,7 +5,13 @@ from datetime import date
 from pathlib import Path
 
 from tests.eval.graph_and_dream import facts
-from tests.eval.graph_and_dream.run import _run_dream, score_context, summarize_facts, supersession_scores
+from tests.eval.graph_and_dream.run import (
+    _run_dream,
+    format_facts_markdown,
+    score_context,
+    summarize_facts,
+    supersession_scores,
+)
 
 N = 200
 
@@ -134,3 +140,15 @@ def test_dream_wiring_with_stub_llm(tmp_path: Path):
     superseded = {str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*.md")
                   if "superseded_by:" in p.read_text()}
     assert {a["old"] for a in out["applied_pairs"]} == superseded
+    assert out["guard_skipped"] == out["llm_calls"]  # the out-of-batch pick each call is refused
+    assert out["left_unconsolidated"] == 0
+
+    out.update(scores)
+    del out["applied_pairs"]
+    text = format_facts_markdown({"info": {"entities": 20, "constants": 5, "notes": 55, "seed": 0, "dream": out},
+                                  "summary": []})
+    assert "not run" not in text
+    assert f"precision {scores['precision']:.3f}" in text and "LLM calls" in text
+    not_run = format_facts_markdown({"info": {"entities": 20, "constants": 5, "notes": 55, "seed": 0,
+                                              "dream": {"not_run": "no key"}}, "summary": []})
+    assert "`dream` not run: no key." in not_run
