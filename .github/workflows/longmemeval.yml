@@ -31,6 +31,13 @@ on:
         description: "Also evaluate the 30 *_abs abstention questions (abstain_rate / false_abstain_rate)"
         type: boolean
         default: true
+      answer:
+        description: "Also answer + grade with an LLM reader and judge (needs the OPENAI_API_KEY secret). gpt-4o-mini, all 500 questions: about $0.90 per variant at budgets 1000,2000,4000, plus $0.40 for the oracle row (about $11 for the 12 default variants). Check current pricing."
+        type: boolean
+        default: false
+      answer_model:
+        description: "Reader and judge model for answer mode"
+        default: "gpt-4o-mini-2024-07-18"
 
 # Least privilege: nothing here writes to the repo.
 permissions:
@@ -62,8 +69,10 @@ jobs:
           EMBEDDING_MODEL: ${{ inputs.embedding_model }}
           RERANKER_MODEL: ${{ inputs.reranker_model }}
           SPARSE_MODEL: ${{ inputs.sparse_model }}
+          ANSWER_MODEL: ${{ inputs.answer_model }}
         run: |
           [[ "$EMBEDDING_MODEL" =~ ^[a-z0-9.-]+$ ]] || { echo "bad embedding_model"; exit 1; }
+          [[ "$ANSWER_MODEL" =~ ^[A-Za-z0-9._:-]+$ ]] || { echo "bad answer_model"; exit 1; }
           [[ "$RERANKER_MODEL" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "bad reranker_model"; exit 1; }
           [[ -z "$SPARSE_MODEL" || "$SPARSE_MODEL" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "bad sparse_model"; exit 1; }
           [[ "$SHARDS" =~ ^([1-9]|1[0-9]|20)$ ]] || { echo "shards must be 1-20"; exit 1; }
@@ -134,13 +143,22 @@ jobs:
           ALAYA_RERANKER_MODEL: ${{ inputs.reranker_model }}
           ALAYA_SPARSE_MODEL: ${{ inputs.sparse_model }}
           INCLUDE_ABSTENTION: ${{ inputs.include_abstention }}
+          ANSWER: ${{ inputs.answer }}
+          ANSWER_MODEL: ${{ inputs.answer_model }}
+          OPENAI_API_KEY: ${{ inputs.answer && secrets.OPENAI_API_KEY || '' }}
         run: |
           ABS_FLAG="--include-abstention"
           if [ "$INCLUDE_ABSTENTION" = "false" ]; then
             ABS_FLAG="--no-include-abstention"
           fi
+          ANSWER_FLAGS=()
+          if [ "$ANSWER" = "true" ]; then
+            [[ -n "$OPENAI_API_KEY" ]] || { echo "answer mode needs the OPENAI_API_KEY secret"; exit 1; }
+            ANSWER_FLAGS=(--answer --answer-model "$ANSWER_MODEL")  # validated in plan
+          fi
           uv run --no-sync python -m tests.eval.longmemeval.run --shard "$SHARD" \
-            --variants "$VARIANTS" --budgets "$BUDGETS" $ABS_FLAG ${PER_TYPE:+--per-type "$PER_TYPE"} > shard.out
+            --variants "$VARIANTS" --budgets "$BUDGETS" $ABS_FLAG ${PER_TYPE:+--per-type "$PER_TYPE"} \
+            "${ANSWER_FLAGS[@]}" > shard.out
           tail -3 shard.out
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

@@ -4,7 +4,7 @@
 
 LoCoMo was added **after** defaults (`embeddinggemma-300m`, `default_hybrid_weight=0.7`, `max_chunks_per_note=3`, `rank_penalty=3`, `trim-0.25`) were tuned on LongMemEval, making it our **untouched holdout set**. As expected on a holdout set with shorter sessions (~800 tokens/session vs ~2,100 in LongMemEval), gains remain positive but are smaller than on LongMemEval.
 
-For each conversation, its sessions are indexed once into a local vault and every question is scored with `memory_recall(question, budget_tokens=N)` — **100% local ONNX, zero LLM calls, $0 per query**:
+For each conversation, its sessions are indexed once into a local vault and every question is scored with `memory_recall(question, budget_tokens=N)` — **100% local ONNX, zero LLM calls, $0 per query**. The end-to-end J-score (`--answer`, with an LLM reader and judge) is covered in [accuracy.md](accuracy.md). The retrieval metrics are:
 
 - `session_recall_all`: every gold session referenced by `evidence` was returned.
 - `evidence_hit_any`: at least one gold `dia_id` utterance appears inside the recalled chunk text (matched on the first 80 whitespace-normalized characters).

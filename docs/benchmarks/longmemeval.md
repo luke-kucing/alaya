@@ -15,7 +15,8 @@ load each haystack into a fresh vault, index it, call
 
 This is a **retrieval** benchmark. It measures whether the evidence reaches the
 model, not whether the model then answers correctly. Don't compare these numbers
-with QA accuracy figures published for LongMemEval.
+with QA accuracy figures published for LongMemEval. End-to-end QA accuracy
+(`--answer`) is covered in [accuracy.md](accuracy.md).
 
 ## Headline (all 470 answerable questions, zero LLM calls)
 

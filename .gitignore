@@ -19,6 +19,7 @@ build/
 tests/eval/longmemeval/data/
 tests/eval/locomo/data/
 tests/eval/results/*.log
+tests/eval/results/cache/
 .pytest_cache/
 htmlcov/
 .coverage
