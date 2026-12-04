@@ -201,8 +201,10 @@ def search_notes(
             include_types=include_types, exclude_types=exclude_types,
         )
         if graph_expand and results:
+            from alaya.backend.protocol import LinkResolution
             from alaya.index.graph_rag import expand_with_graph
-            results = expand_with_graph(results, vault, cache=cache)[:limit]
+            link_res = backend.config.link_resolution if backend else LinkResolution.TITLE
+            results = expand_with_graph(results, vault, link_resolution=link_res, cache=cache)[:limit]
         if not results:
             return "No notes matching that query."
         rows = [
