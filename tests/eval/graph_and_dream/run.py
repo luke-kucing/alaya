@@ -1,28 +1,46 @@
-"""Benchmark Phase 3 (bi-temporal graph PPR) & Phase 4 (sleep-time consolidation).
+"""Benchmark Phase 3 (bi-temporal graph PPR), Phase 4 consolidation mechanics, and outdated facts.
 
-Zero API keys required — exercises the real local ONNX embedder, LanceDB store,
-SQLite bi-temporal graph store, ``memory_recall``, ``memory_consolidation_queue``,
-and ``memory_commit_consolidation`` on controlled multi-hop, spoiler-gated,
-implicit-preference, and knowledge-update vaults.
+- Graph PPR and the consolidation smoke test exercise the real local ONNX embedder, LanceDB
+  store, SQLite graph store, ``memory_recall`` and ``memory_commit_consolidation`` on small
+  handwritten vaults. The consolidation part hand-feeds gold supersessions, so it checks the
+  commit mechanics, not whether alaya finds outdated facts.
+- The outdated-facts suite (#333) generates a seeded fact-update vault (``facts.py``) and
+  ingests it three ways: ``explicit`` (v2 written with ``memory_checkpoint(supersedes=[v1])``),
+  ``dream`` (raw notes, then ``memory_dream`` with a real LLM; skipped without a key) and
+  ``raw`` (no supersession). Gold never reaches ingest except the explicit mode's
+  ``supersedes`` target, which an agent knowingly updating a fact would name itself.
 
-    uv run python -m tests.eval.graph_and_dream.run
+    uv run python -m tests.eval.graph_and_dream.run --facts 100 --fact-modes explicit,dream,raw
+
+The dream mode uses ``ALAYA_LLM_URL`` / ``ALAYA_LLM_MODEL`` / ``ALAYA_LLM_API_KEY``; with only
+``OPENAI_API_KEY`` set it defaults to ``gpt-4o-mini`` at ``https://api.openai.com/v1``.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
+import subprocess
 import tempfile
 import time
+from collections import defaultdict
+from datetime import date
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from alaya.index.embedder import clear_query_cache
 from alaya.index.reindex import reindex_all
 from alaya.index.store import get_store, reset_store
 from alaya.tokens import count_tokens
-from alaya.tools.consolidate import memory_commit_consolidation, memory_consolidation_queue
-from alaya.tools.memory import memory_recall
+from alaya.tools import memory
+from alaya.tools.consolidate import memory_commit_consolidation, memory_consolidation_queue, memory_dream
+from alaya.tools.memory import memory_checkpoint, memory_recall
+from tests.eval.graph_and_dream import facts as fact_gen
+
+RESULTS = Path(__file__).parent.parent / "results"
+FACT_MODES = ("explicit", "dream", "raw")
 
 
 def _write_notes(vault: Path, notes: dict[str, str]) -> None:
@@ -482,6 +500,181 @@ def run_dream_consolidation_eval(budget_tokens: int = 1000) -> dict[str, Any]:
     return summary
 
 
+# --- Outdated facts (#333) ----------------------------------------------------
+
+def score_context(text: str, current: str, stale: str | None) -> dict[str, bool]:
+    """``current_hit``: v2 is in *text*; ``stale``: v1 is in it and v2 is absent or comes later; ``both``."""
+    t = text.lower()
+    i = t.find(current.lower())
+    j = t.find(stale.lower()) if stale else -1
+    return {"current_hit": i >= 0, "stale": j >= 0 and (i < 0 or j < i), "both": i >= 0 and j >= 0}
+
+
+def summarize_facts(rows: list[dict]) -> list[dict]:
+    """Rates per (mode, budget): stale and both over changing entities only, ``constant_hit`` over constants."""
+    groups: dict[tuple, list[dict]] = defaultdict(list)
+    for r in rows:
+        groups[(r["mode"], r["budget"])].append(r)
+
+    def rate(rs: list[dict], key: str) -> float:
+        return round(sum(r[key] for r in rs) / len(rs), 3) if rs else 0.0
+
+    out = []
+    for (mode, budget), rs in groups.items():
+        chg = [r for r in rs if r["changes"]]
+        const = [r for r in rs if not r["changes"]]
+        out.append({"mode": mode, "budget": budget, "n": len(chg), "current_hit": rate(chg, "current_hit"),
+                    "stale_rate": rate(chg, "stale"), "both_rate": rate(chg, "both"),
+                    "constant_hit": rate(const, "current_hit"),
+                    "avg_tokens": round(sum(r["tokens"] for r in rs) / len(rs))})
+    return out
+
+
+def supersession_scores(applied: list[dict], gold_old: set[str]) -> dict[str, Any]:
+    """Precision and recall of applied supersessions, judged by the ``old`` note against the gold v1 notes.
+
+    Stems are compared so a ``[[wikilink]]`` and a path to the same note match (generated stems are unique).
+    """
+    def stem(ref: str) -> str:
+        return Path(str(ref).strip().strip("[]").split("|")[0]).stem
+
+    gold = {stem(p) for p in gold_old}
+    olds = [stem(a.get("old", "")) for a in applied]
+    correct = sum(o in gold for o in olds)
+    return {"applied": len(olds), "correct": correct,
+            "precision": round(correct / len(olds), 3) if olds else 0.0,
+            "recall": round(len(set(olds) & gold) / len(gold), 3) if gold else 0.0}
+
+
+class _CountingLLM:
+    """Pass-through LLM counting calls and tokens (alaya tokenizer); ``complete()`` drops the API's usage."""
+
+    def __init__(self, inner):
+        self.inner, self.model, self.max_context_tokens = inner, inner.model, inner.max_context_tokens
+        self.calls = self.prompt_tokens = self.output_tokens = 0
+
+    def complete(self, prompt: str, *, system: str | None = None, **kw) -> str:
+        self.calls += 1
+        self.prompt_tokens += count_tokens((system or "") + prompt)
+        out = self.inner.complete(prompt, system=system, **kw)
+        self.output_tokens += count_tokens(out)
+        return out
+
+
+def _dream_llm():
+    """The configured LLM; with only ``OPENAI_API_KEY`` set, gpt-4o-mini on the OpenAI API. None if neither."""
+    from alaya.index.llm import get_llm_backend
+
+    if not os.environ.get("ALAYA_LLM_URL") and os.environ.get("OPENAI_API_KEY"):
+        os.environ["ALAYA_LLM_URL"] = "https://api.openai.com/v1"
+        os.environ.setdefault("ALAYA_LLM_MODEL", "gpt-4o-mini")
+        os.environ.setdefault("ALAYA_LLM_API_KEY", os.environ["OPENAI_API_KEY"])
+    return get_llm_backend()
+
+
+def _run_dream(vault: Path, llm, batch: int, max_calls: int) -> dict[str, Any]:
+    """Call ``memory_dream`` until the queue is empty; it sees raw notes only, never gold."""
+    counter = _CountingLLM(llm)
+    applied: list[dict] = []
+    skipped: list[Any] = []
+    errors: list[str] = []
+    cards = 0
+    for _ in range(max_calls):
+        try:
+            out = json.loads(memory_dream(vault, max_notes=batch, llm=counter))
+        except Exception as e:  # noqa: BLE001 — a failed batch is never stamped, so it would be picked again
+            errors.append(f"{type(e).__name__}: {e}"[:200])
+            break
+        if out.get("status") != "completed":
+            break
+        applied += out.get("supersessions_applied") or []
+        skipped += out.get("supersessions_skipped") or []
+        cards += len(out.get("facts_written") or []) + len(out.get("preferences_written") or [])
+    return {"model": llm.model, "batch": batch, "llm_calls": counter.calls,
+            "prompt_tokens": counter.prompt_tokens, "output_tokens": counter.output_tokens,
+            "cards_written": cards, "skipped": len(skipped), "errors": errors, "applied_pairs": applied}
+
+
+def _recall_by_budget(query: str, vault: Path, budgets: list[int]) -> dict[int, str]:
+    """``memory_recall`` output per budget; budgets only change packing, so search once."""
+    real, memo = memory.get_memory_context, {}
+
+    def once(*a, **kw):
+        if "hits" not in memo:
+            memo["hits"] = real(*a, **kw)
+        return memo["hits"]
+
+    clear_query_cache()
+    with patch.object(memory, "get_memory_context", once):
+        return {b: memory_recall(query, vault, budget_tokens=b) for b in budgets}
+
+
+def run_fact_update_eval(n_entities: int = 100, seed: int = 0, modes: tuple[str, ...] = FACT_MODES,
+                         budgets: tuple[int, ...] = (500, 1000, 2000), dream_batch: int = 25) -> dict[str, Any]:
+    """Ingest the generated fact-update vault per mode, then score ``memory_recall`` for every entity."""
+    fs = fact_gen.generate(n_entities, seed)
+    entities = fs["entities"]
+    changing = [e for e in entities if e["changes"]]
+    rows: list[dict] = []
+    info: dict[str, Any] = {"entities": len(changing), "constants": len(entities) - len(changing),
+                            "notes": len(fs["notes"]), "seed": seed, "budgets": list(budgets)}
+    for mode in modes:
+        llm = None
+        if mode == "dream":
+            llm = _dream_llm()
+            if llm is None:
+                info["dream"] = {"skipped": "no LLM configured; set OPENAI_API_KEY or ALAYA_LLM_URL to run it"}
+                continue
+        with tempfile.TemporaryDirectory(prefix=f"alaya-facts-{mode}-") as tmp:
+            vault = Path(tmp)
+            t0 = time.monotonic()
+            if mode == "explicit":
+                fact_gen.write(vault, fs["notes"], skip={e["v2_path"] for e in changing})
+                for e in changing:  # an agent that knows it is updating names the note it replaces
+                    memory_checkpoint(e["id"], "fact-eval", e["v2_sentence"], vault, supersedes=[e["v1_path"]])
+            else:
+                fact_gen.write(vault, fs["notes"])
+            if mode == "dream":
+                stats = _run_dream(vault, llm, dream_batch, max_calls=len(fs["notes"]) // dream_batch + 5)
+                stats.update(supersession_scores(stats.pop("applied_pairs"), {e["v1_path"] for e in changing}))
+                info["dream"] = stats
+            store = get_store(vault)
+            reindex_all(vault, store)
+            store.ensure_fts_index()
+            info[f"{mode}_ingest_seconds"] = round(time.monotonic() - t0, 1)
+            for e in entities:
+                for b, out in _recall_by_budget(e["query"], vault, list(budgets)).items():
+                    rows.append({"mode": mode, "budget": b, "id": e["id"], "kind": e["kind"],
+                                 "changes": e["changes"], **score_context(out, e["v2"], e["v1"]),
+                                 "tokens": count_tokens(out)})
+            reset_store()
+    return {"info": info, "summary": summarize_facts(rows), "rows": rows}
+
+
+def format_facts_markdown(res: dict[str, Any]) -> str:
+    info = res["info"]
+    lines = [
+        f"## Outdated facts (#333) — {info['entities']} changing + {info['constants']} constant entities, "
+        f"{info['notes']} notes, seed {info['seed']}",
+        "",
+        "| Mode | Budget | n | `current_hit` | `stale_rate` | `both_rate` | `constant_hit` | Avg tokens |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for r in res["summary"]:
+        lines.append(f"| `{r['mode']}` | {r['budget']} | {r['n']} | **{r['current_hit']:.3f}** | "
+                     f"{r['stale_rate']:.3f} | {r['both_rate']:.3f} | {r['constant_hit']:.3f} | {r['avg_tokens']} |")
+    d = info.get("dream")
+    if d and "skipped" in d:
+        lines += ["", f"`dream` not run: {d['skipped']}."]
+    elif d:
+        lines += ["", f"`dream` ({d['model']}, {d['batch']} notes per call): {d['llm_calls']} LLM calls, "
+                      f"{d['prompt_tokens']} prompt + {d['output_tokens']} output tokens, {d['cards_written']} cards; "
+                      f"supersessions applied {d['applied']} (correct {d['correct']}), precision "
+                      f"{d['precision']:.3f}, recall {d['recall']:.3f}; {d['skipped']} skipped by the batch guard"
+                      + (f"; errors: {'; '.join(d['errors'])}" if d["errors"] else "") + "."]
+    return "\n".join(lines) + "\n"
+
+
 def format_markdown(graph_res: dict[str, Any], dream_res: dict[str, Any]) -> str:
     lines = [
         "# Phase 3 (Bi-Temporal Graph PPR) & Phase 4 (Dreaming) Eval",
@@ -499,7 +692,10 @@ def format_markdown(graph_res: dict[str, Any], dream_res: dict[str, Any]) -> str
         )
     lines += [
         "",
-        "## Phase 4 — Sleep-Time Consolidation / Dreaming (`budget_tokens=1000`)",
+        "## Phase 4 — Consolidation commit mechanics (`budget_tokens=1000`)",
+        "",
+        "Smoke test, not a metric: gold supersessions are hand-fed to `memory_commit_consolidation`, so this",
+        "checks the commit mechanics, not whether alaya finds outdated facts (see the outdated-facts section).",
         "",
         "| Stage | `evidence_hit` | `stale_leak_rate` | Avg Tokens | Median ms |",
         "|---|---|---|---|---|",
@@ -514,16 +710,38 @@ def format_markdown(graph_res: dict[str, Any], dream_res: dict[str, Any]) -> str
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run Phase 3 graph PPR and Phase 4 dreaming evals.")
+    parser = argparse.ArgumentParser(description="Run graph PPR, consolidation smoke test and outdated-facts evals.")
     parser.add_argument("--json", action="store_true", help="Print JSON instead of Markdown")
+    parser.add_argument("--facts", type=int, default=100, help="changing entities in the outdated-facts suite (0 = skip)")
+    parser.add_argument("--fact-modes", default=",".join(FACT_MODES))
+    parser.add_argument("--budgets", default="500,1000,2000", help="outdated-facts token budgets")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--dream-batch", type=int, default=25, help="notes per memory_dream call (tool default 25)")
     args = parser.parse_args(argv)
+    modes = tuple(args.fact_modes.split(","))
+    if bad := set(modes) - set(FACT_MODES):
+        parser.error(f"unknown fact mode {', '.join(sorted(bad))}; choose from {', '.join(FACT_MODES)}")
 
     graph_res = run_graph_ppr_eval()
     dream_res = run_dream_consolidation_eval()
+    facts_res = None
+    if args.facts:
+        facts_res = run_fact_update_eval(args.facts, args.seed, modes,
+                                         tuple(int(b) for b in args.budgets.split(",")), args.dream_batch)
     if args.json:
-        print(json.dumps({"graph_ppr": graph_res, "dream_consolidation": dream_res}, indent=2))
+        print(json.dumps({"graph_ppr": graph_res, "dream_consolidation": dream_res,
+                          "outdated_facts": facts_res and {k: facts_res[k] for k in ("info", "summary")}}, indent=2))
     else:
         print(format_markdown(graph_res, dream_res))
+        if facts_res:
+            print(format_facts_markdown(facts_res))
+    if facts_res:
+        sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True,
+                             check=False).stdout.strip() or "nogit"
+        stem = RESULTS / f"facts-{date.today().isoformat()}-{sha}-{args.facts}"
+        RESULTS.mkdir(parents=True, exist_ok=True)
+        Path(f"{stem}.json").write_text(json.dumps(facts_res, indent=1, default=str))
+        Path(f"{stem}.md").write_text(format_facts_markdown(facts_res))
     return 0
 
 
