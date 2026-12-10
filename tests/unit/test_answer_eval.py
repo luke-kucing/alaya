@@ -190,3 +190,33 @@ def test_answer_flag_without_key_exits_before_work(monkeypatch, capsys) -> None:
     assert lme.main(["--answer"]) == 2
     assert locomo.main(["--answer"]) == 2
     assert "OPENAI_API_KEY" in capsys.readouterr().err
+
+
+def test_separate_judge_gets_only_judge_prompts(tmp_path) -> None:
+    reader, judge = StubLLM(lambda p: "2021"), StubLLM(lambda p: "yes")
+    ans = A.Answerer(reader, "r", cache_dir=tmp_path, judge_llm=judge, judge_model="j")
+    assert ans.longmemeval(_entry(), "context")["correct"] is True
+    assert len(reader.prompts) == 1 and len(judge.prompts) == 1
+    assert "2021" in judge.prompts[0] and "context" not in judge.prompts[0]
+
+
+@pytest.mark.parametrize(("spec", "stdout", "code"), [
+    ("claude:m", json.dumps({"result": "Usage limit reached", "is_error": True}), 0),
+    ("claude:m", json.dumps({"result": "", "is_error": False}), 0),
+    ("claude:m", "", 1),
+    ("agy:m", json.dumps({"status": "ERROR", "response": "quota"}), 0),
+    ("agy:m", json.dumps({"status": "SUCCESS", "response": "ok", "num_turns": 3}), 0),  # used tools
+])
+def test_cli_llm_failures_raise_so_they_are_never_cached(monkeypatch, tmp_path, spec, stdout, code) -> None:
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, code, stdout, "boom"))
+    ans = A.Answerer(A.CliLLM(spec), spec, cache_dir=tmp_path, retries=0)
+    with pytest.raises(RuntimeError):
+        ans.call("p", max_tokens=10)
+    assert not list(tmp_path.glob("*.json"))
+
+
+def test_cli_llm_rejects_unknown_cli() -> None:
+    with pytest.raises(ValueError):
+        A.CliLLM("bash:rm")

@@ -18,6 +18,11 @@ Every call is cached on disk under ``tests/eval/results/cache/`` (gitignored), k
 sha256 of (model, rendered prompt, max_tokens, json_mode), so reruns never call the API
 again. Answers, verdicts and token counts are stored in the result JSON, so shard merges
 and summaries need neither the cache nor the key. See docs/benchmarks/accuracy.md.
+
+``--answer-model`` also takes local CLI logins instead of the OpenAI API: ``claude:<model>``
+(``claude -p``) or ``agy:<model>``, and ``reader,judge`` to grade with a different model than
+the one answering, e.g. ``claude:claude-haiku-5-5,agy:gemini-4-neon-low``. Those numbers are
+not comparable with the published GPT-4o-mini ones.
 """
 from __future__ import annotations
 
@@ -26,6 +31,8 @@ import json
 import logging
 import os
 import re
+import subprocess
+import tempfile
 import threading
 import time
 from collections import defaultdict
@@ -167,18 +174,67 @@ def cost_usd(model: str, tokens_in: int, tokens_out: int) -> float | None:
     return round((tokens_in * price[0] + tokens_out * price[1]) / 1e6, 4)
 
 
+class CliLLM:
+    """``complete()`` through a local CLI login: ``claude:<model>`` (``claude -p``) or ``agy:<model>``.
+
+    Neither CLI takes max_tokens or temperature, so those are ignored. Every failure raises
+    (a non-zero exit, an error result, an empty reply, an agent turn that used tools), so an
+    error or usage-limit message is never cached and graded as an answer. Calls run from an
+    empty directory with no tools, at most ``EVAL_CLI_WORKERS`` (default 4) at a time.
+    """
+
+    max_context_tokens = 128_000
+    _slots = threading.BoundedSemaphore(int(os.environ.get("EVAL_CLI_WORKERS", "4")))
+    _cwd = tempfile.mkdtemp(prefix="alaya-eval-cli-")
+
+    def __init__(self, spec: str) -> None:
+        self.cli, _, self.model_id = spec.partition(":")
+        if self.cli not in ("claude", "agy") or not self.model_id:
+            raise ValueError(f"bad model spec {spec!r}: want claude:<model> or agy:<model>")
+        self.model = spec
+
+    def complete(self, prompt: str, *, system: str | None = None, json_mode: bool = False,
+                 max_tokens: int = 0, temperature: float = 0.0) -> str:
+        if self.cli == "claude":
+            cmd = ["claude", "-p", "--model", self.model_id, "--tools", "", "--strict-mcp-config",
+                   "--setting-sources", "", "--no-session-persistence", "--output-format", "json",
+                   "--system-prompt", system or "Follow the user's instructions exactly."]
+            stdin = prompt
+        else:  # agy has no system-prompt flag; plan mode so the agent cannot edit anything
+            cmd = ["agy", "--model", self.model_id, "--mode", "plan", "--disable-slash-commands",
+                   "--print-timeout", "300s", "--output-format", "json",
+                   "-p", f"{system}\n\n{prompt}" if system else prompt]
+            stdin = None
+        with self._slots:
+            proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True, cwd=self._cwd, timeout=600)
+        if proc.returncode:
+            raise RuntimeError(f"{self.cli} exited {proc.returncode}: {proc.stderr.strip()[-300:]}")
+        out = json.loads(proc.stdout)
+        if self.cli == "claude":
+            text, bad = out.get("result"), out.get("is_error")
+        else:
+            text, bad = out.get("response"), out.get("status") != "SUCCESS" or out.get("num_turns") != 1
+        if bad or not (text or "").strip():
+            raise RuntimeError(f"{self.cli} failed: {str(text)[:300]!r}")
+        return text
+
+
 class Answerer:
     """Reader + judge calls through an ``OpenAICompatibleLLM``-like client, with an on-disk cache."""
 
-    def __init__(self, llm, model: str, cache_dir: Path = CACHE, retries: int = 4) -> None:
+    def __init__(self, llm, model: str, cache_dir: Path = CACHE, retries: int = 4,
+                 judge_llm=None, judge_model: str = "") -> None:
         self.llm = llm
         self.model = model
+        self.judge_llm = judge_llm or llm
+        self.judge_model = judge_model or model
         self.cache_dir = cache_dir
         self.retries = retries
         cache_dir.mkdir(parents=True, exist_ok=True)
 
-    def call(self, prompt: str, *, max_tokens: int, json_mode: bool = False) -> str:
-        key = hashlib.sha256(json.dumps([self.model, prompt, max_tokens, json_mode]).encode()).hexdigest()
+    def call(self, prompt: str, *, max_tokens: int, json_mode: bool = False, judge: bool = False) -> str:
+        llm, model = (self.judge_llm, self.judge_model) if judge else (self.llm, self.model)
+        key = hashlib.sha256(json.dumps([model, prompt, max_tokens, json_mode]).encode()).hexdigest()
         path = self.cache_dir / f"{key}.json"
         try:
             return json.loads(path.read_text())["text"]
@@ -186,14 +242,14 @@ class Answerer:
             pass
         for attempt in range(self.retries + 1):
             try:
-                text = self.llm.complete(prompt, max_tokens=max_tokens, temperature=0, json_mode=json_mode)
+                text = llm.complete(prompt, max_tokens=max_tokens, temperature=0, json_mode=json_mode)
                 break
             except Exception:
                 if attempt == self.retries:
                     raise
                 time.sleep(2 * 2**attempt)  # the client's own retries are too short for 429 bursts
         tmp = path.with_name(f"{key}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps({"model": self.model, "text": text}))
+        tmp.write_text(json.dumps({"model": model, "text": text}))
         os.replace(tmp, path)  # content-addressed: concurrent writers write the same bytes
         return text
 
@@ -204,7 +260,7 @@ class Answerer:
         try:
             hyp = self.call(reader, max_tokens=reader_max).strip()
             judge_prompt = judge(hyp)
-            graded = self.call(judge_prompt, max_tokens=judge_max, json_mode=json_mode)
+            graded = self.call(judge_prompt, max_tokens=judge_max, json_mode=json_mode, judge=True)
         except Exception as e:  # unscored, reported as a count; never abort the run
             logger.warning("answer failed: %s", type(e).__name__)
             return {"correct": None, "error": type(e).__name__}
@@ -236,6 +292,13 @@ def make_answerer(model: str) -> Answerer | None:
     instead of leaving every question unscored after retries."""
     from alaya.index.llm import OpenAICompatibleLLM
 
+    reader, _, judge = model.partition(",")
+    if reader.startswith(("claude:", "agy:")):
+        llm = CliLLM(reader)
+        judge_llm = CliLLM(judge) if judge else llm
+        for client in {id(c): c for c in (llm, judge_llm)}.values():
+            client.complete("Reply OK.")
+        return Answerer(llm, reader, cache_dir=CACHE, judge_llm=judge_llm, judge_model=judge or reader)
     key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not key:
         return None
