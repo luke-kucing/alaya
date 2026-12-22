@@ -567,8 +567,14 @@ class _CountingLLM:
 
 
 def _dream_llm():
-    """The configured LLM; with only ``OPENAI_API_KEY`` set, gpt-4o-mini on the OpenAI API. None if neither."""
+    """``EVAL_DREAM_LLM`` (a ``claude:``/``agy:`` CLI spec), else the configured LLM; with only
+    ``OPENAI_API_KEY`` set, gpt-4o-mini on the OpenAI API. None if none of these."""
     from alaya.index.llm import get_llm_backend
+
+    if spec := os.environ.get("EVAL_DREAM_LLM"):
+        from tests.eval.answer import CliLLM
+
+        return CliLLM(spec)
 
     if not os.environ.get("ALAYA_LLM_URL") and os.environ.get("OPENAI_API_KEY"):
         os.environ["ALAYA_LLM_URL"] = "https://api.openai.com/v1"

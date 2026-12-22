@@ -5,8 +5,67 @@ LongMemEval and LoCoMo papers report something else: a reader LLM answers from t
 LLM judge grades the answer. This page covers that metric (#335). High recall alone does not show the answer
 is right.
 
-**alaya's numbers: pending first CI run.** No `OPENAI_API_KEY` was available when the harness was built, so it
-was tested with a stub LLM only.
+**First numbers: a local sample with Claude Haiku as reader and Gemini as judge** (see
+[below](#sample-run-claude-haiku-reader-gemini-judge)). They are not comparable with the published
+gpt-4o-mini rows. The GPT-4o-mini rows are still pending: no `OPENAI_API_KEY` is available.
+
+## Sample run: Claude Haiku reader, Gemini judge
+
+Run locally on 2026-12-22 at `4906fe6`, through the `claude` and `agy` CLI logins (no API key), variant
+`base` at a 2,000-token budget, temperature 0. Reader `claude-haiku-5-5` (`claude -p`), judge
+`gemini-4-neon-low` (`agy`). A different family judges, so the judge does not grade its own answers.
+
+**Not comparable with the published tables below.** The reader and the judge differ from every published
+row, and these are samples, not the full sets. Use them to compare alaya with its own `oracle` and
+`full-context` ceilings under the same reader and judge.
+
+LongMemEval-S, 140 questions (20 per type, seed 0; the overall row weights types equally, unlike the full
+500-question set). 0 unscored. [Raw results](../../tests/eval/results/2026-12-22-4906fe6.md).
+
+| Type | n | alaya `base` 2k | `oracle` (gold sessions) |
+|---|---|---|---|
+| single-session-user | 21 | 0.857 | 1.000 |
+| single-session-assistant | 20 | 0.900 | 1.000 |
+| single-session-preference | 20 | 0.900 | 1.000 |
+| multi-session | 30 | 0.700 | 0.867 |
+| knowledge-update | 24 | 0.792 | 1.000 |
+| temporal-reasoning | 25 | 0.720 | 1.000 |
+| abstention (`*_abs`) | 20 | 0.950 | 0.950 |
+| **all** | 140 | **0.800** | **0.971** |
+
+The type rows include that type's abstention questions; the abstention row counts them again across types.
+Retrieval on the same sample: recall_all@10 is 1.000, and at the 2k budget a gold session was in the context
+for every answerable question, but the evidence chunk itself for only 82.5%. Most of the gap to the oracle is
+evidence cut by the budget, not missed by search.
+
+LoCoMo, conversations 0, 4 and 8 (`--shard 0/4`), 486 questions in categories 1-4. 0 unscored.
+[Raw results](../../tests/eval/results/2026-12-22-4906fe6-locomo-embeddinggemma-300m-shard0of4.md).
+
+| Category | n | alaya `base` 2k | `full-context` (~20k) | `oracle` (gold sessions) |
+|---|---|---|---|---|
+| single-hop (4) | 250 | 0.868 | 0.896 | 0.932 |
+| multi-hop (1) | 100 | 0.590 | 0.800 | 0.770 |
+| open-domain (3) | 40 | 0.625 | 0.700 | 0.632 (n=38) |
+| temporal (2) | 96 | 0.750 | 0.823 | 0.885 |
+| **all** | 486 | **0.767** | **0.846** | **0.866** (n=484) |
+
+alaya's 2k context is about a tenth of the full conversation and scores 0.767 against 0.846. Multi-hop is
+the weak spot: the evidence for all hops was in the context for only 44% of those questions.
+
+Cost: the LongMemEval sample took 74 minutes and the LoCoMo shard 45 minutes on a laptop, with 4 parallel
+CLI calls. Both ran on subscription logins, so there is no dollar figure.
+
+To reproduce:
+
+```bash
+M=claude:claude-haiku-5-5,agy:gemini-4-neon-low
+uv run python -m tests.eval.longmemeval.run --per-type 20 --variants base --budgets 2000 --answer --answer-model $M
+uv run python -m tests.eval.locomo.run --shard 0/4 --variants base --budgets 2000 --answer --answer-model $M
+```
+
+`--answer-model` takes `claude:<model>` or `agy:<model>` for a CLI login, and `reader,judge` to split the
+roles. `EVAL_CLI_WORKERS` sets the number of parallel CLI calls (default 4). A failed CLI call raises, so it
+is reported as unscored and never cached.
 
 ## Method
 
