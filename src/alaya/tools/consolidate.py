@@ -65,6 +65,8 @@ Rules:
 - Only extract high-signal, factual claims or explicit user preferences grounded verbatim in the notes.
 - Every fact/preference MUST cite its source note path(s) in "sources".
 - Only emit a supersession when a newer note directly contradicts or updates an older note.
+- Emit one for every older note whose stated value a newer note replaces (a new address, favourite, owner,
+  vendor or version), for preferences as well as facts, and also when you write a card for the new value.
 - A supersession's "old" must be a path shown in this prompt: a batch note or a listed earlier note.
 - Return valid JSON only."""
 # Supersession candidates offered per batch note (#345): small k and short excerpts bound the prompt.
