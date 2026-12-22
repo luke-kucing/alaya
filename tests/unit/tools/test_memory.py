@@ -751,5 +751,13 @@ class TestMultiHopGate:
         with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
              patch("alaya.tools.search._run_corrective_search", return_value=list(self.HITS)), \
              patch("alaya.index.graph_rag.expand_with_bitemporal_graph", side_effect=lambda r, *a, **k: r) as ppr:
-            get_memory_context(query, vault, k=None, graph_expand=graph_expand)
+            memory_recall(query, vault, graph_expand=graph_expand)
         return ppr.called
+
+    def test_get_memory_context_stays_graph_off(self, vault: Path) -> None:
+        # dream candidates pass a note body as the query; prose must not switch the graph on
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.tools.search._run_corrective_search", return_value=list(self.HITS)), \
+             patch("alaya.index.graph_rag.expand_with_bitemporal_graph", side_effect=lambda r, *a, **k: r) as ppr:
+            get_memory_context("Which cluster runs the service that incident INC-1 hit?", vault, k=None)
+        assert not ppr.called

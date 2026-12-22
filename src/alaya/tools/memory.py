@@ -188,15 +188,14 @@ def get_memory_context(
     max_chapter: int | None = None,
     max_chunks_per_note: int = 1,
     rerank: bool = False,
-    graph_expand: bool | None = None,
+    graph_expand: bool = False,
     relevance_margin: float | None = None,
     min_score: float | None = None,
 ) -> list[dict] | None:
     """Top-*k* chunks for *query* as dicts (path, title, score, text, superseded_by?).
 
     The one retrieval path behind ``memory_recall`` and any non-tool surface (#146):
-    routed + corrective search, bi-temporal PPR graph expansion (*graph_expand*; ``None``
-    runs it only for multi-hop queries like "the system directed by X"), memory
+    routed + corrective search, optional bi-temporal PPR graph expansion, memory
     weighting, optional absolute *min_score* floor (reranks; returns ``[]`` when
     nothing passes), optional adaptive *relevance_margin* trimming, a newest-first
     tiebreak for "current" questions between close hits about the query's named entity
@@ -250,8 +249,6 @@ def get_memory_context(
         results = _apply_min_score(results, min_score)
     if relevance_margin is not None and results:
         results = _apply_relevance_margin(results, relevance_margin)
-    if graph_expand is None:
-        graph_expand = bool(_ASKS_VIA.search(query))
     if graph_expand and results:
         from alaya.index.graph_rag import expand_with_bitemporal_graph
 
@@ -331,6 +328,8 @@ def memory_recall(
     if relevance_margin is not None and relevance_margin <= 0:
         raise ValueError("relevance_margin must be positive")
     _check_min_score(min_score)
+    if graph_expand is None:
+        graph_expand = bool(_ASKS_VIA.search(query))
 
     results = get_memory_context(
         query, vault, k=None, scope=scope, include_types=include_types, since=since,
@@ -910,12 +909,10 @@ async def _memory_context_http(request, vault: Path):
         if max_chapter < 0:
             return JSONResponse({"error": "max_chapter must be a non-negative integer"}, status_code=400)
 
-    # graph_expand=False: this pre-flight route keeps its direct top-k; the multi-hop gate is recall's (#364).
     if max_chapter is not None:
-        results = await run_in_threadpool(get_memory_context, query, vault, k, max_chapter=max_chapter,
-                                          graph_expand=False)
+        results = await run_in_threadpool(get_memory_context, query, vault, k, max_chapter=max_chapter)
     else:
-        results = await run_in_threadpool(get_memory_context, query, vault, k, graph_expand=False)
+        results = await run_in_threadpool(get_memory_context, query, vault, k)
     if results is None:
         return JSONResponse({"error": "no vector index; call vault_health"}, status_code=503)
     rows = []
