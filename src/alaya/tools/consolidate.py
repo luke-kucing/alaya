@@ -65,16 +65,19 @@ Rules:
 - Only extract high-signal, factual claims or explicit user preferences grounded verbatim in the notes.
 - Every fact/preference MUST cite its source note path(s) in "sources".
 - Only emit a supersession when a newer note directly contradicts or updates an older note.
-- Emit one for every older note whose stated value a newer note replaces (a new address, favourite, owner,
-  vendor or version), for preferences as well as facts, and also when you write a card for the new value.
+- Emit one for every older note whose stated value a newer note replaces, for preferences as well as facts,
+  and also when you write a card for the new value.
 - A supersession's "old" must be a path shown in this prompt: a batch note or a listed earlier note.
 - Return valid JSON only."""
 # Supersession candidates offered per batch note (#345): small k and short excerpts bound the prompt.
 # 6 is the top two hits per sentence of a three-sentence note (#367 eval: 95% of old notes offered, 87% at 3).
+# shortcut: one search per sentence in the first 1000 chars, and past 6 sentences later ones offer nothing;
+# rank sentences by hit score if long notes miss supersessions.
 DREAM_CANDIDATES_PER_NOTE = 6
 _CANDIDATE_CHARS = 200
 _CANDIDATE_QUERY_CHARS = 1000
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_HEADING_RE = re.compile(r"\s*#{1,6}(\s|$)")
 
 
 def _parse_fm(content: str) -> tuple[dict[str, Any], str]:
@@ -381,7 +384,7 @@ def _supersession_candidates(
             # #270: outside content must not choose which user notes the dream may supersede.
             continue
         note_day = _note_day(note_file)
-        text = "\n".join(ln for ln in note["body"][:_CANDIDATE_QUERY_CHARS].splitlines() if not ln.lstrip().startswith("#"))
+        text = "\n".join(ln for ln in note["body"][:_CANDIDATE_QUERY_CHARS].splitlines() if not _HEADING_RE.match(ln))
         queries = [q for q in _SENTENCE_SPLIT_RE.split(text) if q.strip()]
         try:
             ranked = [get_memory_context(q, vault, k=None, scope=scope) or [] for q in queries]

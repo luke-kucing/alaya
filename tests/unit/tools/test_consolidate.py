@@ -188,12 +188,12 @@ class TestConsolidationWorkflow:
         done = "consolidated_at: 2099-01-01T00:00:00+00:00\n"
         boiler = "Standup ran long again today."
         _write(v, "daily/2026-11-28.md", f"---\ntitle: Nov 28\ndate: 2026-11-28\n---\n# Nov 28\n\n"
-                                         f"{boiler} Moved to Austin. {boiler}\n")
+                                         f"{boiler}\n#home Moved to Austin. {boiler}\n")
         _write(v, "notes/old-city.md", f"---\ntitle: Old City\ndate: 2026-01-05\n{done}---\nLives in Seattle.\n")
         for i in range(5):
             _write(v, f"notes/standup-{i}.md", f"---\ntitle: S{i}\ndate: 2026-02-0{i + 1}\n{done}---\n{boiler}\n")
         standups = [{"path": f"notes/standup-{i}.md", "title": "S", "score": 1.0, "text": boiler} for i in range(5)]
-        by_query = {"Moved to Austin.": [{"path": "daily/2026-11-28.md", "title": "Nov 28", "score": 1.0, "text": ""},
+        by_query = {"#home Moved to Austin.": [{"path": "daily/2026-11-28.md", "title": "Nov 28", "score": 1.0, "text": ""},
                                          {"path": "notes/old-city.md", "title": "Old City", "score": 0.5,
                                           "text": "Lives in Seattle."}]}
         queries: list[str] = []
@@ -207,7 +207,7 @@ class TestConsolidationWorkflow:
             note = {"path": "daily/2026-11-28.md", "body": (v / "daily/2026-11-28.md").read_text().split("---\n", 2)[2]}
             got = [c["path"] for c in _supersession_candidates(v, [note], k=2)]
 
-        assert queries == [boiler, "Moved to Austin.", boiler]  # one query per sentence, heading skipped
+        assert queries == [boiler, "#home Moved to Austin.", boiler]  # per sentence; heading skipped, #tag kept
         assert got == ["notes/old-city.md", "notes/standup-0.md"]  # top hit of each sentence, batch note skipped
 
     def test_ingested_note_gets_no_candidates(self, tmp_path: Path) -> None:
