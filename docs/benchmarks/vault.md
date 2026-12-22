@@ -43,6 +43,8 @@ The two graph features sit on different tools, so each is compared with its own 
   the 1-hop `expand_with_graph`, called exactly as the MCP tool calls it, with a warm `VaultMetadataCache`.
 - `recall` / `recall+ppr`: `memory_recall` without and with `graph_expand`. This is the
   bi-temporal Personalized PageRank in `graph_store`.
+- `recall+auto`: `memory_recall` with `graph_expand` unset, so PPR runs only for queries that reach
+  the answer through an unnamed note ("the service that incident X hit"). This is the default (#364).
 
 Metrics:
 

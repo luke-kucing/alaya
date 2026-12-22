@@ -115,6 +115,10 @@ _ASKS_CURRENT = re.compile(r"\b(now|current|currently|these days|nowadays|at the
                            re.IGNORECASE)
 # A same-entity hit below this fraction of the entity's top score is not a tie and keeps its place.
 RECENCY_SCORE_RATIO = 0.6
+# A query that reaches its answer through an unnamed thing ("the service that incident X hit",
+# "the system directed by Priya") is multi-hop: graph_expand=None turns PPR expansion on for it (#364).
+_ASKS_VIA = re.compile(r"\bthe (?:\w+ ){0,2}?\w+ (?:that|which|who|whose|where)\b"
+                       r"|\bthe (?:\w+ ){0,2}?\w+(?:ed|en|un) (?:by|in|at|for|on|to)\b", re.IGNORECASE)
 
 
 def _note_day(path: Path) -> str:
@@ -184,14 +188,15 @@ def get_memory_context(
     max_chapter: int | None = None,
     max_chunks_per_note: int = 1,
     rerank: bool = False,
-    graph_expand: bool = False,
+    graph_expand: bool | None = None,
     relevance_margin: float | None = None,
     min_score: float | None = None,
 ) -> list[dict] | None:
     """Top-*k* chunks for *query* as dicts (path, title, score, text, superseded_by?).
 
     The one retrieval path behind ``memory_recall`` and any non-tool surface (#146):
-    routed + corrective search, optional bi-temporal PPR graph expansion, memory
+    routed + corrective search, bi-temporal PPR graph expansion (*graph_expand*; ``None``
+    runs it only for multi-hop queries like "the system directed by X"), memory
     weighting, optional absolute *min_score* floor (reranks; returns ``[]`` when
     nothing passes), optional adaptive *relevance_margin* trimming, a newest-first
     tiebreak for "current" questions between close hits about the query's named entity
@@ -245,6 +250,8 @@ def get_memory_context(
         results = _apply_min_score(results, min_score)
     if relevance_margin is not None and results:
         results = _apply_relevance_margin(results, relevance_margin)
+    if graph_expand is None:
+        graph_expand = bool(_ASKS_VIA.search(query))
     if graph_expand and results:
         from alaya.index.graph_rag import expand_with_bitemporal_graph
 
@@ -288,7 +295,7 @@ def memory_recall(
     max_chapter: int | None = None,
     max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
     rerank: bool = False,
-    graph_expand: bool = False,
+    graph_expand: bool | None = None,
     relevance_margin: float | None = None,
     min_score: float | None = None,
     backend=None,
@@ -305,7 +312,9 @@ def memory_recall(
     cutoff with reranking, or ``0.15``–``0.25`` for fast score-ratio trimming),
     *min_score* to abstain (return nothing) when no hit's reranker relevance
     probability reaches it (off by default; see docs/benchmarks/longmemeval.md),
-    or *graph_expand=True* for HippoRAG-2 style bi-temporal PPR graph expansion.
+    or *graph_expand* for HippoRAG-2 style bi-temporal PPR graph expansion (the default,
+    ``None``, runs it only when the query reaches its answer through an unnamed linked note,
+    e.g. "the service that incident X hit"; ``True``/``False`` force it on or off).
     Agent memory past its ``ttl_days`` is dropped unless *include_expired*, and
     its score is weighted by its ``confidence``. Notes with ``superseded_by``
     set are dropped unless *include_superseded*. When *max_chapter* is provided,
@@ -901,10 +910,12 @@ async def _memory_context_http(request, vault: Path):
         if max_chapter < 0:
             return JSONResponse({"error": "max_chapter must be a non-negative integer"}, status_code=400)
 
+    # graph_expand=False: this pre-flight route keeps its direct top-k; the multi-hop gate is recall's (#364).
     if max_chapter is not None:
-        results = await run_in_threadpool(get_memory_context, query, vault, k, max_chapter=max_chapter)
+        results = await run_in_threadpool(get_memory_context, query, vault, k, max_chapter=max_chapter,
+                                          graph_expand=False)
     else:
-        results = await run_in_threadpool(get_memory_context, query, vault, k)
+        results = await run_in_threadpool(get_memory_context, query, vault, k, graph_expand=False)
     if results is None:
         return JSONResponse({"error": "no vector index; call vault_health"}, status_code=503)
     rows = []
@@ -935,7 +946,7 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         max_chapter: int | None = None,
         max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
         rerank: bool = False,
-        graph_expand: bool = False,
+        graph_expand: bool | None = None,
         relevance_margin: float | None = None,
         min_score: float | None = None,
     ) -> str:
@@ -949,8 +960,9 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         reranker logit-margin cutoff that saves ~40% tokens, or 0.15-0.25 for
         fast zero-reranker score trimming), min_score (0-1, reranks) to return
         nothing when no hit's reranker relevance probability reaches it, or
-        graph_expand=True for
-        bi-temporal PPR graph expansion. Restrict to a directory with scope, to
+        graph_expand=True/False to force bi-temporal PPR graph expansion on or off
+        (left unset, it runs only for multi-hop questions such as "the project
+        reviewed in meeting X"). Restrict to a directory with scope, to
         specific frontmatter types with include_types, or to notes modified on
         or after since (YYYY-MM-DD). Agent memory past its ttl_days is left out
         unless include_expired; low-confidence memory ranks lower. Notes
