@@ -75,7 +75,12 @@ jobs:
         run: uv export --frozen --no-dev --all-extras --no-emit-project --format requirements-txt -o requirements.lock.txt
 
       - name: Run pip-audit
-        run: uvx pip-audit==2.10.1 --progress-spinner off --disable-pip --require-hashes -r requirements.lock.txt
+        # GHSA-rr9w-vmjp-9cg9: Pillow ImageMath INT32_MIN / -1 crash. alaya never imports Pillow (fastembed
+        # pulls it in for image models), so ImageMath is unreachable. No fixed release yet: drop the ignore
+        # once pillow ships one and the lock is bumped.
+        run: >-
+          uvx pip-audit==2.10.1 --progress-spinner off --disable-pip --require-hashes -r requirements.lock.txt
+          --ignore-vuln GHSA-rr9w-vmjp-9cg9
 
   wheel:
     name: Installed wheel smoke
