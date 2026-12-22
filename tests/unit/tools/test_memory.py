@@ -681,6 +681,16 @@ class TestPreferNewer:
         )
         assert self._order(vault, hits)[:2] == ["daily/2026-02-01.md", "agents/s1/checkpoint.md"]
 
+    def test_fact_card_dated_by_valid_from_not_consolidation_time(self, vault: Path) -> None:
+        # a dream card restating the old value is written today; its fact dates from valid_from
+        hits = self._hits(
+            vault,
+            ("memory/facts/address.md", "memory_kind: fact\nvalid_from: 2025-06-26\nupdated: 2026-12-10T09:00:00+00:00",
+             "Bastian Blackwood's address is 1 Copper Lane.", 1.0),
+            ("log/new.md", "date: 2026-01-15", "Bastian Blackwood moved; post goes to 9 Linden Road.", 0.8),
+        )
+        assert self._order(vault, hits)[:2] == ["log/new.md", "memory/facts/address.md"]
+
     def test_other_hits_keep_their_slots(self, vault: Path) -> None:
         hits = self._hits(
             vault,
