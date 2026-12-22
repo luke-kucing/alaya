@@ -20,6 +20,7 @@ import json
 import logging
 import re
 from datetime import UTC, datetime
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -64,12 +65,19 @@ Rules:
 - Only extract high-signal, factual claims or explicit user preferences grounded verbatim in the notes.
 - Every fact/preference MUST cite its source note path(s) in "sources".
 - Only emit a supersession when a newer note directly contradicts or updates an older note.
+- Emit one for every older note whose stated value a newer note replaces, for preferences as well as facts,
+  and also when you write a card for the new value.
 - A supersession's "old" must be a path shown in this prompt: a batch note or a listed earlier note.
 - Return valid JSON only."""
 # Supersession candidates offered per batch note (#345): small k and short excerpts bound the prompt.
-DREAM_CANDIDATES_PER_NOTE = 3
+# 6 is the top two hits per sentence of a three-sentence note (#367 eval: 95% of old notes offered, 87% at 3).
+# shortcut: one search per sentence in the first 1000 chars, and past 6 sentences later ones offer nothing;
+# rank sentences by hit score if long notes miss supersessions.
+DREAM_CANDIDATES_PER_NOTE = 6
 _CANDIDATE_CHARS = 200
 _CANDIDATE_QUERY_CHARS = 1000
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_HEADING_RE = re.compile(r"\s*#{1,6}(\s|$)")
 
 
 def _parse_fm(content: str) -> tuple[dict[str, Any], str]:
@@ -354,9 +362,12 @@ def _supersession_candidates(
 ) -> list[dict[str, str]]:
     """Up to *k* earlier notes most like each batch note, offered to the dream as "old" targets (#345).
 
-    Retrieval is ``get_memory_context``, which already drops superseded notes; no vector
-    index means no candidates. A note dated after the batch note is not "earlier"; memory/
-    cards are exempt, since their date is when they were consolidated. Sorted by path.
+    Each sentence of the note is its own query and their hits are taken in rank order, best
+    hits of every sentence first: a whole-body query lets boilerplate drown the one sentence
+    that changed (#367). Heading lines are not queried. Retrieval is ``get_memory_context``,
+    which already drops superseded notes; no vector index means no candidates. A note dated
+    after the batch note is not "earlier"; memory/ cards are exempt, since their date is when
+    they were consolidated. Sorted by path.
     """
     from alaya.tools.memory import _note_day, get_memory_context
     from alaya.tools.search import _snippet
@@ -373,25 +384,36 @@ def _supersession_candidates(
             # #270: outside content must not choose which user notes the dream may supersede.
             continue
         note_day = _note_day(note_file)
+        text = "\n".join(ln for ln in note["body"][:_CANDIDATE_QUERY_CHARS].splitlines() if not _HEADING_RE.match(ln))
+        queries = [q for q in _SENTENCE_SPLIT_RE.split(text) if q.strip()]
         try:
-            hits = get_memory_context(note["body"][:_CANDIDATE_QUERY_CHARS], vault, k=None, scope=scope) or []
+            ranked = [get_memory_context(q, vault, k=None, scope=scope) or [] for q in queries]
         except Exception as e:  # noqa: BLE001 — a search failure must not stop the dream; it just offers fewer candidates
             logger.warning("Dream candidate search failed for %s: %s", note["path"], e)
-            hits = []
-        taken = 0
-        for hit in hits:
-            rel = hit["path"]
-            if taken >= k:
+            ranked = []
+        # Rank among eligible hits only: a sentence's top hit is often the batch note itself.
+        eligible: list[list[tuple[str, str, dict]]] = []
+        for hits in ranked:
+            kept = []
+            for hit in hits:
+                rel = hit["path"]
+                if rel in batch:
+                    continue
+                try:
+                    day = _note_day(resolve_note_path(rel, vault))
+                except ValueError:
+                    continue
+                if day and note_day and day > note_day and not rel.startswith("memory/"):
+                    continue
+                kept.append((rel, day, hit))
+            eligible.append(kept)
+        picked: set[str] = set()
+        for rel, day, hit in (c for rank in zip_longest(*eligible) for c in rank if c is not None):
+            if len(picked) >= k:
                 break
-            if rel in batch:
+            if rel in picked:
                 continue
-            try:
-                day = _note_day(resolve_note_path(rel, vault))
-            except ValueError:
-                continue
-            if day and note_day and day > note_day and not rel.startswith("memory/"):
-                continue
-            taken += 1
+            picked.add(rel)
             offered.setdefault(rel, {"path": rel, "date": day, "excerpt": _snippet(hit.get("text", ""), _CANDIDATE_CHARS)})
     return sorted(offered.values(), key=lambda c: c["path"])
 

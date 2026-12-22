@@ -58,28 +58,46 @@ Ingest plus indexing took 22.3 s for `explicit` and 17.4 s for `raw`.
 
 ### Real-LLM dream run
 
-**Branch `feat/eval-cli-llm` (`4bb4289`, after #345 and #346), 2026-12-10. 100 changing + 25 constant
-entities, seed 0, local run. The dream used Claude Haiku 5.5 through `claude -p` (`EVAL_DREAM_LLM`), not
-gpt-4o-mini.** Raw results: `tests/eval/results/facts-2026-12-10-4bb4289-100.{json,md}`.
+**After #367 (`2e368d2`), 2026-12-22. 100 changing + 25 constant entities, seed 0, local run. The dream
+used Claude Haiku 5.5 through `claude -p` (`EVAL_DREAM_LLM`), not gpt-4o-mini.** Raw results:
+`tests/eval/results/facts-2026-12-22-2e368d2-100.md`.
 
 | Mode | Budget | n | `current_hit` | `stale_rate` | `both_rate` | `constant_hit` | Avg tokens |
 |---|---|---|---|---|---|---|---|
-| `dream` | 500 | 100 | 0.940 | 0.080 | 0.420 | 1.000 | 479 |
-| `dream` | 1000 | 100 | 0.990 | 0.080 | 0.470 | 1.000 | 951 |
-| `dream` | 2000 | 100 | **1.000** | 0.080 | 0.480 | 1.000 | 1934 |
-| `raw` | 500 | 100 | 0.970 | 0.030 | 0.900 | 1.000 | 503 |
-| `raw` | 1000 | 100 | **1.000** | 0.030 | 0.990 | 1.000 | 982 |
-| `raw` | 2000 | 100 | **1.000** | 0.030 | 1.000 | 1.000 | 1968 |
+| `dream` | 500 | 100 | 0.970 | 0.010 | 0.180 | 0.960 | 460 |
+| `dream` | 1000 | 100 | **1.000** | 0.010 | 0.210 | 1.000 | 947 |
+| `dream` | 2000 | 100 | **1.000** | 0.010 | 0.210 | 1.000 | 1923 |
+| `raw` | 500 | 100 | 0.970 | 0.030 | 0.900 | 1.000 | 428 |
+| `raw` | 1000 | 100 | **1.000** | 0.030 | 0.990 | 1.000 | 946 |
+| `raw` | 2000 | 100 | **1.000** | 0.030 | 1.000 | 1.000 | 1965 |
 
-The dream took 10 LLM calls (54k prompt + 25k output tokens) and wrote 194 cards. It applied 52
-supersessions, all correct: **precision 1.000, recall 0.520**. Nothing was skipped as never offered.
+The dream took 8 LLM calls (54k prompt + 27k output tokens) and wrote 190 cards. It applied 86
+supersessions, all correct: **precision 1.000, recall 0.860**. Nothing was skipped as never offered.
 
-- **Supersession is precise but finds half the pairs.** That matches the stub-LLM ceiling of 71/100 below,
-  less the pairs the model chose not to link.
-- **The dream cuts `both_rate` from about 1.0 to about 0.48**, so recall carries half as many duplicate versions.
-- **`stale_rate` is higher after the dream (0.08) than raw (0.03).** Suspected cause, not yet fixed: a fact
-  card gets `updated:` set to the consolidation time, and the #346 tiebreak dates a note by `date` or
-  `updated`. A card restating the old value then looks newer than the note with the new value.
+| Run (one each, Haiku 5.5) | Applied (correct) | Precision | Recall | `both_rate` @2000 | `stale_rate` |
+|---|---|---|---|---|---|
+| before: `4bb4289`, 2026-12-10 (before #361) | 52 (52) | 1.000 | 0.520 | 0.480 | 0.080 |
+| per-sentence candidates: `78f7060` | 69 (69) | 1.000 | 0.690 | 0.310 | 0.040 |
+| plus a prompt rule that listed the eval's five value kinds: `cb2e6bb` (not kept) | 95 (95) | 1.000 | 0.950 | 0.050 | 0.000 |
+| plus the same rule without the list: `2e368d2` (merged) | 86 (86) | 1.000 | 0.860 | 0.210 | 0.010 |
+
+- **Half the misses were never offered.** One candidate query per batch note used the whole body, and the
+  two boilerplate sentences each note shares with ~45 others outranked the older note behind the one
+  sentence that changed. In an offline run (no LLM, so no cards), the older note was offered for 62 of 100
+  pairs, and 36 of the 48 misses in the before run were among the 38 not offered. Candidates now come
+  from one query per sentence (headings skipped), best hit of each sentence first, 6 per note: 95 of 100
+  offered offline, at about 70-80 candidate lines per call instead of about 60.
+- **The rest were offered but not linked**, mostly preference and address changes. The prompt now asks
+  for a supersession whenever a newer note replaces a stated value, for preferences as well as facts,
+  even when a card is written for the new value. Naming the kinds (address, favourite, owner, vendor,
+  version) reached 0.95, but those are the eval's own kinds, so the general rule is what ships.
+- **In the final run**, per the raw LLM outputs: 76 old notes were offered in the call that consolidated
+  their new note, and 66 of those were linked there. Another 20 were linked in a later call, where the old
+  note was offered as a candidate for a different batch note. 10 offered pairs were not linked, 7 of them
+  preferences. Offering is lower
+  than offline (76, not 95) because real cards are exempt from the date filter and take candidate slots.
+- The before run predates #361 (cards dated by `valid_from`), so part of the `stale_rate` drop is #361.
+  The last three runs share a base, main after #370.
 - Raw `stale_rate` is 0.03 here against 0.595 in the 200-entity table above. That table predates #346.
 
 ### What the numbers say
@@ -193,7 +211,7 @@ plus one wrong pick per call. The 100-entity vault uses seed 0 and 25 notes per 
 In the after row, most misses come from the query rather than k. The query is the whole batch note, and
 the note's unrelated sentences dilute it. A check run before the dream, querying each v2 note's body,
 found that v1 is missing from the 20-hit pool for 28 of 100 entities. For another 37, v1 ranks 4th to
-20th.
+20th. #367 replaced it with one query per sentence; see [Real-LLM dream run](#real-llm-dream-run).
 
 `tests/unit/test_facts_eval.py::test_dream_wiring_with_stub_llm` runs a 20-entity version with a lexical
 stand-in for the index. It gets recall 1.0 and asserts at least 0.8; main gets 0.1. For real-LLM numbers,
