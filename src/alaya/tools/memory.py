@@ -115,6 +115,10 @@ _ASKS_CURRENT = re.compile(r"\b(now|current|currently|these days|nowadays|at the
                            re.IGNORECASE)
 # A same-entity hit below this fraction of the entity's top score is not a tie and keeps its place.
 RECENCY_SCORE_RATIO = 0.6
+# A query that reaches its answer through an unnamed thing ("the service that incident X hit",
+# "the system directed by Priya") is multi-hop: graph_expand=None turns PPR expansion on for it (#364).
+_ASKS_VIA = re.compile(r"\bthe (?:\w+ ){0,2}?\w+ (?:that|which|who|whose|where)\b"
+                       r"|\bthe (?:\w+ ){0,2}?\w+(?:ed|en|un) (?:by|in|at|for|on|to)\b", re.IGNORECASE)
 
 
 def _note_day(path: Path) -> str:
@@ -288,7 +292,7 @@ def memory_recall(
     max_chapter: int | None = None,
     max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
     rerank: bool = False,
-    graph_expand: bool = False,
+    graph_expand: bool | None = None,
     relevance_margin: float | None = None,
     min_score: float | None = None,
     backend=None,
@@ -305,7 +309,9 @@ def memory_recall(
     cutoff with reranking, or ``0.15``–``0.25`` for fast score-ratio trimming),
     *min_score* to abstain (return nothing) when no hit's reranker relevance
     probability reaches it (off by default; see docs/benchmarks/longmemeval.md),
-    or *graph_expand=True* for HippoRAG-2 style bi-temporal PPR graph expansion.
+    or *graph_expand* for HippoRAG-2 style bi-temporal PPR graph expansion (the default,
+    ``None``, runs it only when the query reaches its answer through an unnamed linked note,
+    e.g. "the service that incident X hit"; ``True``/``False`` force it on or off).
     Agent memory past its ``ttl_days`` is dropped unless *include_expired*, and
     its score is weighted by its ``confidence``. Notes with ``superseded_by``
     set are dropped unless *include_superseded*. When *max_chapter* is provided,
@@ -322,6 +328,8 @@ def memory_recall(
     if relevance_margin is not None and relevance_margin <= 0:
         raise ValueError("relevance_margin must be positive")
     _check_min_score(min_score)
+    if graph_expand is None:
+        graph_expand = bool(_ASKS_VIA.search(query))
 
     results = get_memory_context(
         query, vault, k=None, scope=scope, include_types=include_types, since=since,
@@ -935,7 +943,7 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         max_chapter: int | None = None,
         max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
         rerank: bool = False,
-        graph_expand: bool = False,
+        graph_expand: bool | None = None,
         relevance_margin: float | None = None,
         min_score: float | None = None,
     ) -> str:
@@ -949,8 +957,9 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         reranker logit-margin cutoff that saves ~40% tokens, or 0.15-0.25 for
         fast zero-reranker score trimming), min_score (0-1, reranks) to return
         nothing when no hit's reranker relevance probability reaches it, or
-        graph_expand=True for
-        bi-temporal PPR graph expansion. Restrict to a directory with scope, to
+        graph_expand=True/False to force bi-temporal PPR graph expansion on or off
+        (left unset, it runs only for multi-hop questions such as "the project
+        reviewed in meeting X"). Restrict to a directory with scope, to
         specific frontmatter types with include_types, or to notes modified on
         or after since (YYYY-MM-DD). Agent memory past its ttl_days is left out
         unless include_expired; low-confidence memory ranks lower. Notes

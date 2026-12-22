@@ -1,12 +1,13 @@
 """Note-vault retrieval eval with graph expansion, zk and Obsidian link modes (#334). Opt-in: ``make eval-vault``.
 
 For each (link mode, size) a seeded vault is generated (``tests/eval/vault/generate.py``),
-indexed once, and every query is run through four variants, two graph on/off pairs:
+indexed once, and every query is run through five variants:
 
 - ``search`` / ``search+graph``: ``search_notes`` without and with ``graph_expand``
   (1-hop ``expand_with_graph``, called exactly as the MCP tool calls it);
 - ``recall`` / ``recall+ppr``: ``memory_recall`` without and with ``graph_expand``
-  (bi-temporal Personalized PageRank in ``graph_store``).
+  (bi-temporal Personalized PageRank in ``graph_store``);
+- ``recall+auto``: ``memory_recall`` with ``graph_expand`` left to the multi-hop query gate (#364).
 
 Metrics per variant and query hop type (0 = direct match, 1/2 = gold only reachable by links):
 recall@5/@10 of the ranked notes, anchor@10 (the note the query names was retrieved),
@@ -36,7 +37,7 @@ from tests.eval.vault.generate import LINK_MODES, generate
 RESULTS = Path(__file__).parent.parent / "results"
 logger = logging.getLogger("vault_eval")
 
-VARIANTS = ("search", "search+graph", "recall", "recall+ppr")
+VARIANTS = ("search", "search+graph", "recall", "recall+ppr", "recall+auto")
 _SEARCH_ROW_RE = re.compile(r"^\| \[\[.*?\]\] \| `([^`]+)` \|", re.MULTILINE)
 _RECALL_HEAD_RE = re.compile(r"^### .*?`([^`]+)`", re.MULTILINE)
 
@@ -49,7 +50,7 @@ def _run_variant(variant: str, query: str, vault: Path, budgets: list[int], cach
     from alaya.tools.search import search_notes
 
     clear_query_cache()  # every variant pays its own query embedding
-    graph = variant.endswith(("+graph", "+ppr"))
+    graph = None if variant.endswith("+auto") else variant.endswith(("+graph", "+ppr"))
     if variant.startswith("search"):
         t = time.perf_counter()
         out = search_notes(query, vault, limit=20, graph_expand=graph, cache=cache)

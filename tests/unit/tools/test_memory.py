@@ -718,3 +718,46 @@ class TestPreferNewer:
         # past-tense questions want the older note as often as the newer one
         past = "Where did Bastian Blackwood live before he moved?"
         assert self._order(vault, self._hits(vault, *specs), past)[:2] == ["log/old.md", "log/new.md"]
+
+
+class TestMultiHopGate:
+    """#364: graph_expand=None runs PPR expansion only for queries that reach the answer through a link."""
+
+    HITS = [{"path": "people/priya.md", "title": "Priya", "score": 1.0, "text": "Priya directs [[Horizon]]."}]
+
+    @pytest.mark.parametrize("query", [
+        "What storage engine backs the system directed by Priya Nair?",
+        "Which cluster runs the service that incident INC-1 hit?",
+        "What is the badge number of the person who owns the service?",
+        "What is the budget code of the project reviewed in meeting MTG-60001?",
+    ])
+    def test_multi_hop_queries_expand(self, vault: Path, query: str) -> None:
+        assert self._expanded(vault, query, None)
+
+    @pytest.mark.parametrize("query", [
+        "Which cluster does checkout-api run on?",
+        "What is the badge number of Priya Nair?",
+        "Which database handles event aggregation for Kenji Sato's team?",
+        "How many weddings did I attend this year?",
+    ])
+    def test_direct_queries_do_not(self, vault: Path, query: str) -> None:
+        assert not self._expanded(vault, query, None)
+
+    def test_explicit_flag_wins(self, vault: Path) -> None:
+        assert self._expanded(vault, "Which cluster does checkout-api run on?", True)
+        assert not self._expanded(vault, "Which cluster runs the service that incident INC-1 hit?", False)
+
+    def _expanded(self, vault: Path, query: str, graph_expand: bool | None) -> bool:
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.tools.search._run_corrective_search", return_value=list(self.HITS)), \
+             patch("alaya.index.graph_rag.expand_with_bitemporal_graph", side_effect=lambda r, *a, **k: r) as ppr:
+            memory_recall(query, vault, graph_expand=graph_expand)
+        return ppr.called
+
+    def test_get_memory_context_stays_graph_off(self, vault: Path) -> None:
+        # dream candidates pass a note body as the query; prose must not switch the graph on
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.tools.search._run_corrective_search", return_value=list(self.HITS)), \
+             patch("alaya.index.graph_rag.expand_with_bitemporal_graph", side_effect=lambda r, *a, **k: r) as ppr:
+            get_memory_context("Which cluster runs the service that incident INC-1 hit?", vault, k=None)
+        assert not ppr.called

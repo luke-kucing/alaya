@@ -235,7 +235,7 @@ def _graph_queries() -> list[dict[str, Any]]:
 
 
 def run_graph_ppr_eval(budget_tokens: int = 500) -> dict[str, Any]:
-    """Compare memory_recall with graph_expand=False vs graph_expand=True."""
+    """Compare memory_recall with graph_expand off, on, and left to the multi-hop query gate (None)."""
     results_summary: dict[str, Any] = {}
     with tempfile.TemporaryDirectory(prefix="alaya-graph-eval-") as tmp:
         vault = Path(tmp)
@@ -245,7 +245,7 @@ def run_graph_ppr_eval(budget_tokens: int = 500) -> dict[str, Any]:
         store.ensure_fts_index()
 
         queries = _graph_queries()
-        for mode, expand in [("baseline_hybrid", False), ("graph_ppr", True)]:
+        for mode, expand in [("baseline_hybrid", False), ("graph_ppr", True), ("auto", None)]:
             hits = 0
             leaks = 0
             gated_total = 0
@@ -702,7 +702,7 @@ def format_markdown(graph_res: dict[str, Any], dream_res: dict[str, Any]) -> str
         "| Mode | `evidence_hit` | `spoiler_leak_rate` | Avg Tokens | Median ms |",
         "|---|---|---|---|---|",
     ]
-    for mode in ("baseline_hybrid", "graph_ppr"):
+    for mode in ("baseline_hybrid", "graph_ppr", "auto"):
         r = graph_res[mode]
         lines.append(
             f"| `{mode}` | **{r['evidence_hit']:.3f}** | {r['spoiler_leak_rate']:.3f} | "
