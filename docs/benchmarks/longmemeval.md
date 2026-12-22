@@ -166,7 +166,7 @@ To pick your own value, run the `floor-*` variants with abstention on, for your 
 
 ## Caveats
 
-- **In-sample tuning:** `default_hybrid_weight=0.7`, `max_chunks_per_note=3`, `rank_penalty=3`, and `trim-0.25` were selected by inspecting LongMemEval results. See [locomo.md](locomo.md) for untouched holdout numbers.
+- **In-sample tuning:** `default_hybrid_weight=0.7`, `max_chunks_per_note=3`, `rank_penalty=3` (now only on the cross-encoder path), the 0.8 sibling-chunk score decay (#365), and `trim-0.25` were selected by inspecting LongMemEval results. See [locomo.md](locomo.md) for untouched holdout numbers.
 - **Retrieval only.** No answer generation and no LLM judge.
 - **`evidence_hit` prefix matching:** `evidence_hit` checks whether the first 80 whitespace-normalized characters of any gold `has_answer` turn appear in the recalled context. If a chunk boundary splits a long turn after character 80, the check still counts as a hit; if the answer lies past character 80 of a turn whose start was truncated, it counts as a miss.
 - **Relative-margin abstention:** `decide-rel-2` trims ~40% of 4k tokens (`3,980 → 2,406`) while raising `evidence_hit` to `0.917`, but relative margins cannot abstain (`abstain_rate = 0.000` on the 30 `*_abs` questions) because the top hit is always `0.0` from itself; for true abstention, see the absolute `min_score` floor above.

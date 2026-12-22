@@ -494,24 +494,25 @@ def _build_filter(
 
 
 _DEFAULT_RANK_PENALTY = 3
+# Tuned on LongMemEval linear-combination scores (#365). Scores are non-negative, so the decay
+# needs no rescaling, but RRF's compressed scores make 0.8 act harsher: siblings rank later there.
+_SIBLING_DECAY = 0.8
 
 
 def _select_chunks_by_path(
     scored_rows: list[tuple[float, dict]],
     limit: int,
     max_chunks_per_note: int = 1,
-    rank_penalty: int = _DEFAULT_RANK_PENALTY,
+    sibling_decay: float = _SIBLING_DECAY,
 ) -> list[dict]:
     """Keep up to *max_chunks_per_note* highest-scoring chunks per note path.
 
     Full floating-point precision is preserved through deduplication and sorting.
-    When *max_chunks_per_note* > 1, extra chunks from the same note are ordered
-    by a scale-invariant effective rank ``distinct_notes + occ * rank_penalty``
-    (where ``distinct_notes`` is the count of distinct notes ranked above the
-    chunk and ``occ`` is its 0-based occurrence within its note). That behaves
-    identically across RRF, linear-combination, cosine, and BM25 score scales:
-    the top ``rank_penalty + 1`` distinct notes always take the leading slots
-    for small budgets, while strong 2nd/3rd chunks interleave behind them.
+    When *max_chunks_per_note* > 1, a note's 2nd, 3rd... chunk ranks by its score
+    times ``sibling_decay ** occ`` (``occ`` = 0-based occurrence within its note),
+    so a strong sibling still beats a weak distinct note while a note's first chunk
+    keeps its place: a fixed rank penalty instead pushed 0.8-scoring evidence behind
+    0.2-scoring strangers and out of ``memory_recall``'s budget (#365).
     Each returned dict preserves its true raw ``score``.
     """
     per_note = max(1, max_chunks_per_note)
@@ -531,19 +532,13 @@ def _select_chunks_by_path(
     unique_chunks.sort(key=lambda item: item[0], reverse=True)
 
     seen_per_path: dict[str, int] = {}
-    distinct_notes = 0
-    picked: list[tuple[int, float, dict]] = []
+    picked: list[tuple[float, float, dict]] = []
     for score, path, chunk_idx, row in unique_chunks:
         occ = seen_per_path.get(path, 0)
         if occ >= per_note:
             continue
-        if occ == 0:
-            eff_rank = distinct_notes
-            distinct_notes += 1
-        else:
-            eff_rank = distinct_notes + occ * rank_penalty
         seen_per_path[path] = occ + 1
-        picked.append((eff_rank, -score, {
+        picked.append((score * sibling_decay ** occ, score, {
             "path": path,
             "title": row["title"],
             "directory": row["directory"],
@@ -551,7 +546,7 @@ def _select_chunks_by_path(
             "chunk_index": chunk_idx,
             "text": row["text"],
         }))
-    picked.sort(key=lambda item: (item[0], item[1]))
+    picked.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [item[2] for item in picked[:limit]]
 
 
@@ -559,7 +554,6 @@ def _dedup_by_path(
     results: list[dict],
     limit: int,
     max_chunks_per_note: int = 1,
-    rank_penalty: int = _DEFAULT_RANK_PENALTY,
 ) -> list[dict]:
     """Keep up to *max_chunks_per_note* highest-scoring chunks per note path.
 
@@ -571,21 +565,20 @@ def _dedup_by_path(
         if raw_score is None:
             raw_score = row.get("_score", 0.0)
         scored.append((float(raw_score), row))
-    return _select_chunks_by_path(scored, limit, max_chunks_per_note, rank_penalty)
+    return _select_chunks_by_path(scored, limit, max_chunks_per_note)
 
 
 def _dedup_by_path_vector(
     results: list[dict],
     limit: int,
     max_chunks_per_note: int = 1,
-    rank_penalty: int = _DEFAULT_RANK_PENALTY,
 ) -> list[dict]:
     """Keep up to *max_chunks_per_note* highest-scoring chunks per note path (cosine similarity)."""
     scored = [
         (max(0.0, 1.0 - float(row.get("_distance", 1.0))), row)
         for row in results
     ]
-    return _select_chunks_by_path(scored, limit, max_chunks_per_note, rank_penalty)
+    return _select_chunks_by_path(scored, limit, max_chunks_per_note)
 
 
 def _resolve_hybrid_weight(vector_weight: float | str | None) -> float | None:
@@ -869,10 +862,10 @@ def _cross_encoder_rerank(
 ) -> list[dict]:
     """Rerank results using a cross-encoder or late-interaction model for higher precision.
 
-    When *max_chunks_per_note* > 1 and results carry ``path``, preserves the
-    same scale-invariant per-note rank diversity as ``_select_chunks_by_path``
-    so multiple chunks from one top note do not crowd out distinct notes at
-    small token budgets.
+    When *max_chunks_per_note* > 1 and results carry ``path``, a note's extra
+    chunks rank *rank_penalty* distinct notes per occurrence behind it, so they
+    do not crowd out distinct notes at small token budgets. (``_select_chunks_by_path``
+    decays sibling scores instead; signed logits rule that out here.)
     """
     try:
         from alaya.index.reranker import LateInteractionReranker

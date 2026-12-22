@@ -219,6 +219,24 @@ class TestRecall:
         assert "first chunk" in out
         assert "second chunk" not in out
 
+    def test_strong_sibling_chunk_beats_weak_distinct_note_in_budget(self, vault: Path, backend) -> None:
+        """#365: a note's 2nd chunk scoring 0.85 is packed before a 0.2 stranger, within budget."""
+        from alaya.index.store import _dedup_by_path
+
+        def row(path, idx, score, word):
+            return {"path": path, "title": path, "directory": "ideas", "chunk_index": idx,
+                    "_relevance_score": score, "text": f"{word} " * 150}
+
+        rows = [row("ideas/a.md", 0, 0.95, "alpha"), row("ideas/a.md", 1, 0.85, "evidence"),
+                row("ideas/b.md", 0, 0.25, "beta"), row("ideas/c.md", 0, 0.20, "gamma")]
+        hits = _dedup_by_path(rows, limit=60, max_chunks_per_note=3)
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.tools.search._run_corrective_search", return_value=hits):
+            out = memory_recall("q", vault, budget_tokens=400, backend=backend)
+        assert tokens.count_tokens(out) <= 400
+        assert "evidence" in out
+        assert "gamma" not in out
+
     def test_rejects_non_positive_max_chunks_per_note(self, vault: Path, backend) -> None:
         with pytest.raises(ValueError):
             memory_recall("q", vault, max_chunks_per_note=0, backend=backend)

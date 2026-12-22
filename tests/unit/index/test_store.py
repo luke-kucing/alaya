@@ -531,29 +531,27 @@ class TestRetrievalContracts:
         assert len(results) == 2
         assert results[0]["path"] == "a/vec.md"
 
-    def test_dedup_by_path_multi_chunk_uses_scale_invariant_rank_penalty(self) -> None:
+    def test_dedup_by_path_multi_chunk_decays_sibling_scores(self) -> None:
         from alaya.index.store import _dedup_by_path
 
-        # Even when a.md has steeper scores than distinct notes b/c/d, rank_penalty=2
-        # guarantees the top 3 distinct notes lead before a.md's 2nd chunk interleaves,
-        # and drops a.md's 4th chunk (> max_chunks_per_note=3).
+        # A note's k-th chunk (0-based) ranks by score * 0.8**k (#365): a strong sibling
+        # beats a weak distinct note, a weak sibling falls behind it, and a.md's 4th chunk
+        # is dropped (> max_chunks_per_note=3).
         rows = [
             {"path": "a.md", "title": "A", "directory": "s", "chunk_index": 2, "_relevance_score": 0.95, "text": "a2"},
             {"path": "a.md", "title": "A", "directory": "s", "chunk_index": 0, "_relevance_score": 0.90, "text": "a0"},
-            {"path": "a.md", "title": "A", "directory": "s", "chunk_index": 1, "_relevance_score": 0.85, "text": "a1"},
-            {"path": "a.md", "title": "A", "directory": "s", "chunk_index": 3, "_relevance_score": 0.82, "text": "a3"},
-            {"path": "b.md", "title": "B", "directory": "s", "chunk_index": 0, "_relevance_score": 0.50, "text": "b0"},
-            {"path": "c.md", "title": "C", "directory": "s", "chunk_index": 0, "_relevance_score": 0.40, "text": "c0"},
-            {"path": "d.md", "title": "D", "directory": "s", "chunk_index": 0, "_relevance_score": 0.30, "text": "d0"},
+            {"path": "a.md", "title": "A", "directory": "s", "chunk_index": 1, "_relevance_score": 0.50, "text": "a1"},
+            {"path": "a.md", "title": "A", "directory": "s", "chunk_index": 3, "_relevance_score": 0.45, "text": "a3"},
+            {"path": "b.md", "title": "B", "directory": "s", "chunk_index": 0, "_relevance_score": 0.80, "text": "b0"},
+            {"path": "c.md", "title": "C", "directory": "s", "chunk_index": 0, "_relevance_score": 0.45, "text": "c0"},
         ]
-        # eff_rank with rank_penalty=2:
-        # a2=0, b0=1, c0=2, a0=1+2=3 (beats d0=3 via -score), d0=3, a1=1+4=5; a3 dropped.
-        out = _dedup_by_path(rows, limit=10, max_chunks_per_note=3, rank_penalty=2)
+        # keys: a2=.95, b0=.80, a0=.90*.8=.72, c0=.45, a1=.50*.64=.32; a3 dropped.
+        out = _dedup_by_path(rows, limit=10, max_chunks_per_note=3)
         assert [(r["path"], r["chunk_index"]) for r in out] == [
-            ("a.md", 2), ("b.md", 0), ("c.md", 0), ("a.md", 0), ("d.md", 0), ("a.md", 1),
+            ("a.md", 2), ("b.md", 0), ("a.md", 0), ("c.md", 0), ("a.md", 1),
         ]
         # Displayed scores remain true raw relevance scores.
-        assert [r["score"] for r in out] == [0.95, 0.50, 0.40, 0.90, 0.30, 0.85]
+        assert [r["score"] for r in out] == [0.95, 0.80, 0.90, 0.45, 0.50]
 
     def test_hybrid_search_multi_chunk_per_note(self, tmp_path: Path) -> None:
         store = VaultStore(tmp_path / "lance")
