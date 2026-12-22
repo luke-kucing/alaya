@@ -118,14 +118,18 @@ RECENCY_SCORE_RATIO = 0.6
 
 
 def _note_day(path: Path) -> str:
-    """``YYYY-MM-DD`` from frontmatter ``date`` or ``updated``, else from the filename; "" if none."""
+    """``YYYY-MM-DD`` from frontmatter ``valid_from``, ``date`` or ``updated``, else the filename; "" if none.
+
+    ``valid_from`` comes first: a dream fact card's ``updated`` is when it was consolidated, not when
+    the fact became true, so a card restating an old value would otherwise look newest.
+    """
     from alaya.cache import _parse_frontmatter
 
     try:
         meta = _parse_frontmatter(path.read_text())
     except OSError:
         meta = {}
-    for raw in (meta.get("date"), meta.get("updated"), path.stem):
+    for raw in (meta.get("valid_from"), meta.get("date"), meta.get("updated"), path.stem):
         if m := _ISO_DAY.search(str(raw or "")):
             return m.group()
     return ""
