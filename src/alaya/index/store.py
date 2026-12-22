@@ -494,7 +494,8 @@ def _build_filter(
 
 
 _DEFAULT_RANK_PENALTY = 3
-# Hybrid, BM25 and cosine scores are non-negative, so a multiplicative decay is scale-free.
+# Tuned on LongMemEval linear-combination scores (#365). Scores are non-negative, so the decay
+# needs no rescaling, but RRF's compressed scores make 0.8 act harsher: siblings rank later there.
 _SIBLING_DECAY = 0.8
 
 
@@ -861,10 +862,10 @@ def _cross_encoder_rerank(
 ) -> list[dict]:
     """Rerank results using a cross-encoder or late-interaction model for higher precision.
 
-    When *max_chunks_per_note* > 1 and results carry ``path``, preserves the
-    same scale-invariant per-note rank diversity as ``_select_chunks_by_path``
-    so multiple chunks from one top note do not crowd out distinct notes at
-    small token budgets.
+    When *max_chunks_per_note* > 1 and results carry ``path``, a note's extra
+    chunks rank *rank_penalty* distinct notes per occurrence behind it, so they
+    do not crowd out distinct notes at small token budgets. (``_select_chunks_by_path``
+    decays sibling scores instead; signed logits rule that out here.)
     """
     try:
         from alaya.index.reranker import LateInteractionReranker
