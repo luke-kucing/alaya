@@ -779,3 +779,54 @@ class TestMultiHopGate:
              patch("alaya.index.graph_rag.expand_with_bitemporal_graph", side_effect=lambda r, *a, **k: r) as ppr:
             get_memory_context("Which cluster runs the service that incident INC-1 hit?", vault, k=None)
         assert not ppr.called
+
+
+class TestRecallHeaderDate:
+    """#366: each note's header carries its date when it has one."""
+
+    @staticmethod
+    def _out(vault: Path, backend, files: dict[str, str]) -> str:
+        fake = []
+        for i, (rel, content) in enumerate(files.items()):
+            (vault / rel).parent.mkdir(parents=True, exist_ok=True)
+            (vault / rel).write_text(content)
+            fake.append({"path": rel, "title": Path(rel).stem, "score": 0.9 - i / 10, "text": "body"})
+        return _recall(vault, backend, fake)
+
+    def test_zk_date_field(self, vault: Path, backend) -> None:
+        out = self._out(vault, backend, {"ideas/zk.md": "---\ntitle: zk\ndate: 2023-05-20\n---\n\nbody\n"})
+        assert "### [[zk]] — 2023-05-20 — `ideas/zk.md` (score 0.900)" in out
+
+    def test_obsidian_flow_tags_and_updated(self, vault: Path, backend) -> None:
+        out = self._out(vault, backend, {
+            "ideas/ob.md": "---\ntags: [a, b]\nupdated: 2024-01-02T10:00:00Z\n---\n\nSee [[T#H|x]]\n"})
+        assert "### [[ob]] — 2024-01-02 — `ideas/ob.md`" in out
+
+    def test_undated_note_has_plain_header(self, vault: Path, backend) -> None:
+        out = self._out(vault, backend, {"ideas/plain.md": "---\ntitle: plain\n---\n\nbody\n"})
+        assert "### [[plain]] — `ideas/plain.md` (score 0.900)" in out
+
+    def test_malformed_frontmatter_still_dated(self, vault: Path, backend) -> None:
+        out = self._out(vault, backend, {
+            "ideas/m.md": "---\ntitle: Meeting: Q3 plan\ndate: 2022-03-04\n---\n\nbody\n"})
+        assert "— 2022-03-04 — `ideas/m.md`" in out
+
+    def test_no_frontmatter_midbody_rule(self, vault: Path, backend) -> None:
+        out = self._out(vault, backend, {"ideas/hr.md": "intro\n\n---\n\ndate: 2020-01-01\n"})
+        assert "### [[hr]] — `ideas/hr.md`" in out
+
+    def test_valid_from_beats_updated(self, vault: Path, backend) -> None:
+        out = self._out(vault, backend, {
+            "ideas/fact.md": "---\nvalid_from: 2021-06-01\nupdated: 2026-01-01\n---\n\nbody\n"})
+        assert "— 2021-06-01 — `ideas/fact.md`" in out and "2026-01-01" not in out
+
+    def test_budget_not_exceeded_with_dates(self, vault: Path, backend) -> None:
+        fake = []
+        for i in range(8):
+            rel = f"ideas/n{i}.md"
+            (vault / rel).write_text(f"---\ndate: 2023-05-{i + 10}\n---\n\nbody\n")
+            fake.append({"path": rel, "title": f"n{i}", "score": 0.9, "text": "word " * 200})
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.tools.search._run_corrective_search", return_value=fake):
+            out = memory_recall("q", vault, budget_tokens=400, backend=backend)
+        assert tokens.count_tokens(out) <= 400

@@ -363,7 +363,10 @@ def memory_recall(
         raw_text = stripped if stripped else r["text"]
 
         if is_new_note:
-            header = f"### [[{r['title']}]] — `{path}` (score {r['score']:.3f})"
+            # nosemgrep: semgrep.alaya-path-traversal -- path comes from the vault index, not the caller
+            day = _note_day(vault / path)  # once per note: only new notes get a header
+            header = f"### [[{r['title']}]] — {day} — `{path}`" if day else f"### [[{r['title']}]] — `{path}`"
+            header += f" (score {r['score']:.3f})"
             if r.get("superseded_by"):
                 header += f" — superseded by {r['superseded_by']}"
             overhead = count_tokens(header) + (count_tokens(prefix) if prefix else 0) + 2
