@@ -11,49 +11,56 @@ gpt-4o-mini rows. The GPT-4o-mini rows are still pending: no `OPENAI_API_KEY` is
 
 ## Sample run: Claude Haiku reader, Gemini judge
 
-Run locally on 2026-12-22 at `4906fe6`, through the `claude` and `agy` CLI logins (no API key), variant
-`base` at a 2,000-token budget, temperature 0. Reader `claude-haiku-5-5` (`claude -p`), judge
-`gemini-4-neon-low` (`agy`). A different family judges, so the judge does not grade its own answers.
+Run locally through the `claude` and `agy` CLI logins (no API key), variant `base` at a 2,000-token
+budget, temperature 0. Reader `claude-haiku-5-5` (`claude -p`), judge `gemini-4-neon-low` (`agy`). A
+different family judges, so the judge does not grade its own answers. Two runs on the same questions:
+`4906fe6` (2026-12-22) and `ad0f2f3` (2026-12-23), after #368 (multi-hop graph gate), #369 (sibling chunk
+decay), #370 (note date in the recall header) and #371 (dream candidates). The oracle and full-context rows
+do not depend on alaya's retrieval, so they are the same in both runs.
 
 **Not comparable with the published tables below.** The reader and the judge differ from every published
 row, and these are samples, not the full sets. Use them to compare alaya with its own `oracle` and
-`full-context` ceilings under the same reader and judge.
+`full-context` ceilings under the same reader and judge. With n = 20 to 30 per type, a change of one
+question moves a type's score by 0.03 to 0.05.
 
 LongMemEval-S, 140 questions (20 per type, seed 0; the overall row weights types equally, unlike the full
-500-question set). 0 unscored. [Raw results](../../tests/eval/results/2026-12-22-4906fe6.md).
+500-question set). 0 unscored. Raw results: [before](../../tests/eval/results/2026-12-22-4906fe6.md),
+[after](../../tests/eval/results/2026-12-23-ad0f2f3.md).
 
-| Type | n | alaya `base` 2k | `oracle` (gold sessions) |
-|---|---|---|---|
-| single-session-user | 21 | 0.857 | 1.000 |
-| single-session-assistant | 20 | 0.900 | 1.000 |
-| single-session-preference | 20 | 0.900 | 1.000 |
-| multi-session | 30 | 0.700 | 0.867 |
-| knowledge-update | 24 | 0.792 | 1.000 |
-| temporal-reasoning | 25 | 0.720 | 1.000 |
-| abstention (`*_abs`) | 20 | 0.950 | 0.950 |
-| **all** | 140 | **0.800** | **0.971** |
+| Type | n | `base` 2k, `4906fe6` | `base` 2k, `ad0f2f3` | `oracle` (gold sessions) |
+|---|---|---|---|---|
+| single-session-user | 21 | 0.857 | 1.000 | 1.000 |
+| single-session-assistant | 20 | 0.900 | 0.950 | 1.000 |
+| single-session-preference | 20 | 0.900 | 0.900 | 1.000 |
+| multi-session | 30 | 0.700 | 0.700 | 0.867 |
+| knowledge-update | 24 | 0.792 | 0.875 | 1.000 |
+| temporal-reasoning | 25 | 0.720 | 0.800 | 1.000 |
+| abstention (`*_abs`) | 20 | 0.950 | 0.900 | 0.950 |
+| **all** | 140 | **0.800** | **0.857** | **0.971** |
 
 The type rows include that type's abstention questions; the abstention row counts them again across types.
-Retrieval on the same sample: recall_all@10 is 1.000, and at the 2k budget a gold session was in the context
-for every answerable question, but the evidence chunk itself for only 82.5%. Most of the gap to the oracle is
-evidence cut by the budget, not missed by search.
+Retrieval on the same sample: recall_all@10 is 1.000 in both runs. At the 2k budget the evidence chunk was in
+the context for 82.5% of answerable questions before and 89.2% after (#369). Multi-session is unchanged: the
+all its gold sessions are in the 2k context for only 80% of those questions.
 
-LoCoMo, conversations 0, 4 and 8 (`--shard 0/4`), 486 questions in categories 1-4. 0 unscored.
-[Raw results](../../tests/eval/results/2026-12-22-4906fe6-locomo-embeddinggemma-300m-shard0of4.md).
+LoCoMo, conversations 0, 4 and 8 (`--shard 0/4`), 486 questions in categories 1-4. 0 unscored. Raw
+results: [before](../../tests/eval/results/2026-12-22-4906fe6-locomo-embeddinggemma-300m-shard0of4.md),
+[after](../../tests/eval/results/2026-12-23-ad0f2f3-locomo-embeddinggemma-300m-shard0of4.md).
 
-| Category | n | alaya `base` 2k | `full-context` (~20k) | `oracle` (gold sessions) |
-|---|---|---|---|---|
-| single-hop (4) | 250 | 0.868 | 0.896 | 0.932 |
-| multi-hop (1) | 100 | 0.590 | 0.800 | 0.770 |
-| open-domain (3) | 40 | 0.625 | 0.700 | 0.632 (n=38) |
-| temporal (2) | 96 | 0.750 | 0.823 | 0.885 |
-| **all** | 486 | **0.767** | **0.846** | **0.866** (n=484) |
+| Category | n | `base` 2k, `4906fe6` | `base` 2k, `ad0f2f3` | `full-context` (~20k) | `oracle` (gold sessions) |
+|---|---|---|---|---|---|
+| single-hop (4) | 250 | 0.868 | 0.880 | 0.896 | 0.932 |
+| multi-hop (1) | 100 | 0.590 | 0.630 | 0.800 | 0.770 |
+| open-domain (3) | 40 | 0.625 | 0.575 | 0.700 | 0.632 (n=38) |
+| temporal (2) | 96 | 0.750 | 0.771 | 0.823 | 0.885 |
+| **all** | 486 | **0.767** | **0.782** | **0.846** | **0.866** (n=484) |
 
-alaya's 2k context is about a tenth of the full conversation and scores 0.767 against 0.846. Multi-hop is
-the weak spot: the evidence for all hops was in the context for only 44% of those questions.
+alaya's 2k context is about a tenth of the full conversation and scores 0.782 against 0.846. LoCoMo is the
+untuned holdout: none of the four changes was tuned on it. Multi-hop is still the weak spot: the evidence for
+all hops was in the context for only 45% of those questions (44% before).
 
-Cost: the LongMemEval sample took 74 minutes and the LoCoMo shard 45 minutes on a laptop, with 4 parallel
-CLI calls. Both ran on subscription logins, so there is no dollar figure.
+Cost: the LongMemEval sample took 72 to 74 minutes and the LoCoMo shard 13 to 45 minutes on a laptop (the
+second run reused cached ceiling answers), with 4 parallel CLI calls. Both ran on subscription logins, so there is no dollar figure.
 
 To reproduce:
 
