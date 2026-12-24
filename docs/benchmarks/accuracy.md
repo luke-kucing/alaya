@@ -5,11 +5,61 @@ LongMemEval and LoCoMo papers report something else: a reader LLM answers from t
 LLM judge grades the answer. This page covers that metric (#335). High recall alone does not show the answer
 is right.
 
-**First numbers: a local sample with Claude Haiku as reader and Gemini as judge** (see
-[below](#sample-run-claude-haiku-reader-gemini-judge)). They are not comparable with the published
-gpt-4o-mini rows. The GPT-4o-mini rows are still pending: no `OPENAI_API_KEY` is available.
+**Full runs with Claude Haiku as reader and Gemini as judge** (see [below](#full-run-claude-haiku-reader-gemini-judge)):
+LongMemEval-S **0.786** at a 2k budget (oracle 0.962), LoCoMo **0.803** (full-context 0.860). They are not
+comparable with the published gpt-4o-mini rows. The GPT-4o-mini rows are still pending: no `OPENAI_API_KEY`
+is available.
 
-## Sample run: Claude Haiku reader, Gemini judge
+## Full run: Claude Haiku reader, Gemini judge
+
+Run locally on 2026-12-23 at `8fc3071`, through the `claude` and `agy` CLI logins, variant `base` at a
+2,000-token budget, temperature 0. Reader `claude-haiku-5-5`, judge `gemini-4-neon-low`: a different
+family, so the judge does not grade its own answers. 0 unscored questions in either run.
+
+**Not comparable with the published tables below**: the reader and the judge differ from every published
+row. Compare alaya with its own `oracle` and `full-context` ceilings, which use the same reader and judge.
+
+LongMemEval-S, all 500 questions (226 minutes). [Raw results](../../tests/eval/results/2026-12-23-8fc3071.md).
+
+| Type | n | alaya `base` 2k | `oracle` (gold sessions) |
+|---|---|---|---|
+| single-session-user | 70 | 0.957 | 0.986 |
+| single-session-assistant | 56 | 0.964 | 1.000 |
+| single-session-preference | 30 | 0.833 | 1.000 |
+| multi-session | 133 | 0.609 | 0.910 |
+| knowledge-update | 78 | 0.897 | 0.974 |
+| temporal-reasoning | 133 | 0.722 | 0.970 |
+| abstention (`*_abs`) | 30 | 0.933 | 0.967 |
+| **all** | 500 | **0.786** | **0.962** |
+
+The type rows include that type's abstention questions; the abstention row counts them again. Most of the gap
+to the oracle is in multi-session and temporal-reasoning. Retrieval reaches the evidence: a gold session is in
+the 2k context for 99.6% of answerable questions. But all gold sessions are there for only 90.1% of
+multi-session and 85.0% of temporal-reasoning questions, and those questions need every session.
+
+LoCoMo, all 10 conversations, 1,540 questions in categories 1-4 (91 minutes).
+[Raw results](../../tests/eval/results/2026-12-23-8fc3071-locomo-embeddinggemma-300m.md).
+
+| Category | n | alaya `base` 2k | `full-context` (~21k) | `oracle` (gold sessions) |
+|---|---|---|---|---|
+| single-hop (4) | 841 | 0.893 | 0.916 | 0.938 |
+| multi-hop (1) | 282 | 0.603 | 0.762 | 0.805 |
+| open-domain (3) | 96 | 0.552 | 0.656 | 0.663 (n=92) |
+| temporal (2) | 321 | 0.816 | 0.863 | 0.903 (n=320) |
+| **all** | 1,540 | **0.803** | **0.860** | **0.890** (n=1,535) |
+
+With about a tenth of the conversation (1,964 tokens on average, 10.9× compression) alaya scores 93% of
+full-context. Multi-hop is the weak spot: the evidence for every hop is in the context for only 36% of those
+questions, against 94% for single-hop.
+
+As a rough reference only: in the Mem0 paper (gpt-4o-mini reader and judge), Mem0 reaches 92% of that paper's
+full-context score, Mem0 with graph 94% and Zep 91%. The readers, judges and prompts differ, so this ratio is
+the closest comparison available, not a ranking.
+
+## Sample runs: before and after #368-#371
+
+The two samples below were used to measure the feature work before the full run.
+
 
 Run locally through the `claude` and `agy` CLI logins (no API key), variant `base` at a 2,000-token
 budget, temperature 0. Reader `claude-haiku-5-5` (`claude -p`), judge `gemini-4-neon-low` (`agy`). A
