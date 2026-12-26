@@ -61,6 +61,8 @@ VARIANTS: dict[str, dict] = {
     "graph-off": {"graph_expand": False},
     "c1": {"max_chunks_per_note": 1},
     "c2": {"max_chunks_per_note": 2},
+    # memory_recall before #376: 3 chunks per note even for count/list questions.
+    "c3": {"max_chunks_per_note": 3},
     "rrf": {"vector_weight": "rrf"},
     "hyde": {"hyde": True},
     "rerank": {"rerank": True},
