@@ -7,6 +7,7 @@ on whether the gold evidence sessions are among the notes it returned:
 - recall_any: at least one evidence session returned
 - recall_all: every evidence session returned
 - evidence_hit: at least one gold ``has_answer`` turn appears in the recalled chunks
+- evidence_hit_all: every gold ``has_answer`` turn appears (count/list questions need them all, #376)
 
 No LLM or API key is needed. With ``--answer`` (needs ``OPENAI_API_KEY``), a reader LLM also
 answers each question from the recalled context and a judge grades it, using LongMemEval's
@@ -113,16 +114,20 @@ def score(recalled: list[str], gold: list[str]) -> dict:
     return {"recall_any": bool(got), "recall_all": got == set(gold), "returned": len(set(recalled))}
 
 
+def _turns_found(output: str, answer_turns: list[str]) -> list[bool]:
+    """Per gold has_answer turn: does its first 80 characters appear in the recalled chunk text?"""
+    norm_out = " ".join(output.split())
+    return [bool(needle) and needle in norm_out for needle in (" ".join(t.split())[:80] for t in answer_turns)]
+
+
 def evidence_hit(output: str, answer_turns: list[str]) -> bool:
     """True if at least one gold has_answer turn appears in the recalled chunk text."""
-    if not answer_turns or not output:
-        return False
-    norm_out = " ".join(output.split())
-    for turn in answer_turns:
-        needle = " ".join(turn.split())[:80]
-        if needle and needle in norm_out:
-            return True
-    return False
+    return bool(answer_turns and output) and any(_turns_found(output, answer_turns))
+
+
+def evidence_hit_all(output: str, answer_turns: list[str]) -> bool:
+    """True if every gold has_answer turn appears in the recalled chunk text."""
+    return bool(answer_turns and output) and all(_turns_found(output, answer_turns))
 
 
 def _answer_turns(entry: dict) -> list[str]:
@@ -226,6 +231,7 @@ def summarize(rows: list[dict], retrieval: list[dict] | None = None, questions: 
         }
         if any("evidence_hit" in r for r in rs):
             row["evidence_hit"] = round(sum(bool(r.get("evidence_hit")) for r in rs) / n, 3)
+            row["evidence_hit_all"] = round(sum(bool(r.get("evidence_hit_all")) for r in rs) / n, 3)
         out.append(row)
 
     ranked_rows = []
@@ -285,8 +291,9 @@ def markdown(summary: dict, meta: dict) -> str:
     has_evidence = any("evidence_hit" in r for r in summary["rows"])
     if has_evidence:
         lines += [
-            "| variant | budget | question type | n | recall_any | recall_all | evidence_hit | sessions returned | context tokens |",
-            "|---|---|---|---|---|---|---|---|---|",
+            "| variant | budget | question type | n | recall_any | recall_all | evidence_hit | evidence_hit_all "
+            "| sessions returned | context tokens |",
+            "|---|---|---|---|---|---|---|---|---|---|",
         ]
     else:
         lines += [
@@ -294,7 +301,7 @@ def markdown(summary: dict, meta: dict) -> str:
             "|---|---|---|---|---|---|---|---|",
         ]
     for r in summary["rows"]:
-        ev = f" {r['evidence_hit']:.3f} |" if has_evidence else ""
+        ev = f" {r['evidence_hit']:.3f} | {r.get('evidence_hit_all', 0):.3f} |" if has_evidence else ""
         lines.append(
             f"| {r['variant']} | {r['budget']} | {r['question_type']} | {r['n']} | "
             f"{r['recall_any']:.3f} | {r['recall_all']:.3f} |{ev} {r['avg_returned']} | {r.get('avg_context_tokens', '')} |"
@@ -496,6 +503,7 @@ def run_question(entry: dict, budgets: list[int], variants: dict[str, dict], ans
                         row["is_abstention"] = True
                     else:
                         row["evidence_hit"] = evidence_hit(out, ans_turns)
+                        row["evidence_hit_all"] = evidence_hit_all(out, ans_turns)
                     rows.append(row)
                     if answerer:
                         jobs.append(({**base, "variant": variant, "budget": budget,
