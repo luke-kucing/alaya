@@ -5,6 +5,7 @@ from tests.eval.longmemeval.run import (
     VARIANTS,
     decided_context,
     evidence_hit,
+    evidence_hit_all,
     markdown,
     note_name,
     recalled_sessions,
@@ -34,6 +35,14 @@ def test_evidence_hit_checks_gold_turn_text() -> None:
     out = "### [[Session a]] — `sessions/a.md`\n\nI graduated with a BS in Computer Science."
     assert evidence_hit(out, ["I graduated with a BS in Computer Science."]) is True
     assert evidence_hit(out, ["The farmer transported a fox."]) is False
+
+
+def test_evidence_hit_all_needs_every_gold_turn() -> None:
+    out = "### [[Session a]]\n\nI bought a fern.\n\n### [[Session b]]\n\nI bought a cactus."
+    assert evidence_hit_all(out, ["I bought a fern.", "I bought a cactus."]) is True
+    assert evidence_hit_all(out, ["I bought a fern.", "I bought a monstera."]) is False
+    assert evidence_hit(out, ["I bought a fern.", "I bought a monstera."]) is True
+    assert evidence_hit_all(out, []) is False
 
 
 def test_score_any_and_all() -> None:
