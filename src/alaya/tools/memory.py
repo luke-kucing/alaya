@@ -411,8 +411,10 @@ def memory_recall(
 
     Runs the same routed + corrective search pipeline as ``search_notes`` and
     returns the matching chunk text, so the caller does not need a follow-up
-    ``get_note`` per hit. Up to *max_chunks_per_note* matching chunks from the
-    same note are grouped under a single heading in document order. Set
+    ``get_note`` per hit. Each note gets the tokens of up to *max_chunks_per_note*
+    matching chunks, under a single heading: its best chunk, then its other
+    query-matching turns or paragraphs from anywhere in the note, in document
+    order with ``…`` between gaps. Set
     *rerank=True* for cross-encoder/late-interaction second-stage reranking,
     *relevance_margin* for adaptive token trimming (e.g. ``2.0`` for logit-margin
     cutoff with reranking, or ``0.15``–``0.25`` for fast score-ratio trimming),
@@ -456,8 +458,10 @@ def memory_recall(
     if not results:
         return _envelope(f"No vault context found for: {query}", sources=0)
 
-    # The "## Recall: <query>" heading counts too: a long question used to push the response past the budget.
-    remaining = max(0, budget_tokens - _ENVELOPE_TOKENS - count_tokens(f"## Recall: {query}"))
+    # The reserve covers the "## Recall: <query>" heading and the token_count footer (~14 tokens);
+    # a long question used to outgrow the fixed reserve and push the response past the budget.
+    reserve = max(_ENVELOPE_TOKENS, count_tokens(f"## Recall: {query}\n\n") + 20)
+    remaining = max(0, budget_tokens - reserve)
     note_order: list[str] = []
     note_headers: dict[str, str] = {}
     note_prefixes: dict[str, str] = {}
@@ -488,10 +492,12 @@ def memory_recall(
             break
 
         text, truncated = truncate_to_tokens(raw_text, remaining - used - overhead)
+        if truncated:  # the get_note hint comes out of the same room, or it overruns the budget
+            hint = f"\n\n…[truncated; get_note(\"{path}\") for the full note]"
+            text = truncate_to_tokens(raw_text, remaining - used - overhead - count_tokens(hint))[0]
+            text = text + hint if text else ""
         if not text:
             break
-        if truncated:
-            text += f"\n\n…[truncated; get_note(\"{path}\") for the full note]"
 
         if is_new_note:
             note_order.append(path)
@@ -1072,9 +1078,9 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         """Retrieve vault context for a query, trimmed to a token budget.
 
         One call instead of search-then-read-each-hit: returns the matching
-        chunk text directly, never exceeding budget_tokens. Up to
-        max_chunks_per_note matching chunks from the same note are grouped
-        under one heading in document order. Set rerank=True for second-stage
+        text directly, never exceeding budget_tokens. Each note gets the tokens
+        of up to max_chunks_per_note chunks under one heading: its best chunk
+        plus its other query-matching turns, in document order. Set rerank=True for second-stage
         reranking, relevance_margin for adaptive token trimming (e.g. 2.0 for
         reranker logit-margin cutoff that saves ~40% tokens, or 0.15-0.25 for
         fast zero-reranker score trimming), min_score (0-1, reranks) to return
