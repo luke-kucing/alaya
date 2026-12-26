@@ -9,7 +9,6 @@ from alaya import tokens
 from alaya.backend.config import get_backend
 from alaya.tools import memory
 from alaya.tools.memory import (
-    DEFAULT_MAX_CHUNKS_PER_NOTE,
     get_memory_context,
     memory_checkpoint,
     memory_recall,
@@ -780,43 +779,6 @@ class TestMultiHopGate:
              patch("alaya.index.graph_rag.expand_with_bitemporal_graph", side_effect=lambda r, *a, **k: r) as ppr:
             get_memory_context("Which cluster runs the service that incident INC-1 hit?", vault, k=None)
         assert not ppr.called
-
-
-class TestBreadthGate:
-    """#376: count/list questions pack one chunk per note so more notes fit; others keep the default."""
-
-    HITS = [{"path": "log/a.md", "title": "a", "score": 1.0, "text": "I bought a fern."}]
-
-    @pytest.mark.parametrize("query", [
-        "How many plants did I acquire?",
-        "What is the total amount I spent on bike expenses?",
-        "List the books I read this year.",
-        "What are all the places I have lived?",
-        "What types of pastries did I bake?",
-        "Where has Melanie camped?",
-    ])
-    def test_aggregation_queries_go_wide(self, vault: Path, query: str) -> None:
-        assert self._per_note(vault, query, None) == 1
-
-    @pytest.mark.parametrize("query", [
-        "Where does Bastian live now?",
-        "What did I name my dog?",
-        "How much did I spend on the Jimmy Choo heels?",
-        "Which service did the incident hit?",
-        "What is on my grocery list?",
-    ])
-    def test_other_queries_keep_default(self, vault: Path, query: str) -> None:
-        assert self._per_note(vault, query, None) == DEFAULT_MAX_CHUNKS_PER_NOTE
-
-    def test_explicit_value_wins(self, vault: Path) -> None:
-        assert self._per_note(vault, "How many plants did I acquire?", 3) == 3
-        assert self._per_note(vault, "What did I name my dog?", 1) == 1
-
-    def _per_note(self, vault: Path, query: str, max_chunks_per_note: int | None) -> int:
-        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
-             patch("alaya.tools.search._run_corrective_search", return_value=list(self.HITS)) as search:
-            memory_recall(query, vault, max_chunks_per_note=max_chunks_per_note)
-        return search.call_args.kwargs["max_chunks_per_note"]
 
 
 class TestRecallHeaderDate:

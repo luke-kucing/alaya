@@ -119,10 +119,6 @@ RECENCY_SCORE_RATIO = 0.6
 # "the system directed by Priya") is multi-hop: graph_expand=None turns PPR expansion on for it (#364).
 _ASKS_VIA = re.compile(r"\bthe (?:\w+ ){0,2}?\w+ (?:that|which|who|whose|where)\b"
                        r"|\bthe (?:\w+ ){0,2}?\w+(?:ed|en|un) (?:by|in|at|for|on|to)\b", re.IGNORECASE)
-# A count/list question ("how many", "total", "where has X camped") needs every mention across notes, so
-# max_chunks_per_note=None packs one chunk per note: more distinct notes under the same budget (#376).
-_ASKS_MANY = re.compile(r"\b(?:how many|total|list (?:all|the|every|my)|all (?:the|of)|what (?:types|kinds) of|where (?:has|have))\b",
-                        re.IGNORECASE)
 
 
 def _note_day(path: Path) -> str:
@@ -294,7 +290,7 @@ def memory_recall(
     include_expired: bool = False,
     include_superseded: bool = False,
     max_chapter: int | None = None,
-    max_chunks_per_note: int | None = None,
+    max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
     rerank: bool = False,
     graph_expand: bool | None = None,
     relevance_margin: float | None = None,
@@ -307,9 +303,7 @@ def memory_recall(
     Runs the same routed + corrective search pipeline as ``search_notes`` and
     returns the matching chunk text, so the caller does not need a follow-up
     ``get_note`` per hit. Up to *max_chunks_per_note* matching chunks from the
-    same note are grouped under a single heading in document order (the default, ``None``,
-    is 1 for count/list questions such as "how many…" or "total…", else
-    ``DEFAULT_MAX_CHUNKS_PER_NOTE``). Set
+    same note are grouped under a single heading in document order. Set
     *rerank=True* for cross-encoder/late-interaction second-stage reranking,
     *relevance_margin* for adaptive token trimming (e.g. ``2.0`` for logit-margin
     cutoff with reranking, or ``0.15``–``0.25`` for fast score-ratio trimming),
@@ -329,8 +323,6 @@ def memory_recall(
 
     if budget_tokens <= 0:
         raise ValueError("budget_tokens must be positive")
-    if max_chunks_per_note is None:
-        max_chunks_per_note = 1 if _ASKS_MANY.search(query) else DEFAULT_MAX_CHUNKS_PER_NOTE
     if max_chunks_per_note <= 0:
         raise ValueError("max_chunks_per_note must be positive")
     if relevance_margin is not None and relevance_margin <= 0:
@@ -952,7 +944,7 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         include_expired: bool = False,
         include_superseded: bool = False,
         max_chapter: int | None = None,
-        max_chunks_per_note: int | None = None,
+        max_chunks_per_note: int = DEFAULT_MAX_CHUNKS_PER_NOTE,
         rerank: bool = False,
         graph_expand: bool | None = None,
         relevance_margin: float | None = None,
@@ -963,8 +955,7 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         One call instead of search-then-read-each-hit: returns the matching
         chunk text directly, never exceeding budget_tokens. Up to
         max_chunks_per_note matching chunks from the same note are grouped
-        under one heading in document order (left unset: 3, or 1 for count/list
-        questions such as "how many..." so more notes fit). Set rerank=True for second-stage
+        under one heading in document order. Set rerank=True for second-stage
         reranking, relevance_margin for adaptive token trimming (e.g. 2.0 for
         reranker logit-margin cutoff that saves ~40% tokens, or 0.15-0.25 for
         fast zero-reranker score trimming), min_score (0-1, reranks) to return

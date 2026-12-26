@@ -73,8 +73,6 @@ VARIANTS: dict[str, dict[str, Any]] = {
     # memory_recall before #364: PPR graph expansion never runs unless asked for.
     "graph-off": {"graph_expand": False},
     "c1": {"max_chunks_per_note": 1},
-    # memory_recall before #376: 3 chunks per note even for count/list questions.
-    "c3": {"max_chunks_per_note": 3},
     "trim-0.15": {"relevance_margin": 0.15},
     "trim-0.25": {"relevance_margin": 0.25},
     "rerank": {"rerank": True},
