@@ -64,11 +64,54 @@ The QAT checkpoints (`google/embeddinggemma-300m-qat-q4_0-unquantized`) are gate
 
 ### Quality: drift and gold evidence (52,662 chunks, 470 questions)
 
-GOLD_TABLE
+Full corpus embedded by the variant (both sides), dense-only unless marked hybrid. `d_ev_hit` is against fp32 in the same mode.
+
+| variant | recall_any@10 | ev_hit@10 | ev_all@10 | ev_all@50 | d_ev_hit | bin3_rec10 | cos_doc | ov10 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| BM25 only (bm25s) | 0.645 | 0.570 | 0.336 | 0.526 | | | | |
+| **fp32, fastembed (today)** | 0.613 | 0.496 | 0.281 | 0.511 | | 0.998 | 1 | 1 |
+| fp32, hybrid | 0.662 | 0.570 | 0.317 | 0.570 | | | | |
+| llama.cpp Q8_0 | 0.619 | 0.498 | 0.281 | 0.509 | +0.002 ±0.007 | 0.996 | 1.000 | 0.980 |
+| llama.cpp Q8_0, hybrid | 0.664 | 0.574 | 0.319 | 0.566 | +0.004 ±0.010 | | | |
+| llama.cpp Q6_K (requantized) | 0.617 | 0.494 | 0.281 | 0.506 | -0.002 ±0.009 | 0.997 | 0.998 | 0.964 |
+| llama.cpp Q4_K_M (requantized) | 0.615 | 0.494 | 0.283 | 0.500 | -0.002 ±0.013 | 0.996 | 0.984 | 0.907 |
+| llama.cpp Q4_K_M, hybrid | 0.666 | 0.572 | 0.317 | 0.564 | +0.002 ±0.015 | | | |
+| llama.cpp Q4_0 (requantized) | 0.604 | 0.491 | 0.281 | 0.506 | -0.004 ±0.014 | 0.998 | 0.960 | 0.859 |
+| llama.cpp Q4_0, hybrid | 0.653 | 0.568 | 0.319 | 0.568 | -0.002 ±0.014 | | | |
+| EmbeddingGemma 2, Q8_0 | 0.581 | 0.474 | 0.262 | 0.464 | -0.021 ±0.034 | 0.995 | | |
+| EmbeddingGemma 2, Q8_0, hybrid | 0.621 | 0.534 | 0.309 | 0.549 | -0.036 ±0.031 | | | |
+| granite-embedding-small-english-r2 (47M, 384-d) | 0.543 | 0.430 | 0.213 | 0.351 | -0.066 ±0.038 | 0.990 | | |
+| granite-small-r2, hybrid | 0.591 | 0.500 | 0.253 | 0.513 | -0.070 ±0.033 | | | |
+| potion-retrieval-32M (static) | 0.460 | 0.362 | 0.174 | 0.334 | -0.134 ±0.044 | 0.994 | | |
+| potion-retrieval-32M, hybrid | 0.555 | 0.470 | 0.228 | 0.485 | -0.100 ±0.040 | | | |
+| snowflake-arctic-embed-m-v1.5 (110M, LEAF's teacher) | 0.553 | 0.402 | 0.213 | 0.345 | -0.094 ±0.040 | 0.994 | | |
+| arctic-m-v1.5, hybrid | 0.606 | 0.481 | 0.268 | 0.506 | -0.089 ±0.034 | | | |
+| LEAF `mdbr-leaf-ir` (23M), symmetric | 0.528 | 0.402 | 0.226 | 0.362 | -0.094 ±0.037 | 0.996 | | |
+| LEAF asymmetric (LEAF queries × arctic documents) | 0.530 | 0.383 | 0.211 | 0.336 | -0.113 ±0.038 | 0.995 | | |
+| LEAF asymmetric, hybrid | 0.579 | 0.449 | 0.249 | 0.504 | -0.121 ±0.037 | | | |
+
+Query encoder only, against the fp32 corpus (no re-embed): every sampled variant's 470 queries.
+
+| query encoder | recall_any@10 | ev_hit@10 | ev_all@10 | ev_all@50 | d_ev_hit | ov10_qonly |
+|---|---:|---:|---:|---:|---:|---:|
+| ONNX fp16 file (CPU) | 0.611 | 0.496 | 0.281 | 0.511 | +0.000 ±0.000 | 0.998 |
+| llama.cpp Q8_0 (Metal / CPU) | 0.611 | 0.496 | 0.281 | 0.509 / 0.513 | +0.000 ±0.000 | 0.989 / 0.988 |
+| llama.cpp Q6_K / Q5_K_M | 0.617 / 0.619 | 0.498 / 0.502 | 0.279 / 0.283 | 0.511 / 0.506 | +0.002 ±0.004 / +0.006 ±0.009 | 0.974 / 0.959 |
+| ONNX int8 | 0.613 | 0.498 | 0.283 | 0.509 | +0.002 ±0.009 | 0.957 |
+| llama.cpp Q4_K_M | 0.613 | 0.498 | 0.279 | 0.509 | +0.002 ±0.009 | 0.930 |
+| llama.cpp Q4_0 | 0.617 | 0.500 | 0.281 | 0.506 | +0.004 ±0.014 | 0.902 |
+| ONNX q4 | 0.606 | 0.483 | 0.268 | 0.506 | -0.013 ±0.017 | 0.901 |
+| ONNX CoreML fp32 (default options) | 0 | 0 | 0 | 0 | -0.496 | 0.000 |
 
 What the numbers say:
 
-GOLD_NOTES
+- **Quantization down to 4 bits costs no measurable gold evidence on this workload.** Every llama.cpp level from Q8_0 to Q4_0 stays within ±0.004 of fp32 on `ev_hit@10`, dense and hybrid, with 95% intervals of ±0.007-0.015. What quantization does change is *which* near-ties make the top 10: overlap with fp32 falls from 0.98 (Q8_0) to 0.86 (Q4_0). That is reordering among equally relevant chunks, not lost evidence.
+- **Q8_0 is a drop-in for today's vectors** (cosine 0.9998, top-10 overlap 0.98 with both sides re-embedded, 0.99 query-only). An existing fp32 index needs no re-embed.
+- **A query-only switch is safe** for every equivalent runtime down to Q4_0 (+0.004 ±0.014). ONNX's own q4 export is the one exception that leans negative (-0.013 ±0.017): it quantizes more of the graph than llama.cpp's Q4 types.
+- **EmbeddingGemma 2 does not beat v1 here** (-0.021 dense, -0.036 hybrid; both intervals ±0.03, so "no better", not "proven worse"). Its gains are code (+9.9 MTEB code), multimodality and an 8K context; none of them is alaya's text-memory workload today.
+- **Smaller and static models lose real evidence**: granite-small-r2 -0.07, potion -0.10 to -0.13. On this pooled corpus **BM25 alone ties fp32 hybrid on `ev_hit@10` (0.570)** and beats dense-only (0.496); hybrid's edge is `recall_any` (0.662 vs 0.645) and `ev_all@50` (0.570 vs 0.526).
+- **Every model survives binary codes** (`bin3_rec10` 0.990-0.998), so "trained for binary" buys nothing at this scale.
+- ONNX int8 was not embedded on the full corpus: it ran at ~130 ms per chunk under load (ONNX Runtime's int8 MatMul is slow on ARM; 42 ms per query even unloaded-ish in the smoke run) and was stopped. Its document drift (cosine 0.990) sits between the measured Q6_K (0.998) and Q4_K_M (0.984), both of which are neutral.
 
 ### Cost: load, latency, RSS, ingest
 
@@ -212,10 +255,10 @@ A small spike (`rust-iroh/`), not a build: two iroh 1.7 endpoints in one process
 |---|---|---|
 | **Static embedder** (model2vec `potion-retrieval-32M`): µs queries | yes | **Reject as the main embedder.** Queries cost POTION_Q µs, but `ev_hit@10` drops 0.134 dense-only and 0.100 hybrid against fp32 (±0.04), and hybrid potion (0.470) is below **BM25 alone (0.570)**. Where a model-free fallback is needed, BM25 is the better one. |
 | **Quantize only the query encoder**, keep fp32 document vectors (no re-embed) | yes | **Adopt for the query side if its latency wins.** int8 / Q4_K_M / Q4_0 query encoders against the fp32 corpus: `ev_hit@10` +0.002 / +0.002 / +0.004 (±0.009-0.014), top-10 overlap 0.96 / 0.93 / 0.90. ORT q4 queries: -0.013 ±0.017. |
-| **Asymmetric small query encoder** (MongoDB LEAF `mdbr-leaf-ir`, 23M, aligned to `snowflake-arctic-embed-m-v1.5`) | yes | LEAF_VERDICT |
+| **Asymmetric small query encoder** (MongoDB LEAF `mdbr-leaf-ir`, 23M, aligned to `snowflake-arctic-embed-m-v1.5`) | yes | **Reject these models; the technique is not needed.** LEAF asymmetric loses 0.113 (dense) and 0.121 (hybrid) against fp32 embeddinggemma, because its teacher (arctic-embed-m-v1.5) is itself 0.09 behind on this workload. A LEAF-style student distilled into *embeddinggemma's* space would be the version worth having, but today's query embedding already fits the 15 ms budget (§1), so training one buys little. |
 | **BM25-first cold start**: serve recall from tantivy until the embedder is loaded | partly (BM25 quality measured) | **Adopt.** BM25 alone scores `ev_hit@10` 0.570 here, the same as fp32 hybrid (0.570) and above fp32 dense-only (0.496); `recall_any@10` 0.645 vs 0.662 hybrid. Starting the server, opening tantivy (#389: tens of ms) and answering with BM25 meets the 1 s first-recall target whatever the model load costs; dense joins when the model is ready. |
 | **Binary-native embedders** (models trained for 1-bit codes) | yes, for the models in hand | **Not needed.** The three-stage scan keeps the model's own top-10 at `bin3_rec10` 0.990-0.998 for every model tested (fp32 gemma 0.998); a model trained for binary codes has at most 0.002 to gain at this scale. |
-| **EmbeddingGemma 2** (2026-09, Apache 2.0, 8K context, MRL, multimodal) | yes | EG2_VERDICT |
+| **EmbeddingGemma 2** (2026-09, Apache 2.0, 8K context, MRL, multimodal) | yes | **Do not switch now.** -0.021 dense / -0.036 hybrid against v1 (±0.03), with no latency or memory win at the same precision (§1 cost table). Keep it as the candidate for code and image sources and for late chunking (8K context); re-test when those adapters land. |
 | **Late chunking / contextual chunk embeddings** (#380) | no | **Revisit with #380 on a long-context model.** EmbeddingGemma 1 truncates at 2,048 tokens; EmbeddingGemma 2's 8K context makes late chunking of whole notes possible. alaya already has `late_chunking.py` for jina-v3. |
 | **GPU / Neural Engine for ingest** | yes | GPU_VERDICT |
 | **Speculative recall for the #386 prompt hook** | no (arithmetic) | **Not worth it.** The whole default recall is ~12-15 ms in-process (#389) and the hook's cost is spawning a client and connecting; a 6 ms native spawn plus an LRU query cache (already in `embedder.py`) cover it. Speculating on partial prompts spends embeddings on text that changes. |
