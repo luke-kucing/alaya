@@ -3,6 +3,56 @@
 All notable changes to `alaya-mcp`. Versions follow [semantic versioning](https://semver.org/); while
 the major version is 0, a minor bump may break compatibility.
 
+## 0.8.0 — 2026-12-27
+
+### Upgrade notes
+
+- **Search stays fast as the vault grows** (`index/store.py`, `index/reindex.py`): the LanceDB index
+  is now compacted after a full reindex and every 100 note writes. Before, every write left a fragment
+  that each query scanned, so recall at 5,000 notes took 187 ms instead of 34 ms. Existing indexes are
+  compacted on the next reindex or after 100 writes. Old versions are removed after LanceDB's default
+  7-day retention, so disk use drops a week later. (#387)
+- **`memory_recall` runs graph expansion for multi-hop questions by default**: `graph_expand` now
+  defaults to unset. It turns on for questions that reach the answer through an unnamed linked note
+  ("the service that incident X hit"); pass `true` or `false` to force it. (#364, #368)
+- **`memory_recall` output changed**: each note's header shows its date when it has one (#370). A
+  note's share of the budget now holds its best chunk plus the turns or paragraphs that match the
+  query, in document order with `…` between gaps (#377, #393). The response never exceeds
+  `budget_tokens` (two small overruns fixed).
+
+### Added
+
+- **`min_score` abstention** for `memory_recall`: return nothing when no hit's reranker relevance
+  reaches it. Off by default; see docs/benchmarks/longmemeval.md for calibration. (#331, #336)
+
+### Fixed
+
+- **Recall quality**:
+  - A note's 2nd and 3rd chunks rank by decayed score instead of a fixed penalty, so strong evidence
+    fits the budget. LongMemEval evidence in a 2k context goes from 0.78 to 0.90. (#365, #369)
+  - For "current" questions, the newer of two close notes about the same entity leads (#346, #351).
+  - Dream fact cards are dated by `valid_from`, not consolidation time (#361).
+- **Graph**:
+  - PPR expansion reaches 2-hop notes (#339, #352).
+  - Same-stem Obsidian links resolve (#340, #349).
+  - `search_notes` graph expansion uses the backend's link resolution (#338, #341).
+  - Folder-qualified, case-insensitive wikilinks resolve in `vault_graph` and graph RAG (#328, #330).
+- **Memory**:
+  - A note that supersedes another never expires (#344, #348).
+  - `memory_dream` offers earlier notes as supersession candidates, searched per sentence (up to 6
+    per note) and with a value-replacement rule. Dream recall goes from 0.52 to 0.86 with precision
+    1.0 on the outdated-facts eval. (#345, #354, #367, #371)
+
+### Benchmarks
+
+- New evals: abstention (#331), running costs (#332), outdated facts (#333), a seeded note vault
+  (#334), and end-to-end answer accuracy with a reader and a judge (#335). The reader and judge can
+  run through local `claude` / `agy` CLI logins (#363).
+- First full answer-accuracy runs (Claude Haiku reader, Gemini judge, 2k context): LongMemEval-S
+  78.6%, LoCoMo 80.3%, which is 93% of the full-context score with about 9× fewer tokens. See
+  docs/benchmarks/accuracy.md. (#375)
+- Why recall slowed with vault size: docs/benchmarks/recall-scaling.md (#387).
+
 ## 0.7.0 — 2026-12-03
 
 ### Upgrade notes

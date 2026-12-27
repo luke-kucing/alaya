@@ -20,6 +20,9 @@ _TABLE_NAME = "notes"
 # and pa.ArrowInvalid (schema mismatch). We catch these specifically
 # so programming errors (TypeError, KeyError, etc.) still propagate.
 _STORE_ERRORS = (OSError, ValueError, pa.ArrowInvalid)
+# Note writes between compactions. LanceDB leaves one fragment per write and every query scans
+# them all, so an uncompacted 5k-note index answered in 187 ms instead of 34 ms (#387).
+_COMPACT_EVERY = 100
 
 
 # Bump to force existing indexes through one full reindex on next start.
@@ -71,6 +74,7 @@ class VaultStore:
         self._init_lock = threading.Lock()
         self._needs_reindex: bool = False
         self._fts_ready: bool = False
+        self._writes_since_compact = 0
 
     def _connect(self) -> Any:
         if self._db is None:
@@ -174,6 +178,24 @@ class VaultStore:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(str(_INDEX_FORMAT))
         self._write_sparse_marker(resolve_sparse_model() or "")
+
+    def note_written(self) -> None:
+        """Count one note write; compact every ``_COMPACT_EVERY`` writes."""
+        with self._init_lock:
+            self._writes_since_compact += 1
+            due = self._writes_since_compact >= _COMPACT_EVERY
+        if due:
+            self.compact()
+
+    def compact(self) -> None:
+        """Merge write fragments and refresh indexes (#387). Old versions go after LanceDB's default retention."""
+        try:
+            with get_path_lock(Path(self.db_path) / "upsert.lock"):
+                self._get_table().optimize()
+            with self._init_lock:
+                self._writes_since_compact = 0
+        except _STORE_ERRORS as e:
+            logger.warning("Index compaction failed (search stays correct, just slower): %s", e)
 
     def take_needs_reindex(self) -> bool:
         """Return and clear the needs_reindex flag. Thread-safe via _init_lock."""
@@ -359,6 +381,7 @@ def upsert_note(
         if not chunks:
             if sparse_encoder is not None:
                 store.sparse_index.delete_note(path)
+            store.note_written()
             return
 
         # Check if the table has the embedding_model column (absent on old schemas)
@@ -385,6 +408,7 @@ def upsert_note(
             rows.append(row)
 
         table.add(rows)
+        store.note_written()
 
         if sparse_encoder is not None:
             try:
@@ -411,6 +435,7 @@ def delete_note_from_index(path: str, store: VaultStore) -> None:
     try:
         table = store._get_table()
         table.delete(f"path = '{_sq(path)}'")
+        store.note_written()
     except _STORE_ERRORS as e:
         logger.warning("Failed to delete %s from index: %s", path, e)
     from alaya.index.sparse import resolve_sparse_model
@@ -463,6 +488,7 @@ def update_metadata(
         else:
             table.delete(f"path = '{_sq(old_path)}'")
             table.add(updated)
+        store.note_written()
     except _STORE_ERRORS as e:
         logger.warning("Failed to update metadata for %s: %s", old_path, e)
 

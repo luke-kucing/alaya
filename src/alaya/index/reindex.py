@@ -98,6 +98,10 @@ def reindex_all(vault_root: Path, store=None) -> ReindexResult:
         logger.warning("Failed to clean up stale index entries: %s", e)
         cleanup_ok = False
 
+    # Merge the per-note write fragments before the first query pays for them (#387).
+    if (chunks_created or notes_deleted) and hasattr(store, "compact"):
+        store.compact()
+
     # Build FTS index up front so the first search query doesn't pay index build latency.
     if chunks_created > 0:
         store.ensure_fts_index()
