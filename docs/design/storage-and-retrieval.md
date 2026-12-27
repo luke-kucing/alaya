@@ -284,7 +284,7 @@ Hybrid and custom do not fsync per commit, and their per-chunk work (tantivy doc
 What the numbers say:
 
 - **Readers scale with processes for the hybrid**, from 165 to 3,280 reads/s at p95 18 ms. That is tantivy searchers plus a read-only scan, with no shared lock. These reads used precomputed query vectors (`bench_store.py`), so they are scan rates; real recall is bounded by the 7.3 ms query embed. SQLite readers scale too (26 → 425/s), but each one pays for FTS5.
-- **Reader processes slow the hybrid's writer, cause unknown.** This is supporting evidence for one server, not the reason (the reason is the next-but-one bullet's duplicated tiers). Writer alone: 512 writes/s (50% re-upserts). With 1 / 8 / 32 reader processes: 337 / 160 / 47. It drops a third with a single reader on 18 cores, so it is not simply CPU. Two candidates:
+- **Reader processes slow the hybrid's writer, cause unknown.** This is supporting evidence for one server, not the reason (the reason is duplicated resident tiers and cross-process invalidation, in the stdio bullet below). Writer alone: 512 writes/s (50% re-upserts). With 1 / 8 / 32 reader processes: 337 / 160 / 47. It drops a third with a single reader on 18 cores, so it is not simply CPU. Two candidates:
   - readers reloading tantivy every 0.5 s while the writer commits and merges segments;
   - readers re-mmapping the growing f32 arena on every query.
 
