@@ -1,0 +1,9 @@
+[package]
+name = "irohspike"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+iroh = "1.7.0"
+tokio = { version = "1.55.0", features = ["full"] }

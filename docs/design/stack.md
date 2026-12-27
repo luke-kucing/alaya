@@ -1,0 +1,250 @@
+# Tech stack for the port (#399)
+
+**Companion to [storage-and-retrieval.md](storage-and-retrieval.md) (#389), which measured the store, vector search, BM25 and the graph. This doc covers every other layer of the Rust port (#388).**
+
+Measured on alaya `main` (`c62475f`), 2026-12-27.
+- Machine: Apple M5 Pro (6 super + 12 performance cores, 64 GB), macOS 26. Rust 1.100, Python 3.12.
+- Scripts are in `tests/eval/design/stack/` ([Reproduce](#reproduce)). Nothing in `src/` changed, and no LLM calls were made: every quality number is a retrieval metric.
+- Every claim is either **measured** on this machine or marked **survey only**, with a source.
+
+TIMING_NOTE
+
+## The decisions
+
+| layer | choice | runner-up | the numbers that decide it | risks |
+|---|---|---|---|---|
+DECISION_ROWS
+
+### What changes in the #389 design
+
+CHANGES_389
+
+### Stack list for #388 (replaces the one in the issue)
+
+STACK_388
+
+## 1. Embedder: runtime, quantization, model
+
+### Method
+
+- **Corpus:** the #389 corpus (the first 50,000 LongMemEval-S rounds, `embed_corpus.rounds`, seed 0) **plus the 2,662 rounds of every gold session it leaves out**: 52,662 chunks (`corpus.py`). The plain 50k covers all the gold evidence of only 156 of the 470 answerable questions; with the supplement all 470 are scored.
+- **Evidence is labelled by position, not substring:** a round is evidence when it holds a gold `has_answer` turn (round = turn index // 2). Chunks are cut at 1,000 characters, so the 80-character substring match in `longmemeval/run.py` would miss assistant-side evidence.
+- **Metrics** (`score.py`), over the 470 questions, dense-only and hybrid:
+  - `recall_any@10`: a gold session among the top-10 chunks;
+  - `ev_hit@10`: a gold evidence round in the top 10;
+  - `ev_all@10` / `ev_all@50`: every gold evidence round in the top 10 / 50 (count and list questions need them all, #376);
+  - hybrid: BM25 top-50 (`bm25s`) + dense top-50, min-max normalised, vector weight 0.7 (a proxy for today's per-model fusion);
+  - `d_ev_hit`: paired difference against fp32 with a 95% interval (±1.96 standard errors).
+  
+  **These are relative numbers.** The pooled 52k corpus is far harder than one question's own ~50-session haystack, so they are not comparable to the per-question `evidence_hit` (0.700) in `models.py`.
+- **Drift** (variants of today's model only): `cos_doc` = mean cosine of the same chunk against fp32; `ov10` = top-10 overlap with fp32 when the variant embeds both sides; `ov10_qonly` = the variant embeds only the queries, against the fp32 corpus (a switch with no re-embed).
+- **`bin3_rec10`:** the #389 three-stage scan (sign bits top-1,000 → int8 top-50 → f32) against the model's own exact top-10, i.e. how well the model survives binary codes.
+- **Parity gate before any quantization claim:** each runtime embedded 64 chunks and all 470 questions with production's prefixes (`title: none | text: `, `task: search result | query: `). Cosine against fastembed fp32 below ~0.99 means a pooling or projection mismatch, not drift.
+- **Baseline fp32 vectors:** rows 0-49,999 are the coordinator's `embed_corpus --n 50000` run (alaya's own `embed_chunks`), checked against an independent embed of the first 64 rows (cosine 0.99999988); the supplement and the queries were embedded here with the same functions (`base_join.py`).
+
+### Parity: which runtimes compute today's vectors
+
+64 chunks and 470 questions per runtime, cosine against fastembed fp32 (production).
+
+| runtime / file | doc cos min / mean | query cos min / mean | verdict |
+|---|---:|---:|---|
+| ONNX Runtime CPU, `model.onnx` fp32 (Python and Rust `ort`) | 1.0000 / 1.0000 | 1.0000 / 1.0000 | equivalent |
+| ONNX Runtime CPU, `model_fp16.onnx` | 1.0000 / 1.0000 | 1.0000 / 1.0000 | equivalent on CPU (ORT computes in fp32) |
+| ONNX Runtime CPU, `model_quantized.onnx` (int8) | 0.9869 / 0.9897 | 0.9900 / 0.9947 | drift (int8) |
+| ONNX Runtime CPU, `model_q4.onnx` | 0.9507 / 0.9613 | 0.9581 / 0.9737 | drift (q4) |
+| ONNX Runtime **CoreML EP**, fp32, default options | **NaN** | **NaN** | broken: fp16 activations overflow (the model card says EmbeddingGemma does not support fp16 activations) |
+| ONNX Runtime CoreML EP, q4 | -0.077 / -0.021 | 0.247 / 0.464 | broken |
+| ONNX Runtime CoreML EP, MLProgram, CPUAndGPU, no low-precision accumulation | 1.0000 / 1.0000 | – | equivalent, but **1.7 s per query**: dynamic shapes recompile ("unbounded dimension is not supported") |
+| llama.cpp, `ggml-org/embeddinggemma-300M-GGUF` Q8_0 (Metal and CPU) | 0.9995 / 0.9998 | 0.9984 / 0.9999 | equivalent |
+| llama.cpp, Q8_0 requantized to Q6_K / Q5_K_M / Q4_K_M / Q4_0 | 0.998 / 0.994 / 0.979 / 0.953 (min) | 0.997 / 0.995 / 0.978 / 0.959 | drift |
+| llama.cpp, `unsloth` F32 / Q4_0, `ggml-org` QAT Q4_0 / Q8_0 GGUFs | -0.08 / 0.003 | -0.09 / 0.00 | **not equivalent: these GGUFs lack the `dense_2` / `dense_3` projection tensors** (only the ggml-org Q8_0 file has them) |
+| EmbeddingGemma 2: llama.cpp Q8_0 / BF16, ONNX fp32 / int8 / q4 vs sentence-transformers bf16 | 0.998 (Q8_0); ONNX int8 0.9999, q4 0.970 vs BF16 GGUF | 0.998 | equivalent (q4 drifts) |
+
+The QAT checkpoints (`google/embeddinggemma-300m-qat-q4_0-unquantized`) are gated and not accessible to this account, and the public QAT GGUFs lack the projection, so **quantization-aware q4 was not measured**.
+
+### Quality: drift and gold evidence (52,662 chunks, 470 questions)
+
+GOLD_TABLE
+
+What the numbers say:
+
+GOLD_NOTES
+
+### Cost: load, latency, RSS, ingest
+
+EMBED_TIMING
+
+### Decision
+
+EMBED_DECISION
+
+## 2. Language
+
+| | choice | runner-up | what decides it | risks |
+|---|---|---|---|---|
+| Language | **Rust; native libraries in-process through FFI** (ONNX Runtime or llama.cpp, SQLite) | Go | tantivy (BM25, 3.2 ms at 50k notes in #389) and iroh (p2p) exist only in Rust; `ort`, `rusqlite` and `llama-cpp-2` bind C/C++ cleanly; rmcp serves MCP (§3). Go has the Tier 1 MCP SDK but no BM25 engine with block-max WAND and only a third-party iroh port. | rmcp is not a Tier 1 SDK; its 2026-07-28 support is beta. The protocol surface is small, so keep conformance tests in our own suite. |
+
+- **Go:** the official SDK (v1.7) is Tier 1 and speaks 2026-07-28 ([go-sdk releases](https://github.com/modelcontextprotocol/go-sdk/releases), survey only). Everything else would be cgo: ONNX Runtime, SQLite and a BM25 engine. Rejected on the storage and p2p libraries.
+- **Zig / C++:** no tantivy, no iroh, no maintained MCP SDK. Every layer becomes our code or C++ FFI. Rejected.
+- **Rust with a native sidecar** (e.g. `llama-server` for the embedder): costs a process, a localhost hop per query and a second resident model, and buys isolation the C ABI already gives. Kept only as an option for GPU bulk ingest (§1), not for the query path.
+- **Rattle** (Anthropic, released 2026-12-17): a research preview that is unmaintained, accepts no contributions, targets x86-64 Linux only and has no package registry ([coverage](https://pbxscience.com/anthropic-open-sources-rattle-a-rust-like-language-built-to-prove-code-correct/), survey only). Nothing changes the earlier ruling.
+
+## 3. MCP framework
+
+| | choice | runner-up | what decides it | risks |
+|---|---|---|---|---|
+| Server SDK | **rmcp 3.17** (official Rust SDK) | `rust-mcp-sdk` 2.0 (third-party; implements 2026-07-28 fully; survey only) | Measured with a one-tool rmcp stdio server (`rust/src/bin/mcp.rs`, `mcp_client.py`): **spawn → `initialize` response MCP_INIT ms, `tools/call` round trip MCP_CALL ms** (p50, 200 calls, a 2 KB reply). Today's Python server, same harness: **PY_INIT ms** spawn → `initialize`. | Not a Tier 1 SDK; the [2026-07-28 spec post](https://blog.modelcontextprotocol.io/posts/2026-07-28/) says the Rust SDK supports it "in beta". |
+| Transport | **Streamable HTTP, stateless (2026-07-28), on the one server per data dir; stdio as a thin forwarder** | one server process per stdio client | #389 chose one process per data directory. The 2026-07-28 spec retires `initialize` and `Mcp-Session-Id` (any request can reach any instance), so a stdio launcher can forward each JSON-RPC line unchanged. | Older clients still send `initialize`; rmcp serves both modes (legacy session mode). |
+| Attach | stdio launch → connect to the data dir's server over a **Unix domain socket** (a named pipe on Windows); start it if absent (a lock file names the owner) | localhost TCP | No port allocation; file permissions are the auth for local clients. A forwarder costs one more ~ms-scale process spawn, measured above for a Rust binary. | Windows needs its own pipe path. |
+
+The 2026-07-28 spec also deprecates the HTTP+SSE transport with a one-year off-ramp, and makes `Mcp-Method` / `Mcp-Name` headers mandatory on streamable HTTP (survey only).
+
+## 4. Note parsing
+
+### YAML frontmatter
+
+Nineteen hand-written cases (`yaml_cases.py`): the AGENTS.md checklist (`title: Meeting: Q3 plan`, a value with `\n` that tries to inject a key, 300-char titles, no-frontmatter notes with a mid-body `---`), plus CRLF, comments, duplicate keys, a tab after the colon, block scalars, an indented stray key, an unclosed block and an empty block. The oracle is today's `parse_frontmatter` (what a reader recovers) and `set_frontmatter_field` (a one-field edit).
+
+Does each crate parse the block, and does it recover today's `title`? (`rust/src/bin/yaml.rs`; 17 cases have a block.)
+
+| case | saphyr 0.5 | yaml-rust2 0.13 | serde_yaml_ng 0.10 | serde_norway 0.9 | yaml_serde 0.10 | serde-saphyr 3.2 | yaml-edit 0.3 |
+|---|---|---|---|---|---|---|---|
+| `title: Meeting: Q3 plan` (+ other keys) | err | err | err | err | err | err | **ok, title recovered** |
+| `title: Meeting: Q3 plan` (only key) | err | err | err | err | err | err | **ok** |
+| duplicate `title:` keys | err | err | ok (last wins, like PyYAML) | ok | ok | err | ok (first wins) |
+| tab after the colon | ok | err | ok | ok | ok | ok | ok |
+| indented stray key | err | err | err | err | err | err | ok |
+| the other 12 (CRLF, comments, block scalar, flow/block tags, nested relations, unicode, 300-char title, empty, …) | ok | ok | ok | ok | ok | ok | ok |
+| **parsed / title matches the oracle** | 13 / 13 | 12 / 12 | 14 / 14 | 14 / 14 | 14 / 14 | 13 / 13 | **17 / 16** |
+| parse µs per typical block | YAML_US | | | | | | |
+
+Every spec-conforming parser rejects `title: Meeting: Q3 plan` (a plain scalar may not contain `: `), so with any of them the port keeps today's three-step reader: strict parse, then re-quote bare values and retry, then a key/value fallback. `yaml-edit` is a lossless, error-recovering rowan syntax tree: it reads the malformed line as today's fallback does, in one step.
+
+One-field edits (set `title`, add `status`), byte-for-byte:
+
+| | result |
+|---|---|
+| Rust port of `set_frontmatter_field` (line splicer, value JSON-encoded) | **18 / 19 identical to the Python oracle**; the 19th is CRLF, where the oracle is wrong (below) and the port keeps `\r\n` |
+| `yaml-edit` round trip (parse → print, no edit) | **17 / 17 byte-identical**, malformed cases included |
+| `yaml-edit` `set("title", …)`: every byte outside the `title` line unchanged | 15 / 17; the two misses are correct edits my check was too strict for (a block with no trailing newline gains one; an empty block) |
+| `yaml-edit` setter with hostile values (`Meeting: Q3 plan`, `evil\ntags: [pwn]`, `# not a comment`, `[[Note#H\|alias]]`, `- dash`, `'quote`) | 6 / 6 read back as the same single string: it quotes or uses a block scalar as needed, so no key injection |
+| edit cost | line splicer SPLICE_US µs per edit |
+
+**Decision.** **`yaml-edit` for reads and surgical edits**, with the line splicer as the fallback when it reports errors on a key it must rewrite. It is the only candidate that reads `title: Meeting: Q3 plan` without a second pass and that edits a field while leaving every other byte (comments, quoting, malformed lines) intact. Runner-up: **saphyr** (spec-strict, maintained, fast) behind today's re-quote-and-retry reader, plus the line splicer for edits. Risks: `yaml-edit` is 0.3.x with one main maintainer (Apache-2.0, [jelmer/yaml-edit](https://github.com/jelmer/yaml-edit)); its lenient reading differs from PyYAML on duplicate keys (first wins, PyYAML last wins). Pin it, and make the 19 cases above part of the port's conformance suite. `serde_yaml` itself is archived; its forks (`serde_yaml_ng`, `serde_norway`, `yaml_serde`) all reject the malformed cases, so they buy nothing here.
+
+**Two bugs in today's Python, found by the oracle run** (the port must not copy them):
+- `set_frontmatter_field` on a CRLF note drops the opening fence's `\r` and, when it appends a key, glues it to the previous line's `\r`: `---\r\ntitle: T\r\ndate: 2026-01-01\r\n---` + add `status` gives `---\ntitle: T\r\ndate: 2026-01-01\rstatus: "done"\n\n---\r\n`, with a blank line inside the frontmatter. The Rust splicer keeps the note's line ending.
+- Replacing `title` when the next line is indented (`title: T` / `  stray: indented`) deletes the indented line, because the splicer treats it as a continuation of the old value. In YAML that line is an error either way; today's reader recovers `stray` as a key, so the edit loses data the reader showed.
+
+### Markdown: sections and wikilinks
+
+One adversarial note (`rust/src/bin/md.rs`): `[[Note]]`, `[[Note#Heading]]`, `[[Note|alias]]`, `[[folder/Target#Sec|alias]]`, an embed `![[diagram.png]]`, an escaped `\[[not a link]]`, a link inside a fenced code block, one inside inline code, a `---` rule, a closed ATX heading (`### Third ###`) and a setext heading.
+
+| parser | wikilinks extracted | headings |
+|---|---|---|
+| today: `alaya.vault.WIKILINK_RE` | Note ×3, folder/Target, diagram.png, **not a link, in code block, in inline code**, Final | (separate fence-aware line scanner) |
+| pulldown-cmark 0.13 (`ENABLE_WIKILINKS`) | Note, Note#Heading, Note, folder/Target#Sec, !diagram.png (embed flagged), Final | Top, Section two, Third, Setext heading |
+| comrak 1.4 (`wikilinks_title_after_pipe`) | Note, Note#Heading, Note, folder/Target#Sec, diagram.png, Final | same 4 |
+| markdown-rs 1.0 | no wikilink construct | same 4 |
+| µs per 2.8 KB note | regex MD_US_REGEX · pulldown-cmark MD_US_PULLDOWN · comrak MD_US_COMRAK · markdown-rs MD_US_MDRS | |
+
+**Today's regex turns three non-links into graph edges**: the escaped link, the one in a code block and the one in inline code. Both CommonMark parsers skip them.
+
+**Decision.** **pulldown-cmark** (MIT, the parser rustdoc and mdBook use): native wikilinks with the `#heading` and `|alias` kept in the destination for the adapter to split, embeds flagged as images, headings with byte offsets for sections, code-aware, and the fastest real parser here. The Markdown adapter strips `#…` and resolves zk title links or Obsidian filename links as today. Runner-up: comrak (a full AST, about 2× slower). Risk: none notable; the regex stays as the reference in the conformance suite, minus the three false edges.
+
+## 5. Storage engines newer than #389 tested
+
+CATALOG_SECTION
+
+## 6. Search libraries and SIMD
+
+| | choice | runner-up | what decides it | risks |
+|---|---|---|---|---|
+| BM25 | **tantivy 0.27** (unchanged from #389) | SQLite FTS5 | #389: 3.2 ms vs 84 ms top-50 at 50k notes (block-max WAND vs no top-k pruning). Newer Rust BM25 crates (`bm25x` 0.3, `anda_db_tfs` 0.5) are young single-purpose libraries without a segment/merge story (survey only). | BM25 parity with today's LanceDB FTS (#389 open question 10). |
+| Learned sparse (#391, if it ships) | **Seismic** (`seismic` 0.2.1, Rust; ECIR 2026 work on forward-index compression) | a postings arena of our own, or tantivy with custom term weights | Built for SPLADE-style vectors with sub-ms single-thread queries on MS MARCO ([pyseismic-lsr](https://pypi.org/project/pyseismic-lsr/), survey only). #389 measured numpy postings at 0.6-2.2 ms over 250k chunks, so the query side is cheap either way; the cost is the 29-35 ms per chunk encoder. | 0.x crate; only needed if #391 ships. |
+| Binary / int8 scan | **Plain Rust: `u64::count_ones` for Hamming, a plain loop for int8**, NumKong (ex-SimSIMD, `numkong` 7.8) only if a profile asks | NumKong | SCAN_RESULT | NumKong is a C library behind FFI with a large kernel surface; the plain loops autovectorize. |
+
+## 7. Graph
+
+GRAPH_TABLE
+
+| | choice | runner-up | what decides it | risks |
+|---|---|---|---|---|
+| Online PPR | **Our own CSR + power iteration** (the #389 design; ~60 lines, `graph.rs`) | petgraph | petgraph 0.8's `page_rank` is O(V²·deg) per iteration: for every node it scans every node's out-edges looking for an edge to it (source, `algo/page_rank.rs`), and it has no personalized variant. Measured above. | – |
+| Offline analytics (#395): Leiden | **igraph (C core) in the offline sidecar**, or a Rust Leiden port of graspologic-native's core if it must be in-process | graspologic-native (Rust core, Python binding) | LEIDEN_RESULT | graspologic-native is in maintenance; igraph is GPL-2.0, which is fine in a separate sidecar process but not linked into the binary. |
+| PageRank, betweenness, paths, link prediction | **On our CSR snapshot**, hand-written (each is tens of lines on a CSR), petgraph only for BFS/Dijkstra conveniences | `graphrs`, `rustworkx-core` (survey only) | The CSR is already resident (#389); copying it into a petgraph `Graph` costs memory for algorithms we can write directly. | – |
+| GNN (link prediction, node embeddings) | **Optional offline sidecar: PyTorch Geometric** on the CSR snapshot, results written back as derived attributes | cuGraph (NVIDIA-only) | Survey only. #395 is offline; a GNN never sits on the query path. PyG runs on CPU and Apple MPS; cuGraph needs CUDA. | A Python sidecar for an optional feature. |
+
+## 8. Token counting
+
+2,000 corpus chunks (`micro.rs`):
+
+TOKEN_TABLE
+
+| | choice | runner-up | what decides it | risks |
+|---|---|---|---|---|
+| Token counting | **The reader model's own tokenizer when it is public** (HF `tokenizers` for open models, `tiktoken-rs` for OpenAI readers); **for Claude, a per-model calibration factor on `o200k_base`** fitted once against Anthropic's token-counting endpoint and stored in config | `chars / 4` | Budgets are the headline metric (token efficiency), so they must be counted in the reader's tokens. Claude has no public tokenizer; a calibrated local count keeps recall offline and fast. TOKEN_DECIDE | Calibration drifts when the reader model changes; re-fit per model id. |
+
+## 9. p2p and sync (#397): a spike
+
+A small spike (`rust-iroh/`), not a build: two iroh 1.7 endpoints in one process, relays disabled, dialing by public key plus direct address. IROH_RESULT
+
+| | choice | runner-up | what decides it | risks |
+|---|---|---|---|---|
+| Transport | **iroh 1.x** (QUIC, dial by public key, hole punching and relays) | libp2p | iroh core reached 1.0 in 2026 and is at 1.7.0; key-addressed endpoints match the author keys in the #389 event log. Spike numbers above. | The protocol crates are still 0.x: iroh-blobs 0.105, iroh-docs 0.101, iroh-gossip 0.103 (`cargo info`). Pin them. |
+| Replicating memory | **Our signed event log as a grow-only set of content ids**, reconciled by range-based set reconciliation (the technique iroh-docs uses) | iroh-docs as the store | #389 already makes events append-only, content-addressed and signed, so a set union is the merge. iroh-docs would add a second store beside the catalog. | "Forget" semantics for replicated events (#389 open question 9). |
+| Note text CRDT | **None by default.** Loro 1.21 only if two peers must co-edit one note | Automerge 0.13, Yrs 0.28 | Notes are files with one writer; events replicate, not text. Loro is MIT and Rust-native (its own benchmarks, [loro.dev](https://loro.dev/docs/performance/native), survey only). | A CRDT would store note text twice. |
+| Clock | **Hybrid logical clock** per event: `uhlc` 0.9 (EPL-2.0 OR Apache-2.0) or ~50 lines of our own | – | Orders events across peers without trusting wall clocks. | – |
+| Ids and signatures | **BLAKE3** content ids, **ed25519-dalek 3.0** signatures | – | Measured: CRYPTO_RESULT. Against a 28 ms chunk embedding, both are free. | – |
+
+## 10. Distribution
+
+| | choice | runner-up | what decides it | risks |
+|---|---|---|---|---|
+| Binary | **One Rust binary per target, ONNX Runtime linked statically** (`ort`'s prebuilt static libraries) | ONNX Runtime shipped as a dylib | Measured: the bench `embed` binary (`ort` + ONNX Runtime + `tokenizers` + `model2vec-rs`, release, unstripped) is **36 MB** and links only system libraries (`otool -L`: libc++, libSystem, Foundation, CoreML, libiconv). The iroh spike alone is 16 MB, the rmcp server 3-4 MB class. | `ort` 2.0 is still a release candidate (rc.15). Prebuilt targets: macOS arm64/x64, Linux x64/arm64, Windows x64 ([ort docs](https://docs.rs/crate/ort/latest), survey only; not cross-compiled here). |
+| Cross-compiling | `cargo build` on native CI runners per OS | `cargo-zigbuild` for Linux from macOS | ONNX Runtime (or llama.cpp) and SQLite are C/C++; native runners avoid C++ cross toolchains. | Windows mmap and fsync semantics are untested (#389 open question 11). |
+| Model | **Downloaded on first use into the data dir, pinned by BLAKE3 hash, never bundled** | bundled in the binary | The model is 230-1,240 MB depending on precision (§1); bundling it multiplies every release by every target. BM25 can serve the first recall while it downloads or loads (Novel ideas). | Offline installs need `--model-path`. |
+| `ort` default on macOS | **Pin the CPU execution provider** | `ort`'s default device policy | **`ort` 2.0's default policy (`MaxEfficiency`) registers CoreML on macOS**, and CoreML gives NaN for embeddinggemma (§1). Our first Rust runs went through CoreML without asking: EmbeddingGemma 2 failed with a CoreML shape error and LEAF ran several times slower, until `with_auto_device(PreferCPU)`. | A silent quality failure if left at the default. |
+
+## Novel ideas
+
+| idea | measured? | verdict |
+|---|---|---|
+| **Static embedder** (model2vec `potion-retrieval-32M`): µs queries | yes | **Reject as the main embedder.** Queries cost POTION_Q µs, but `ev_hit@10` drops 0.134 dense-only and 0.100 hybrid against fp32 (±0.04), and hybrid potion (0.470) is below **BM25 alone (0.570)**. Where a model-free fallback is needed, BM25 is the better one. |
+| **Quantize only the query encoder**, keep fp32 document vectors (no re-embed) | yes | **Adopt for the query side if its latency wins.** int8 / Q4_K_M / Q4_0 query encoders against the fp32 corpus: `ev_hit@10` +0.002 / +0.002 / +0.004 (±0.009-0.014), top-10 overlap 0.96 / 0.93 / 0.90. ORT q4 queries: -0.013 ±0.017. |
+| **Asymmetric small query encoder** (MongoDB LEAF `mdbr-leaf-ir`, 23M, aligned to `snowflake-arctic-embed-m-v1.5`) | yes | LEAF_VERDICT |
+| **BM25-first cold start**: serve recall from tantivy until the embedder is loaded | partly (BM25 quality measured) | **Adopt.** BM25 alone scores `ev_hit@10` 0.570 here, the same as fp32 hybrid (0.570) and above fp32 dense-only (0.496); `recall_any@10` 0.645 vs 0.662 hybrid. Starting the server, opening tantivy (#389: tens of ms) and answering with BM25 meets the 1 s first-recall target whatever the model load costs; dense joins when the model is ready. |
+| **Binary-native embedders** (models trained for 1-bit codes) | yes, for the models in hand | **Not needed.** The three-stage scan keeps the model's own top-10 at `bin3_rec10` 0.990-0.998 for every model tested (fp32 gemma 0.998); a model trained for binary codes has at most 0.002 to gain at this scale. |
+| **EmbeddingGemma 2** (2026-09, Apache 2.0, 8K context, MRL, multimodal) | yes | EG2_VERDICT |
+| **Late chunking / contextual chunk embeddings** (#380) | no | **Revisit with #380 on a long-context model.** EmbeddingGemma 1 truncates at 2,048 tokens; EmbeddingGemma 2's 8K context makes late chunking of whole notes possible. alaya already has `late_chunking.py` for jina-v3. |
+| **GPU / Neural Engine for ingest** | yes | GPU_VERDICT |
+| **Speculative recall for the #386 prompt hook** | no (arithmetic) | **Not worth it.** The whole default recall is ~12-15 ms in-process (#389) and the hook's cost is spawning a client and connecting; a 6 ms native spawn plus an LRU query cache (already in `embedder.py`) cover it. Speculating on partial prompts spends embeddings on text that changes. |
+| **WASM plugins for source adapters** (code, PDF, chat) | no | **Adopt for third-party adapters only**, on wasmtime 52 with the component model (a WIT interface: `bytes → chunks, edges, meta, source_date`). Adapters run on the write path, off the query path, so WASM overhead is irrelevant; first-party adapters stay native Rust. Extism 1.42 is the simpler bytes-in/bytes-out alternative. Survey only. |
+| **2026 agent-memory work** | no | HIPPOCAMPUS ([arXiv 2602.13594](https://www.arxiv.org/pdf/2602.13594)) replaces dense vectors with binary signatures over token streams: consistent with the binary-first scan, but its signatures are random-indexing, not neural. True Memory ([arXiv 2605.04897](https://arxiv.org/pdf/2605.04897)) runs agent memory as one SQLite file on edge devices: the same catalog-centred shape as #389. Neither changes the design. Survey only. |
+
+## Not run, and caveats
+
+CAVEATS
+
+## Reproduce
+
+```bash
+export ALAYA_DESIGN_WORK=/tmp/alaya-design      # scratch: vectors, models, stores (several GB; delete afterwards)
+export ALAYA_LME_DATA=tests/eval/longmemeval/data/longmemeval_s_cleaned.json
+P="uv run --no-sync python -m tests.eval.design"
+$P.embed_corpus --n 50000                        # #389's 50k fp32 vectors (~25 min)
+$P.stack.corpus                                  # 52,662-chunk labelled corpus (50k + gold supplement)
+$P.stack.base_join --shared $ALAYA_DESIGN_WORK   # fp32 baseline for all 52,662 rows
+$P.stack.embed --variant gguf-q8 --batch 64      # one fresh process per variant; see VARIANTS in embed.py
+$P.stack.embed --variant ort-q4 --sample 2000    # sampled: timing + query-only drift
+uv run --no-sync --with bm25s python -m tests.eval.design.stack.score
+$P.stack.yaml_cases                              # oracle cases for the YAML bench
+cd tests/eval/design/stack/rust && CARGO_TARGET_DIR=$ALAYA_DESIGN_WORK/target cargo build --release
+#   bins: embed (ort / model2vec-rs cold+warm), yaml, md, micro (scan, tokens, crypto), graph, mcp
+uv run --no-sync python tests/eval/design/stack/mcp_client.py -- $ALAYA_DESIGN_WORK/target/release/mcp
+uv run --no-project --with pyturso --with libsql --with duckdb --with numpy python tests/eval/design/stack/catalog.py 20000
+uv run --no-project --with graspologic-native --with igraph python tests/eval/design/stack/leiden.py
+cd tests/eval/design/stack/rust-iroh && cargo run --release
+```
+
+The requantized GGUFs come from `llama-quantize --allow-requantize embeddinggemma-300M-Q8_0.gguf eg300m-rq-<type>.gguf <type>` into `$ALAYA_DESIGN_WORK/models`. llama.cpp variants need `llama-server` on `PATH` (build 12774 here). Benchmark-only dependencies come in through `uv run --with` or the scratch Cargo crates; runtime dependencies are unchanged.
