@@ -29,6 +29,10 @@ def view(name: str) -> str:
     key, cols = VIEWS[name]
     latest: dict[tuple, dict] = {}
     for row in read_jsonl(WORK / f"{name}.jsonl"):
+        if name == "vectors":
+            if "simsimd threads=" in row.get("method", ""):
+                continue  # early rows: simsimd ignores threads= for a single query; superseded by the sharded scan
+            row["real"] = row.get("real") or min(row["n"], 50000)  # rows from before the field existed
         latest[tuple(row.get(k) for k in key)] = row
     return table(list(latest.values()), cols)
 

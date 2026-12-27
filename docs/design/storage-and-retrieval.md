@@ -16,15 +16,15 @@ The rule was "best", not "good enough". The requirements come from three use cas
 | component | recommended | the numbers that decide it |
 |---|---|---|
 | Source of truth | The vault, plus an append-only **signed event log** for memory writes. Every index is derived from those two. | The only costly derivation is embedding: 28 ms per chunk (`bench_pipeline`). A rebuild is safe, just slow. |
-| Durable index store | **Hybrid.** One SQLite catalog (WAL, one transaction per write batch) holds sources, chunks, metadata, edges, the manifest, free slots and dirty marks. Vectors live in append-only arenas beside it. tantivy holds BM25. | **Writes:** 847 notes/s at 50k notes, against 2,303 for all-in-SQLite and 38 for LanceDB with compaction. Embedding caps real ingest at ~7 notes/s anyway. **Query:** 8.6 ms (Python driver), against 200 ms for all-in-SQLite (FTS5) and 46 ms for LanceDB. **Crashes:** 0 torn notes and 0 lost acknowledged writes in 10 kills. LanceDB plus its sidecar drifted after 1 of 20 kills. |
-| Vector index | **Exact, no ANN index.** Per namespace: a 1-bit sign-code Hamming scan, then int8 rescoring of the top-1,000, then f32 rescoring of the top-50. | 768-d, one thread: **0.68 ms at 50k (real data, recall@10 0.999), 1.85 ms at 500k (0.998), 4.96 ms at 2M (0.992).** The best HNSW (faiss M=32) gets 0.32 ms at 2M with recall 0.967, but costs 6.7 GB, a 132 s build, 2.7 ms per insert and no delete. |
+| Durable index store | **Hybrid.** One SQLite catalog (WAL, one transaction per write batch) holds sources, chunks, metadata, edges, the manifest, free slots and dirty marks. Vectors live in append-only arenas beside it. tantivy holds BM25. | **Writes:** 847 notes/s at 50k notes, against 2,303 for all-in-SQLite and 33 for LanceDB with compaction. Embedding caps real ingest at ~7 notes/s anyway. **Query:** 8.6 ms (Python driver), against 200 ms for all-in-SQLite (FTS5) and 46 ms for LanceDB. **Crashes:** 0 torn notes and 0 lost acknowledged writes in 10 kills. LanceDB plus its sidecar drifted after 1 of 20 kills. |
+| Vector index | **Exact, no ANN index.** Per namespace: a 1-bit sign-code Hamming scan, then int8 rescoring of the top-1,000, then f32 rescoring of the top-50. | 768-d, one thread: **0.68 ms at 50k (real data, recall@10 0.999), 1.85 ms at 500k (0.998), 4.96 ms at 2M (0.992).** The best HNSW (faiss M=32) gets 0.51 ms at 2M with recall 0.967, but costs 6.7 GB, a 138 s build, 3.8 ms per insert and no delete. |
 | Quantization and dims | Score at 768-d. Never truncate to 256-d for the final score. | 256-d Matryoshka keeps 0.68 / 0.60 / 0.50 of the 768-d top-10 at 50k / 500k / 2M. Binary 768-d codes (96 B) are smaller than int8 256-d (256 B) and far more faithful. |
-| Tiering | **Hot** (resident): binary codes, slot table, graph CSR, tantivy dictionaries. **Warm** (mmap, OS-managed, evictable): int8 rows. **Cold** (mmap, read at most 50 per query): f32 rows. Chunk text stays in SQLite, or in the source. | 2M vectors: RSS floor 386 MB with binary hot, against 1.47 GB for int8 resident and 5.9 GB for f32 resident. Under steady random queries the warm int8 pages grow RSS to ~1.6-1.8 GB, but they are page cache and evictable. The cold f32 stage adds 3.4 ms with serial SSD reads (8.8 ms against 5.4 ms warm). |
+| Tiering | **Resident:** binary codes plus the int8 arena (mmap'd and prefetched at open), the slot table, graph CSR, tantivy dictionaries. **Cold** (mmap, at most 50 rows read per query): f32 rows. Chunk text stays in SQLite, or in the source. | 2M vectors: the working set is ~1.7 GB (binary + int8), against 5.9 GB for f32 resident, at 5.4 ms per query against 56 ms. A cold int8 tier would cost ~100 ms per query, so it is prefetched. The cold f32 stage adds 3.4 ms with serial SSD reads (8.8 ms against 5.4 ms warm). |
 | Graph | A resident CSR (out and in) plus per-node deltas, updated per write. **PPR by power iteration on the resident CSR** (identical results to today). Local push PPR only for team-size graphs. Immutable snapshots serve offline analytics (#395). | Per multi-hop query at 1k / 10k / 100k notes: today 20 / 208 / 2,705 ms; resident CSR plus power iteration **0.21 / 2.0 / 22 ms with overlap@10 = 1.0**. Local push needs eps ≤ 1e-6 to reach 0.96-0.99 overlap; that is 551k edge visits at 100k (pure Python 125 ms; native estimate ~2-5 ms). |
-| Concurrency | **One server process per data directory.** One writer thread with group commit. Readers read snapshots without locks. Readers are capped below core count, so the writer is never starved. stdio clients attach to the server, never to the files. | Hybrid store with 1 / 8 / 32 reader processes plus 1 writer: 165 / 1,108 / 3,280 reads/s at p95 10 / 13 / 18 ms. But writer throughput falls from 337 to 47 writes/s at 32 readers on 18 cores. Group commit: SQLite 2,943 → 5,915 notes/s (batch 1 → 32), LanceDB 133 → 713. LanceDB reader processes crashed when the writer compacted. |
-| Scoping | A namespace (u32) on every row, each with a replication policy (`private` / `shared` / `public`). Per-namespace arenas and BM25 indexes. Tokens map to principals; principals map to namespace grants. | One namespace holding 1% of 2M vectors: an exact scan of its own arena takes 0.53 ms with recall 1.0. A global HNSW with a filter takes 1.1 ms with recall 0.85. |
+| Concurrency | **One server process per data directory.** One writer thread with group commit. Reader threads read the writer's in-memory snapshot without locks. stdio clients attach to the server, never to the files. | Hybrid store with 1 / 8 / 32 reader processes plus 1 writer: 165 / 1,108 / 3,280 reads/s at p95 10 / 13 / 18 ms. But the cross-process writer falls from 512 writes/s alone to 337 / 160 / 47 (cause not isolated). Group commit: SQLite 2,943 → 5,915 notes/s (batch 1 → 32), LanceDB 133 → 713. LanceDB reader processes crashed after the writer's compaction with `cleanup_older_than=0`. |
+| Scoping | A namespace (u32) on every row, each with a replication policy (`private` / `shared` / `public`). Per-namespace arenas and BM25 indexes. Tokens map to principals; principals map to namespace grants. | One namespace holding 1% of 2M vectors: an exact scan of its own arena takes 0.54 ms with recall 1.0. A global HNSW with a filter takes 1.35 ms with recall 0.85. |
 | Ids | Content-addressed (BLAKE3) chunk and blob ids. Arena slots are local and never leave the peer. | Needed for p2p (#397) and for dedup. It changes no measured cost. |
-| Search pipeline | Default: dense + BM25 → RRF → top-50, then graph expansion when the query is gated. Late-interaction rerank runs only with cached document vectors. A cross-encoder runs only on request. | Embed 7.3 ms, BM25 3.2 ms, dense ~1-2 ms, RRF 4 µs, PPR 2-22 ms. Cross-encoder over the top-50: 213-308 ms. Late interaction with cached vectors: 1.8-8.6 ms. |
+| Search pipeline | Default: dense + BM25 → **today's per-model fusion** (linear, vector weight 0.7 for embeddinggemma, from `models.py`; RRF only where a model sets no weight) → top-50, then graph expansion when the query is gated. Late-interaction rerank runs only with cached document vectors. A cross-encoder runs only on request. | Embed 7.3 ms, BM25 3.2 ms, dense ~1-2 ms, RRF 4 µs, PPR 2-22 ms. Cross-encoder over the top-50: 213-308 ms. Late interaction with cached vectors: 1.8-8.6 ms. |
 
 **Per-query budget at 50k notes (~260k chunks), native estimate:**
 - query embedding 7.3 ms;
@@ -68,7 +68,7 @@ That is **~12 ms**. Add 2 ms for gated graph expansion (10k-note graph) and ~4 m
   - Calibration: a 50k corpus grown from only 12.5k real rows gives binary→f32@400 recall 0.997 and HNSW recall 0.990, against 0.998 and 0.993 on 50k real rows.
   - At 2M every real vector has ~40 near-duplicate children, which is harder for ANN and binary codes than real data probably is. **Treat 2M recall as pessimistic.**
 - **Native code, Python driver.** Every scan, index and store is a native library: Accelerate BLAS, simsimd NEON, faiss, usearch, hnswlib, Lance, tantivy, SQLite, LMDB. Python adds ~5-50 µs per call. Two kinds of row are **Python-bound** and marked as such: the local-push loop, and in-process thread concurrency (GIL). For those the doc also gives operation counts or process-parallel runs. Store query times include ~2-5 ms of Python; for example, the int8 cache scan runs unsharded through Python.
-- **Latency** is per query on one thread unless a row says otherwise. ANN builds use all 18 cores. Timing jobs ran one at a time. Two early runs overlapped another job and were rerun; the doc uses the clean reruns.
+- **Latency** is per query on one thread unless a row says otherwise. ANN builds use all 18 cores. A sequencing bug in the run scripts let some timing jobs overlap: the first 2M vector runs, the first 500k × 256 run, and the first custom and LanceDB ingests. Every affected row was rerun on its own, and the doc uses only the clean reruns. Recall and crash results are unaffected by load.
 - **Recall@10** is against exact f32 at the same dimension. `rec10_768` is against exact f32 at 768-d.
 - **Crashes** are `kill -9` mid-write: a process crash, not power loss. SQLite ran in WAL mode with `synchronous=NORMAL`, and LMDB with `sync=False`. Both survive a process crash but can lose the last commits on power loss. macOS `fsync` is not `F_FULLFSYNC`. For derived data that is acceptable; see the arena rule in the design.
 - **Not run:**
@@ -85,37 +85,37 @@ One thread; p50 ms. 50k is real data; 500k and 2M are grown from it. RAM is the 
 
 | method | 50k p50 | rec | 500k p50 | rec | 2M p50 | rec | RAM @2M | build @2M | insert | delete |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| exact f32 (Accelerate) | 1.42 | 0.999 | 14.8 | 1.000 | 57.8 | 1.000 | 6.1 GB | 0 | O(1) | O(1) |
+| exact f32 (Accelerate) | 1.42 | 0.999 | 14.8 | 1.000 | 59.4 | 1.000 | 6.1 GB | 0 | O(1) | O(1) |
 | exact int8 (simsimd) | 1.05 | 0.993 | 10.6 | 0.990 | 42.4 | 0.987 | 1.5 GB | 2.6 s | O(1) | O(1) |
 | exact int8, 8 threads (sharded) | 0.38 | 0.992 | 2.38 | 0.990 | 9.1 | 0.987 | 1.5 GB | – | O(1) | O(1) |
 | int8 → f32 rescore top-50 | 1.08 | 0.998 | 10.7 | 1.000 | 42.4 | 1.000 | 1.5 GB + f32 | – | O(1) | O(1) |
 | binary → f32 rescore top-400 | 0.29 | 0.998 | 1.42 | 0.993 | 4.50 | 0.973 | 192 MB + f32 | – | O(1) | O(1) |
 | binary → f32 rescore top-1000 | 0.53 | 0.999 | 1.75 | 0.998 | 4.92 | 0.993 | 192 MB + f32 | – | O(1) | O(1) |
-| **binary top-1000 → int8 top-50 → f32 top-10** | **0.68** | **0.999** | **1.85** | **0.998** | **4.96** | **0.992** | 192 MB + int8 + f32 | – | O(1) | O(1) |
+| **binary top-1000 → int8 top-50 → f32 top-10** | **0.68** | **0.999** | **1.85** | **0.998** | **4.96** | **0.992** | 192 MB codes + 1.5 GB int8 (resident) + f32 cold | – | O(1) | O(1) |
 | binary top-2000 → int8 top-50 → f32 top-10 | 1.23 | 0.998 | 2.50 | 1.000 | 5.72 | 0.998 | same | – | O(1) | O(1) |
 | RaBitQ FastScan (faiss) → f32 refine top-200 | 0.27 | 0.998 | 1.97 | 0.998 | 7.53 | 0.996 | 208 MB + f32 | 6.2 s | – | – |
 | RaBitQ FastScan, no refine | 0.20 | 0.745 | 1.85 | 0.682 | 7.40 | 0.568 | 208 MB | 6.2 s | – | – |
-| HNSW faiss f32 M=32 ef=128 | 0.25 | 0.997 | 0.34 | 0.991 | 0.32 | 0.967 | 6.7 GB | 132 s | 2.7 ms | none (rebuild) |
-| HNSW usearch f32 M=16 ef=128 | 0.46 | 0.993 | 0.66 | 0.987 | 0.59 | 0.819 | 9.1 GB | 154 s | 0.8 ms | 0.6 µs |
-| HNSW usearch i8 M=16 ef=128 | 0.16 | 0.930 | 0.30 | 0.912 | 0.26 | 0.791 | 2.7 GB | 55 s | 0.34 ms | 0.5 µs |
-| … same, ef=64, after 10% delete + reinsert | 0.09 | 0.924 | 0.17 | 0.885 | 0.16 | 0.657 | 2.7 GB | – | – | – |
+| HNSW faiss f32 M=32 ef=128 | 0.25 | 0.997 | 0.34 | 0.991 | 0.51 | 0.967 | 6.7 GB | 138 s | 3.8 ms | none (rebuild) |
+| HNSW usearch f32 M=16 ef=128 | 0.46 | 0.993 | 0.66 | 0.987 | 0.62 | 0.851 | 9.1 GB | 166 s | 0.8 ms | 0.6 µs |
+| HNSW usearch i8 M=16 ef=128 | 0.16 | 0.930 | 0.30 | 0.912 | 0.27 | 0.781 | 2.7 GB | 58 s | 0.36 ms | 0.5 µs |
+| … same, ef=64, after 10% delete + reinsert | 0.09 | 0.924 | 0.17 | 0.885 | 0.17 | 0.620 | 2.7 GB | – | – | – |
 | HNSW hnswlib f32 M=16 ef=128 | 0.58 | 0.988 | 0.68 | 0.968 | not run | | | 40 s @500k | 1.4 ms | mark only |
-| IVF-PQ faiss m=96 nprobe=64 | 0.19 | 0.718 | 0.43 | 0.672 | 0.79 | 0.608 | 226 MB | 40 s | – | – |
-| IVF-PQ faiss nprobe=64 + f32 refine ×10 | 0.21 | 0.963 | 0.47 | 0.952 | 0.84 | 0.948 | 6.4 GB | 40 s | 92 µs | 2.7 ms |
+| IVF-PQ faiss m=96 nprobe=64 | 0.19 | 0.718 | 0.43 | 0.672 | 0.77 | 0.608 | 226 MB | 39 s | – | – |
+| IVF-PQ faiss nprobe=64 + f32 refine ×10 | 0.21 | 0.963 | 0.47 | 0.952 | 0.82 | 0.948 | 6.4 GB | 39 s | 93 µs | 2.5 ms |
 | LanceDB flat (1 fragment, compacted) | 10.8 | 0.998 | 120 | 1.000 | not run | | disk | – | – | – |
-| LanceDB IVF_PQ nprobes=20 refine=10 | 2.31 | 0.943 | 2.34 | 0.892 | 3.39 | 0.868 | disk | 16 s | – | – |
-| LanceDB IVF_HNSW_SQ nprobes=20 | 1.26 | 0.936 | 1.87 | 0.898 | 2.66 | 0.880 | disk | 48 s | – | – |
+| LanceDB IVF_PQ nprobes=20 refine=10 | 2.31 | 0.943 | 2.34 | 0.892 | 2.32 | 0.861 | disk | 14 s | – | – |
+| LanceDB IVF_HNSW_SQ nprobes=20 | 1.26 | 0.936 | 1.87 | 0.898 | 2.60 | 0.870 | disk | 40 s | – | – |
 
-HNSW ef was not swept to matched recall. Even so, the best HNSW row at 2M (faiss, 0.967) still trails the exact three-stage path (0.992), and it costs 35× the resident memory.
+HNSW ef was not swept to matched recall. Even so, the best HNSW row at 2M (faiss, 0.967) still trails the exact three-stage path (0.992), and it needs ~4× the resident memory (6.7 GB against ~1.7 GB of binary plus int8).
 
 ### 256-d (Matryoshka truncation of the same vectors)
 
 | method | 50k p50 | rec10_768 | 500k p50 | rec10_768 | 2M p50 | rec10_768 |
 |---|---:|---:|---:|---:|---:|---:|
-| exact f32 at 256-d (own rec10 = 1.0) | 0.66 | 0.676 | 6.98 | 0.600 | 27.3 | 0.500 |
-| int8-256 → f32-768 rescore top-200 | 0.65 | 0.999 | 6.2 | 0.992 | 24.2 | 0.978 |
-| int8-256 → f32-768 rescore top-400 | 0.70 | 0.999 | 6.2 | 0.998 | 24.1 | 0.992 |
-| binary-256 → f32-256 rescore top-1000 (own rec10) | 0.35 | 0.983 | 0.76 | 0.928 | 1.82 | 0.868 |
+| exact f32 at 256-d (own rec10 = 1.0) | 0.66 | 0.676 | 6.98 | 0.600 | 26.2 | 0.500 |
+| int8-256 → f32-768 rescore top-200 | 0.67 | 0.999 | 6.2 | 0.992 | 23.8 | 0.978 |
+| int8-256 → f32-768 rescore top-400 | 0.72 | 0.999 | 6.2 | 0.998 | 23.6 | 0.992 |
+| binary-256 → f32-256 rescore top-1000 (own rec10) | 0.37 | 0.983 | 0.76 | 0.928 | 1.82 | 0.868 |
 
 Truncating to 256-d changes a third to a half of the top-10. Whether that costs answer accuracy is a quality question (see "Open questions"). What decides it here is that 768-d binary codes are smaller than 256-d int8 and keep the ranking. Truncation buys nothing.
 
@@ -125,9 +125,9 @@ One namespace holds 1% of the vectors, spread randomly through the index.
 
 | method | 500k p50 | rec10 | 2M p50 | rec10 |
 |---|---:|---:|---:|---:|
-| exact f32 over the namespace's own arena | 0.09 | 1.000 | 0.53 | 1.000 |
-| faiss HNSW + IDSelector, ef=128 | 0.32 | 0.542 | 0.41 | 0.576 |
-| faiss HNSW + IDSelector, ef=512 | 1.07 | 0.827 | 1.10 | 0.851 |
+| exact f32 over the namespace's own arena | 0.09 | 1.000 | 0.54 | 1.000 |
+| faiss HNSW + IDSelector, ef=128 | 0.32 | 0.542 | 0.68 | 0.576 |
+| faiss HNSW + IDSelector, ef=512 | 1.07 | 0.827 | 1.35 | 0.851 |
 
 ### Decision
 
@@ -138,8 +138,8 @@ One namespace holds 1% of the vectors, spread randomly through the index.
 - Above ~500k vectors in one namespace, shard the Hamming scan across cores. The sharded int8 row scales 4.6× on 8 threads, which puts a 2M binary scan at ~1 ms; that figure is an estimate, not measured for binary.
 
 HNSW is the only family that is faster at 2M, and it pays for that with:
-- 2.7-9 GB of RAM and a 1-2.5 minute build;
-- 0.3-2.7 ms per insert;
+- 2.7-9 GB of RAM and a 1-3 minute build;
+- 0.4-3.8 ms per insert;
 - no delete in faiss;
 - recall that sags at 2M and after churn;
 - no exact scoping.
@@ -173,13 +173,13 @@ Every candidate holds the same data: chunks, vectors, BM25, edges and per-note m
 
 | store | notes | notes/s | re-upsert/s | disk MB | query p50 / p95 ms | open + first query ms | startup RSS MB | compaction stall |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| (a) LanceDB | 5k | 73 | 67 | 106 | 7.4 / 8.2 | 3 + 19 | 390 | 0.31 s p50 / 0.43 s max every 100 writes |
+| (a) LanceDB | 5k | 82 | 58 | 107 | 10.8 / 13.8 | 12 + 21 | 388 | 0.22 s p50 / 0.58 s max every 100 writes |
 | (b) SQLite | 5k | 2,633 | 1,895 | 151 | 18.4 / 29.2 | 46 + 8 | 252 | none |
-| (c) custom (LMDB) | 5k | 952 | 806 | 165 | 1.3 / 4.9 | 39 + 6 | 216 | none |
+| (c) custom (LMDB) | 5k | 899 | 777 | 165 | 1.2 / 4.1 | 38 + 6 | 216 | none |
 | **(c′) hybrid** | 5k | 856 | 723 | 160 | **1.2 / 5.0** | 15 + 6 | 176 | none |
-| (a) LanceDB | 50k | **38** | 25 | 1,015 | 45.8 / 46.7 | 2 + 71 | 993 (5 GB while ingesting) | **1.2 s p50 / 2.7 s max** |
+| (a) LanceDB | 50k | **33** | 24 | 1,015 | 46.3 / 47.4 | 2 + 74 | 1,241 (5 GB while ingesting) | **1.2 s p50 / 6.3 s max** |
 | (b) SQLite | 50k | 2,303 | 1,687 | 1,450 | **200 / 304** | 449 + 84 | 703 | none |
-| (c) custom (LMDB) | 50k | 915 | 513 | 1,706 | 10.8 / 13.6 | 438 + 14 | 1,074 | none |
+| (c) custom (LMDB) | 50k | 838 | 433 | 1,706 | 13.8 / 16.1 | 362 + 17 | 1,072 | none |
 | **(c′) hybrid** | 50k | 847 | 690 | 1,562 | **8.6 / 10.2** | **131 + 13** | **587** | none |
 
 Crash consistency: `kill -9` at a random point mid-write, then reopen, recover and check, 10 times per store. A note counts as *partial* if its chunks, vectors, BM25 docs and edges disagree. *Lost* means an acknowledged write whose version (a sequence number in the note's metadata) is missing after recovery.
@@ -193,11 +193,11 @@ Crash consistency: `kill -9` at a random point mid-write, then reopen, recover a
 
 What the numbers say:
 
-- **Store write speed is not the bottleneck; embedding is.** One note costs ~150 ms of embedding (5.2 chunks × 28 ms). Every store except LanceDB writes 100× faster than that. LanceDB at 50k is 38 notes/s with 1-3 s compaction stalls every 100 writes, and its ingest RSS reached 5 GB.
-- **FTS5 is the weak part of (b).** BM25 top-50 alone at 50k notes takes **84 ms in FTS5 against 3.2 ms in tantivy** (9.8 ms in FTS5 once stopwords are removed; `bench_pipeline`). FTS5 scores every row a query term matches and has no top-k pruning; tantivy uses block-max WAND. Moving the top-50 into a subquery before the joins did not change (b)'s numbers. The ranking itself is the cost.
+- **Store write speed is not the bottleneck; embedding is.** One note costs ~150 ms of embedding (5.2 chunks × 28 ms). Every store except LanceDB writes 100× faster than that. LanceDB at 50k is 33 notes/s with compaction stalls every 100 writes (1.2 s p50, 6.3 s max), and its ingest RSS reached 5 GB.
+- **FTS5 is the weak part of (b).** BM25 top-50 alone at 50k notes takes **84 ms in FTS5 against 3.2 ms in tantivy** (9.8 ms in FTS5 once stopwords are removed; `bench_pipeline`). FTS5 scores every row a query term matches and has no top-k pruning; tantivy uses block-max WAND. FTS5 accounts for 84 of (b)'s 200 ms per query. The rest (the join to notes, fetching f32 BLOBs per candidate, Python) was not broken down. Moving the top-50 into a subquery before the joins did not change the total.
 - **Vectors in BLOBs make startup O(n).** (b) has to read every int8 BLOB to rebuild its scan cache: 449 ms at 262k chunks. Arenas are mmap'd, so their open cost is the slot table only. The hybrid's 131 ms is mostly the Python `np.fromfile` copy and the slot-table query; a native mmap removes the copy.
 - **Cross-store atomicity matters.** LanceDB cannot hold the graph and metadata, so it needs a second store, and one kill in 20 left the two disagreeing with nothing to reconcile them. In the hybrid, the SQLite transaction is the only commit point. Arenas and tantivy are either truncated to match it or re-fed from it.
-- **(c) and (c′) are equivalent on speed and crash safety.** SQLite wins on everything else: it is already a dependency, it has SQL for migrations and admin, it has multi-process readers, and FTS5 stays available as a fallback. Turning freed slots into rows (instead of re-serialising a list) lifted re-upserts from 513 to 690/s.
+- **(c) and (c′) are equivalent on speed and crash safety.** SQLite wins on everything else: it is already a dependency, it has SQL for migrations and admin, it has multi-process readers, and FTS5 stays available as a fallback. Turning freed slots into rows (instead of re-serialising a list) lifted re-upserts from 433 to 690/s at 50k notes.
 
 **Arena durability rule.** An arena write must be durable before the catalog commit that references it: `fdatasync` the arena, on macOS `F_FULLFSYNC`, then commit. Otherwise, at open, a catalog that references rows beyond the arena's length marks the namespace for rebuild. The prototype implements the check (`needs_rebuild`), not the fsync, because indexes are derived. The port should fsync arenas once per group commit. That is one fsync per batch, not per note.
 
@@ -222,9 +222,13 @@ Reader processes, with one writer process writing continuously:
 | (b) SQLite | 1 | 26 | 36 / 83 | 1,744 | 1.1 |
 | (b) SQLite | 8 | 183 | 40 / 90 | 1,949 | 1.2 |
 | (b) SQLite | 32 | 425 | 71 / 157 | 946 | 1.7 |
-| (c) custom | 1 / 8 / 32 | 174 / 1,092 / 3,260 | 5.1 / 7.0 / 9.3 (p50) | 313 / 160 / 72 | 6 / 9 / 15 |
+| (b) SQLite | 0 (writer alone) | – | – | 1,505 | 1.4 |
+| (c) custom | 1 / 8 / 32 | 174 / 1,092 / 3,260 | p50 5.1 / 7.0 / 9.3 | 313 / 160 / 72 | 6 / 9 / 15 |
+| **(c′) hybrid** | 0 (writer alone) | – | – | 512 | 3.7 |
 | **(c′) hybrid** | 1 / 8 / 32 | **165 / 1,108 / 3,280** | p95 10 / 13 / 18 | 337 / 160 / **47** | 6 / 10 / 97 |
 | (a) LanceDB | 1 | **failed** | reader processes died with `Not found: …/data/….lance` once the writer's `optimize(cleanup_older_than=0)` deleted files that a reader's version still referenced | | |
+
+The LanceDB failure comes from the benchmark's own choice, `cleanup_older_than=0`. That choice is what keeps the #387 manifest growth away; with a retention window, readers survive but old versions stay on disk. The rejection of LanceDB rests on throughput and compaction stalls, not on this.
 
 Threads in one process. Group commit = one writer thread draining up to 32 queued writes per transaction, last write per path wins.
 
@@ -245,7 +249,13 @@ Hybrid and custom do not fsync per commit, and their per-chunk work (tantivy doc
 What the numbers say:
 
 - **Readers scale with processes for the hybrid**, from 165 to 3,280 reads/s at p95 18 ms. That is tantivy searchers plus a read-only scan, with no shared lock. SQLite readers scale too (26 → 425/s), but each one pays for FTS5.
-- **Readers can starve the writer.** At 32 reader processes on 18 cores, the hybrid's writer fell from 337 to 47 notes/s. The writer competes for CPU (tantivy indexing, the arena copy), not for a lock: SQLite's writer, whose readers mostly wait on FTS5 I/O, kept ~950/s. The design therefore runs **one writer thread at elevated priority, and a bounded reader pool of at most cores − 2**, not one OS process per client.
+- **Reader processes slow the hybrid's writer, cause unknown.** Writer alone: 512 writes/s (50% re-upserts). With 1 / 8 / 32 reader processes: 337 / 160 / 47. It drops a third with a single reader on 18 cores, so it is not simply CPU. Two candidates:
+  - readers reloading tantivy every 0.5 s while the writer commits and merges segments;
+  - readers re-mmapping the growing f32 arena on every query.
+
+  SQLite's writer held up: 1,505 alone, 1,744-1,949 with 1-8 readers, 946 with 32.
+
+  Reader processes in this benchmark also keep a dense snapshot from open; they never see later vectors. A real cross-process design would need refresh, which costs more. Both points favour **one server process whose reader threads share the writer's in-memory snapshot** (no reload, no re-mmap), not one process per client. Giving the writer priority, and capping the reader pool at cores − 2, are guesses to verify in Rust.
 - **Group commit helps where commits cost something.** It gave 2× for SQLite and 5× for LanceDB in single-writer batching, and +60% for the hybrid at 32 threads (GIL-bound). It also keeps agents' writes from contending: one queue and one writer, so no `SQLITE_BUSY` retries. With durable arenas (one fsync per batch, per the arena rule), batching starts to pay for the hybrid too.
 - **stdio clients:** today every stdio client is its own process opening the same files. With in-memory resident tiers (binary codes, graph CSR, tantivy readers), that would duplicate RAM per client and need cross-process cache invalidation. Instead, a stdio launch connects to the running server for that data directory, or starts it (a lock file names the owner). The server owns all writes.
 
@@ -308,7 +318,11 @@ Each configuration runs in a fresh process. The f32 arena is written with `F_NOC
 What the numbers say:
 
 - **The scan tier must be resident.** Scanning an mmap'd f32 arena costs 4.1 s on first touch, and the whole file is paged in anyway.
-- **Binary hot is the smallest floor and the fastest.** Under steady random queries, the warm int8 rows it touches page in, so RSS climbs to ~1.6-1.8 GB at 2M. That is the same order as int8-resident, but the pages are page cache, evictable under memory pressure. Binary buys latency and graceful degradation; 192 MB of codes is the floor, not the steady state.
+- **Binary hot buys latency, not memory.** Under steady random queries, the int8 rows it rescores page in, so RSS climbs to ~1.6-1.8 GB at 2M: the same as int8-resident. **The real working set is binary codes plus the int8 arena**, about 864 B per vector (1.7 GB at 2M, 430 MB at 500k).
+  - If the int8 pages are evicted, or cold after a start, 1,000 cold int8 reads at 75-130 µs each cost ~100 ms per query.
+  - So the server **prefetches the int8 arena at open** (`madvise(WILLNEED)` or a sequential read: 1.5 GB at 2M) and treats it as resident.
+  - Only the f32 tier is truly cold: 50 rows per query.
+  - The 192 MB of codes is the floor, not the steady state.
 - **Cold f32 rescoring costs 3.4 ms for 50 serial reads.** Issue the 50 reads in parallel (a small I/O pool, or `F_RDADVISE` / `madvise(WILLNEED)` on the candidate rows) to bring it close to warm.
 - At personal scale (≤ 500k vectors) all of this fits in < 500 MB, so tiering only matters for teams.
 - Recency and memory-type priority (#389 §2) fall out of the OS page cache: recently queried rows stay warm. If needed, `mlock` the binary codes and the slot table, and `madvise` hot namespaces.
@@ -335,7 +349,7 @@ ONNX models ran through fastembed with default threads (all cores). Sparse posti
 | late interaction top-50, doc vectors cached | mxbai-edge-17m / colbert-small / LateOn | **1.8 / 3.6 / 8.6** | cache: 17 / 31 / 46 KB per chunk (f16), i.e. 4.5-12 GB at 262k chunks |
 
 **Default pipeline per query shape.** Router and SPLADE quality are #390 and #391; costs are from this table.
-- **Default recall:** embed + BM25 + three-stage dense → RRF → metadata. ~12 ms.
+- **Default recall:** embed + BM25 + three-stage dense → today's per-model fusion → metadata. ~12 ms. The benchmarks fused with RRF only as a cost proxy; linear fusion costs the same.
 - **Multi-hop / "via" queries:** + PPR on the resident graph. +2 ms at 10k notes.
 - **Precision mode (opt-in):** + cached late-interaction rerank of the top-50. +2-9 ms, and the cache is a storage cost, see "Open questions".
 - **Vocabulary mismatch (opt-in, #391):** + learned-sparse postings. +2-7 ms per query, but +8-35 ms per chunk at write time.
@@ -350,7 +364,7 @@ catalog.db                SQLite, WAL. namespaces, grants, sources, chunks (cont
                           edges, events (signed memory log), manifest (arena lengths and generations,
                           model ids, format version), free slots, dirty marks, used confirm tokens
 ns/<id>/vec.b1            binary codes (hot, resident; mlock optional)
-ns/<id>/vec.i8            int8 rows (warm, mmap)
+ns/<id>/vec.i8            int8 rows (mmap, prefetched at open: part of the working set)
 ns/<id>/vec.f32           f32 rows (cold, mmap)
 ns/<id>/bm25/             tantivy index
 ns/<id>/sparse.post       learned-sparse postings, when enabled
@@ -384,7 +398,7 @@ The vault is not re-read on recovery.
 **Read path:**
 1. Resolve the principal to its readable namespaces.
 2. Per namespace, run binary Hamming (sharded above ~500k vectors) → int8 top-1,000 → f32 top-50, and tantivy BM25 top-50, in parallel.
-3. RRF across all candidates, then PPR when the query is gated.
+3. Fuse with today's per-model fusion (linear 0.7 for embeddinggemma), then PPR when the query is gated.
 4. Fetch hit metadata with one indexed catalog query.
 
 **Maintenance:**
@@ -395,7 +409,7 @@ The vault is not re-read on recovery.
 **Startup:**
 - open the catalog;
 - mmap the arenas;
-- read the binary codes (192 MB at 2M, ~50 ms) and the slot table;
+- read the binary codes (192 MB at 2M, ~50 ms) and the slot table, then prefetch the int8 arena in the background (queries can start meanwhile; they are slower until it is warm);
 - open tantivy;
 - load the CSR snapshot.
 
@@ -440,10 +454,10 @@ None of these changes a measured cost. Hashing a chunk with BLAKE3 is negligible
 
 | option | why not | numbers |
 |---|---|---|
-| (a) LanceDB as the store, even with compaction | Write throughput and stalls; RSS; needs a sidecar, with drift; cross-process readers broke after cleanup; its FTS and vector scan are slower than tantivy plus an exact binary scan | 38 notes/s at 50k; 1.2 s p50 / 2.7 s max compaction every 100 writes; 5 GB ingest RSS; query 46 ms; 1 drift in 20 kills; reader processes died with `Not found` data files |
+| (a) LanceDB as the store, even with compaction | Write throughput and stalls; RSS; needs a sidecar, with drift; cross-process readers broke after cleanup; its FTS and vector scan are slower than tantivy plus an exact binary scan | 33 notes/s at 50k; 1.2 s p50 / 6.3 s max compaction every 100 writes; 5 GB ingest RSS; query 46 ms; 1 drift in 20 kills; reader processes died with `Not found` data files |
 | (b) everything in one SQLite file | FTS5 has no top-k pruning; vector BLOBs make startup O(n) | BM25 84 ms (9.8 without stopwords) against tantivy's 3.2 at 50k notes; store query 200 ms; open 449 ms at 262k chunks. Its catalog-and-transaction model is kept. |
-| (c) custom with LMDB as the manifest | Works, but adds a dependency where SQLite already exists, with no SQL for migrations or admin. redb and fjall have no Python bindings, so they were not measured; same argument. | Same speed and crash safety as (c′): 915 vs 847 notes/s, 0 partial in 10 kills each |
-| HNSW (usearch, hnswlib, faiss) | RAM, build time, insert cost, no or weak delete, recall sags at 2M and after churn, no exact scoping | 2.7-9.1 GB and 55-154 s at 2M; 0.3-2.7 ms per insert; recall 0.79-0.97 at 2M; filtered recall 0.58-0.85 |
+| (c) custom with LMDB as the manifest | Works, but adds a dependency where SQLite already exists, with no SQL for migrations or admin. redb and fjall have no Python bindings, so they were not measured; same argument. | Same speed and crash safety as (c′): 838 vs 847 notes/s at 50k, 0 partial in 10 kills each |
+| HNSW (usearch, hnswlib, faiss) | RAM, build time, insert cost, no or weak delete, recall sags at 2M and after churn, no exact scoping | 2.7-9.1 GB and 58-166 s at 2M; 0.4-3.8 ms per insert; recall 0.78-0.97 at 2M; filtered recall 0.58-0.85 |
 | IVF-PQ (faiss, LanceDB) | Recall without refine is too low; refine brings back the f32 RAM | 0.61-0.72 recall without refine; 0.95 with refine at 6.4 GB |
 | RaBitQ | Equal recall to binary codes once refined, but slower and faiss-only | 7.5 ms vs 5.0 ms at 2M |
 | 256-d Matryoshka for scoring | Changes the ranking; no memory win over binary codes | rec10_768 0.68 / 0.60 / 0.50 |
@@ -455,7 +469,7 @@ None of these changes a measured cost. Hashing a chunk with BLAKE3 is negligible
 | ScaNN, DiskANN (not run) | ScaNN: Linux-only wheels, TF-centric. DiskANN: built for data larger than RAM; alaya's hot tier is 192 MB at 2M | – |
 | Cross-encoder rerank by default | CPU cost | 213-308 ms per query for the top-50 |
 | Learned sparse by default | Write-time cost; quality is #391 | SPLADE / opensearch: 29-35 ms per chunk, as much as the dense embedding |
-| One process per stdio client on shared files | Duplicate resident tiers and cache invalidation; readers starve the writer | 32 reader procs cut the hybrid writer from 337 to 47 notes/s |
+| One process per stdio client on shared files | Duplicate resident tiers, cross-process refresh, and reader processes slow the writer | Hybrid writer: 512 notes/s alone, 337 / 160 / 47 with 1 / 8 / 32 reader processes |
 
 ## Open questions
 
@@ -465,10 +479,11 @@ None of these changes a measured cost. Hashing a chunk with BLAKE3 is negligible
 4. **Late-interaction cache size.** 17-46 KB per chunk in f16 means 4.5-12 GB at 262k chunks. Options: token pooling, int8 or binary residuals, or caching only a hot subset.
 5. **Learned-sparse postings.** tantivy with custom term weights, or a small postings arena of our own. #391 decides whether it ships at all.
 6. **PPR at team scale.** Power iteration at 100k notes is 22 ms. Is local push at eps 1e-6 (overlap 0.96) acceptable there, or should power iteration be restricted to the seeds' k-hop subgraph?
-7. **Group-commit window.** 2 ms or 32 writes is a guess. Tune it once arenas fsync per batch.
+7. **Group-commit window.** 2 ms or 32 writes is a guess. Tune it once arenas fsync per batch. Also isolate why reader processes slowed the hybrid writer (512 → 337 writes/s with one reader), and check that in-process reader threads do not do the same.
 8. **Arena fsync cost on macOS** (`F_FULLFSYNC`) once per batch, against detect-and-rebuild only.
 9. **Event-log compaction and tombstones** for p2p deletion (#397): what "forget" means for events already replicated.
-10. Windows: mmap and fsync semantics were not tested.
+10. **BM25 parity.** Today's BM25 is LanceDB's native FTS. The prototype's tantivy used the `en_stem` tokenizer. The port must pick a tokenizer and analyzer that reproduce today's BM25 ranking, or show in the conformance run that the change does not cost `evidence_hit_all`.
+11. Windows: mmap and fsync semantics were not tested.
 
 ## Reproduce
 
@@ -489,4 +504,4 @@ $R.bench_pipeline --notes 50000                  # downloads the sparse, rerank 
 $R.report                                        # every table, from the JSONL results
 ```
 
-Benchmark-only dependencies come in through `uv run --with`. Runtime dependencies are unchanged.
+Benchmark-only dependencies come in through `uv run --with`. Runtime dependencies are unchanged. Every raw table (all methods and parameters, including the rows this doc leaves out) is in `tests/eval/results/2026-12-27-ed886d4-design-389.md`.
