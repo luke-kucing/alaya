@@ -73,6 +73,8 @@ VARIANTS: dict[str, dict[str, Any]] = {
     # memory_recall before #364: PPR graph expansion never runs unless asked for.
     "graph-off": {"graph_expand": False},
     "c1": {"max_chunks_per_note": 1},
+    # memory_recall before #377: each note shows its retrieved chunks, not its query-matching turns.
+    "chunks": {"excerpt": False},
     "trim-0.15": {"relevance_margin": 0.15},
     "trim-0.25": {"relevance_margin": 0.25},
     "rerank": {"rerank": True},
@@ -306,6 +308,7 @@ def run_sample(
             relevance_margin = opts.pop("relevance_margin", None)
             min_score = opts.pop("min_score", None)
             graph_expand = opts.pop("graph_expand", None)
+            excerpt = opts.pop("excerpt", True)
 
             fetch = memory.get_memory_context if baseline is None else partial(_baseline_context, baseline)
 
@@ -357,7 +360,8 @@ def run_sample(
                     recall_kw["graph_expand"] = graph_expand
 
                 with patch.object(search, "_run_corrective_search", search_once), \
-                     patch.object(memory, "get_memory_context", fetch_once):
+                     patch.object(memory, "get_memory_context", fetch_once), \
+                     patch.object(memory, "_EXCERPT_NOTES", excerpt):
                     for budget in budgets:
                         out = memory_recall(question, vault, budget_tokens=budget, **recall_kw)
                         metrics = score_qa(out, gold_sessions, gold_texts)

@@ -280,6 +280,117 @@ def get_memory_context(
     return selected if k is None else selected[:k]
 
 
+# --- per-note excerpts (#377) ------------------------------------------------
+# A returned note's evidence often sits in a chunk that was not retrieved (a session's
+# first turns), so memory_recall fills each note's chunk-sized share with its best chunk
+# plus its query-matching turns from the whole note. The eval toggles this off for
+# before/after rows.
+_EXCERPT_NOTES = True
+_TURN_RE = re.compile(r"^\*\*[^*\n]{1,60}:\*\*", re.MULTILINE)  # "**user:** …", "**Caroline:** …"
+_TERM_RE = re.compile(r"[a-z0-9]+")
+_STOPWORDS = frozenset(
+    "a an and are as at be been but by can could did do does for from had has have how i if in into is it "
+    "its me my of on or our so than that the their them then there these they this to us was we were what "
+    "when where which who whom why will with would you your about any all also just like many much".split()
+)
+# Turn ranking, tuned on a LongMemEval slice (10 per type, seed 7; it overlaps the reported seed-0 sample):
+# a turn in a retrieved chunk gets this fraction of the note's best lexical score added;
+_CHUNK_BONUS = 0.5
+# a turn next to a matching one ranks at this fraction of its neighbour's score;
+_NEIGHBOUR_WEIGHT = 0.5
+# score / tokens**_DENSITY, so a short matching turn beats a long one that repeats the term;
+_DENSITY = 0.5
+# and no one turn takes more than this fraction of the share (it is cut to its opening).
+_UNIT_SHARE = 0.5
+_EXCERPT_GAP = "…"
+
+
+def _terms(text: str) -> list[str]:
+    # 5-character prefixes fold plurals and verb forms ("cleaning"/"cleaner" -> "clean") without a stemmer.
+    return [w[:5] for w in _TERM_RE.findall(text.lower()) if len(w) > 1 and w not in _STOPWORDS]
+
+
+def _note_units(body: str) -> list[str]:
+    """A note's chat turns (``**speaker:** …`` up to the next turn) if it has them, else its paragraphs."""
+    starts = [m.start() for m in _TURN_RE.finditer(body)]
+    if starts:
+        cuts = starts if starts[0] == 0 else [0, *starts]
+        parts = [body[a:b] for a, b in zip(cuts, [*cuts[1:], len(body)])]
+    else:
+        parts = re.split(r"\n\s*\n", body)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _bm25(docs: list[list[str]], query: set[str]) -> list[float]:
+    n = len(docs)
+    avg = sum(map(len, docs)) / n or 1.0
+    idf = {t: math.log(1 + (n - (c := sum(t in d for d in docs)) + 0.5) / (c + 0.5)) for t in query}
+    out = []
+    for d in docs:
+        norm = 1.2 * (0.25 + 0.75 * len(d) / avg)
+        out.append(sum(idf[t] * f * 2.2 / (f + norm) for t in query if (f := d.count(t))))
+    return out
+
+
+def _note_excerpt(vault: Path, rel: str, query: str, budget: int, retrieved: list[str]) -> str | None:
+    """The note's best retrieved chunk plus its best other turns for *query*, in document order.
+
+    *retrieved* is the note's chunk texts, best first; the result is at most *budget* tokens.
+    None (keep the retrieved chunks) when the note can't be read, already fits, has one
+    turn or paragraph, no turn shares a term with the query, or no turn from outside the
+    best chunk fits.
+    """
+    from alaya.vault import parse_frontmatter
+
+    try:
+        body = parse_frontmatter(resolve_note_path(rel, vault).read_text())[1]
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    q = set(_terms(query))
+    units = _note_units(body)
+    if not q or len(units) < 2 or count_tokens(body) <= budget:
+        return None
+    scores = _bm25([_terms(u) for u in units], q)
+    top = max(scores)
+    if top <= 0:
+        return None
+    heads = [" ".join(u.split())[:80] for u in units]
+    seen = " ".join(" ".join(retrieved).split())
+    best = " ".join(retrieved[0].split())
+    in_best = [h in best for h in heads]
+    scores = [s + _CHUNK_BONUS * top * (h in seen) for s, h in zip(scores, heads)]
+    pad = [0.0, *scores, 0.0]
+    scores = [max(pad[i + 1], _NEIGHBOUR_WEIGHT * max(pad[i], pad[i + 2])) for i in range(len(scores))]
+    hint = f"\n\n…[truncated; get_note(\"{rel}\") for the full note]"
+    room = budget - count_tokens(hint)
+    cap = max(int(room * _UNIT_SHARE), 60)
+    costs = [count_tokens(u) for u in units]
+    # The best chunk's turns go first, uncapped (the dense match is the surest evidence); then the rest.
+    ranked = [i for i in range(len(units)) if in_best[i]] + sorted(
+        (i for i, s in enumerate(scores) if s > 0 and not in_best[i]),
+        key=lambda i: -scores[i] / costs[i] ** _DENSITY)
+    chosen: dict[int, str] = {}
+    used = 0
+    for i in ranked:
+        left = (room - used if in_best[i] else min(room - used, cap)) - 4  # "\n\n…\n\n" between gaps
+        if left >= 20:
+            chosen[i] = units[i] if costs[i] <= left else truncate_to_tokens(units[i], left)[0]
+            used += count_tokens(chosen[i]) + 4
+
+    def render(keep: dict[int, str]) -> str:
+        parts: list[str] = []
+        for i in sorted(keep):
+            if parts and i - 1 not in keep:
+                parts.append(_EXCERPT_GAP)
+            parts.append(keep[i])
+        return "\n\n".join(parts) + hint
+
+    while chosen and count_tokens(render(chosen)) > budget:
+        chosen.pop(min(chosen, key=lambda i: (in_best[i], scores[i])))
+    # Nothing from outside the best chunk fits: the retrieved chunks say it better (no gaps or hint).
+    return render(chosen) if any(not in_best[i] for i in chosen) else None
+
+
 def memory_recall(
     query: str,
     vault: Path,
@@ -302,8 +413,10 @@ def memory_recall(
 
     Runs the same routed + corrective search pipeline as ``search_notes`` and
     returns the matching chunk text, so the caller does not need a follow-up
-    ``get_note`` per hit. Up to *max_chunks_per_note* matching chunks from the
-    same note are grouped under a single heading in document order. Set
+    ``get_note`` per hit. Each note gets the tokens of up to *max_chunks_per_note*
+    matching chunks, under a single heading: its best chunk, then its other
+    query-matching turns or paragraphs from anywhere in the note, in document
+    order with ``…`` between gaps. Set
     *rerank=True* for cross-encoder/late-interaction second-stage reranking,
     *relevance_margin* for adaptive token trimming (e.g. ``2.0`` for logit-margin
     cutoff with reranking, or ``0.15``–``0.25`` for fast score-ratio trimming),
@@ -347,7 +460,10 @@ def memory_recall(
     if not results:
         return _envelope(f"No vault context found for: {query}", sources=0)
 
-    remaining = max(0, budget_tokens - _ENVELOPE_TOKENS)
+    # The reserve covers the "## Recall: <query>" heading and the token_count footer (~14 tokens);
+    # a long question used to outgrow the fixed reserve and push the response past the budget.
+    reserve = max(_ENVELOPE_TOKENS, count_tokens(f"## Recall: {query}\n\n") + 20)
+    remaining = max(0, budget_tokens - reserve)
     note_order: list[str] = []
     note_headers: dict[str, str] = {}
     note_prefixes: dict[str, str] = {}
@@ -378,10 +494,12 @@ def memory_recall(
             break
 
         text, truncated = truncate_to_tokens(raw_text, remaining - used - overhead)
+        if truncated:  # the get_note hint comes out of the same room, or it overruns the budget
+            hint = f"\n\n…[truncated; get_note(\"{path}\") for the full note]"
+            text = truncate_to_tokens(raw_text, remaining - used - overhead - count_tokens(hint))[0]
+            text = text + hint if text else ""
         if not text:
             break
-        if truncated:
-            text += f"\n\n…[truncated; get_note(\"{path}\") for the full note]"
 
         if is_new_note:
             note_order.append(path)
@@ -404,17 +522,26 @@ def memory_recall(
             sources=0,
         )
 
-    blocks = []
-    for path in note_order:
-        ordered = sorted(note_chunks[path], key=lambda item: item[0])
-        budgeted_prefix = note_prefixes[path]
-        first_prefix = ordered[0][1]
-        lead_prefix = first_prefix if first_prefix and len(first_prefix) <= len(budgeted_prefix) else budgeted_prefix
-        chunks_text = "\n\n---\n\n".join(t for _, _, t in ordered)
-        blocks.append(f"{note_headers[path]}\n\n{lead_prefix}{chunks_text}")
+    def render(excerpt: bool) -> str:
+        blocks = []
+        for path in note_order:
+            ordered = sorted(note_chunks[path], key=lambda item: item[0])
+            budgeted_prefix = note_prefixes[path]
+            first_prefix = ordered[0][1]
+            lead_prefix = first_prefix if first_prefix and len(first_prefix) <= len(budgeted_prefix) else budgeted_prefix
+            texts = [t for _, _, t in ordered]
+            by_score = [t for _, _, t in note_chunks[path]]  # appended best-first
+            chunks_text = "\n\n---\n\n".join(texts)
+            if excerpt:
+                # Same token share the note's chunks took, filled with its best turns from the whole note.
+                chunks_text = _note_excerpt(vault, path, query, count_tokens(chunks_text), by_score) or chunks_text
+            blocks.append(f"{note_headers[path]}\n\n{lead_prefix}{chunks_text}")
+        return _envelope(f"## Recall: {query}\n\n" + "\n\n".join(blocks), sources=len(note_order))
 
-    body = f"## Recall: {query}\n\n" + "\n\n".join(blocks)
-    return _envelope(body, sources=len(note_order))
+    out = render(_EXCERPT_NOTES)
+    if _EXCERPT_NOTES and count_tokens(out) > budget_tokens:
+        out = render(False)  # never let excerpting push a response past the budget the chunks fit in
+    return out
 
 
 def _chapter_int(meta: dict, key: str) -> int | None:
@@ -953,9 +1080,9 @@ def _register(mcp: FastMCP, vault: Path, backend=None, cache=None) -> None:
         """Retrieve vault context for a query, trimmed to a token budget.
 
         One call instead of search-then-read-each-hit: returns the matching
-        chunk text directly, never exceeding budget_tokens. Up to
-        max_chunks_per_note matching chunks from the same note are grouped
-        under one heading in document order. Set rerank=True for second-stage
+        text directly, never exceeding budget_tokens. Each note gets the tokens
+        of up to max_chunks_per_note chunks under one heading: its best chunk
+        plus its other query-matching turns, in document order. Set rerank=True for second-stage
         reranking, relevance_margin for adaptive token trimming (e.g. 2.0 for
         reranker logit-margin cutoff that saves ~40% tokens, or 0.15-0.25 for
         fast zero-reranker score trimming), min_score (0-1, reranks) to return

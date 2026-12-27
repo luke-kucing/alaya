@@ -830,3 +830,113 @@ class TestRecallHeaderDate:
              patch("alaya.tools.search._run_corrective_search", return_value=fake):
             out = memory_recall("q", vault, budget_tokens=400, backend=backend)
         assert tokens.count_tokens(out) <= 400
+
+
+class TestRecallExcerpt:
+    """#377: a returned note's share is filled with its query-matching turns from the whole note."""
+
+    FILLER = "Filler turn about the weather and travel plans. "
+
+    @classmethod
+    def _chat(cls, n: int = 24, *, evidence_at: int = 1, speaker: str = "user", other: str = "assistant") -> str:
+        turns = []
+        for i in range(n):
+            text = "I baked a sourdough loaf on Tuesday." if i == evidence_at else f"Turn {i}. " + cls.FILLER * 6
+            turns.append(f"**{speaker if i % 2 else other}:** {text}")
+        return "---\ntitle: Session s1\ndate: 2023-05-20\n---\n\n# Session s1\n\n" + "\n\n".join(turns) + "\n"
+
+    @classmethod
+    def _chunks(cls, speaker: str = "user", other: str = "assistant") -> list[str]:
+        """Two retrieved chunks from the middle of ``_chat()``, best first."""
+        return [f"**{other}:** Turn 10. " + cls.FILLER * 6, f"**{speaker}:** Turn 13. " + cls.FILLER * 6]
+
+    @staticmethod
+    def _recall(vault: Path, backend, files: dict[str, str], chunk: str | list[str], query: str,
+                budget: int = 600) -> str:
+        """Each note is retrieved as *chunk* (or several chunks, best first)."""
+        fake = []
+        for i, (rel, content) in enumerate(files.items()):
+            if content:
+                (vault / rel).parent.mkdir(parents=True, exist_ok=True)
+                (vault / rel).write_text(content)
+            for j, text in enumerate([chunk] if isinstance(chunk, str) else chunk):
+                fake.append({"path": rel, "title": Path(rel).stem, "score": 0.9 - i / 100 - j / 1000,
+                             "chunk_index": j + 1, "text": text})
+        with patch("alaya.tools.search._hybrid_search_available", return_value=True), \
+             patch("alaya.tools.search._run_corrective_search", return_value=fake):
+            return memory_recall(query, vault, budget_tokens=budget, backend=backend)
+
+    def test_pulls_evidence_from_unretrieved_part_of_note(self, vault: Path, backend) -> None:
+        out = self._recall(vault, backend, {"sessions/s1.md": self._chat()}, self._chunks(),
+                           "When did I bake sourdough?")
+        assert "**user:** I baked a sourdough loaf on Tuesday." in out
+        assert self._chunks()[0].strip() in out  # the best retrieved chunk stays
+        assert 'get_note("sessions/s1.md")' in out
+        assert "title: Session s1" not in out  # frontmatter never leaks into the excerpt
+        assert tokens.count_tokens(out) <= 600
+
+    def test_off_switch_keeps_chunks(self, vault: Path, backend) -> None:
+        with patch.object(memory, "_EXCERPT_NOTES", False):
+            out = self._recall(vault, backend, {"sessions/s1.md": self._chat()}, self._chunks(),
+                               "When did I bake sourdough?")
+        assert "sourdough loaf" not in out
+
+    def test_locomo_speaker_names(self, vault: Path, backend) -> None:
+        note = self._chat(speaker="Caroline", other="Melanie")
+        out = self._recall(vault, backend, {"sessions/s2.md": note}, self._chunks("Caroline", "Melanie"),
+                           "When did Caroline bake sourdough?")
+        assert "**Caroline:** I baked a sourdough loaf on Tuesday." in out
+
+    def test_malformed_frontmatter(self, vault: Path, backend) -> None:
+        note = self._chat().replace("title: Session s1", "title: Meeting: Q3 plan")
+        out = self._recall(vault, backend, {"ideas/m.md": note}, self._chunks(), "sourdough bake")
+        assert "I baked a sourdough loaf on Tuesday." in out
+        assert "title: Meeting" not in out
+
+    def test_no_frontmatter_midbody_rule_paragraphs(self, vault: Path, backend) -> None:
+        paras = [f"Paragraph {i} on gardening and compost and soil. " * 5 for i in range(12)]
+        paras[10] = "The kiln firing schedule is every second Thursday."
+        note = "\n\n".join(paras[:6]) + "\n\n---\n\n" + "\n\n".join(paras[6:]) + "\n"
+        out = self._recall(vault, backend, {"ideas/hr.md": note}, [paras[2], paras[3]], "kiln firing schedule")
+        assert paras[2].strip() in out  # the best retrieved chunk stays
+        assert "The kiln firing schedule is every second Thursday." in out
+        assert tokens.count_tokens(out) <= 600
+
+    def test_obsidian_note(self, vault: Path, backend) -> None:
+        paras = [f"See [[Target#Heading|alias {i}]] for budget and staffing notes. " * 5 for i in range(12)]
+        paras[7] = "Decision: migrate [[folder/Target#Sec|the cluster]] to Postgres in March."
+        note = "---\ntags: [infra, db]\n---\n\n" + "\n\n".join(paras) + "\n"
+        out = self._recall(vault, backend, {"ideas/ob.md": note}, [paras[1], paras[2]],
+                           "postgres migration decision")
+        assert "Decision: migrate [[folder/Target#Sec|the cluster]] to Postgres in March." in out
+
+    def test_short_note_keeps_chunk(self, vault: Path, backend) -> None:
+        out = self._recall(vault, backend, {"ideas/s.md": "---\ntitle: s\n---\n\nA sourdough note.\n\nMore.\n"},
+                           "A sourdough note.\n\nMore.", "sourdough")
+        assert "A sourdough note." in out and "truncated" not in out
+
+    def test_truncated_single_chunk_keeps_chunk(self, vault: Path, backend) -> None:
+        """Graph-eval case: a note cut short by the budget keeps its chunk's opening, not just its heading."""
+        body = "# ADR 403\n\nSelected NATS JetStream leaf nodes for messaging. " + self.FILLER * 40
+        out = self._recall(vault, backend, {"decisions/adr-403.md": f"---\ntitle: ADR 403\n---\n\n{body}\n"},
+                           body, "What messaging layer?", budget=120)
+        assert "Selected NATS JetStream" in out
+        assert tokens.count_tokens(out) <= 120
+
+    @pytest.mark.parametrize("rel", ["../outside.md", ".git/config", "ideas/missing.md"])
+    def test_unreadable_or_hostile_path_keeps_chunk(self, vault: Path, backend, rel: str) -> None:
+        out = self._recall(vault, backend, {rel: ""}, "chunk about sourdough", "sourdough")
+        assert "chunk about sourdough" in out
+
+    def test_huge_single_line_note(self, vault: Path, backend) -> None:
+        out = self._recall(vault, backend, {"ideas/huge.md": "sourdough " * 50_000}, "sourdough " * 400,
+                           "sourdough", budget=300)
+        assert "sourdough" in out
+        assert tokens.count_tokens(out) <= 300
+
+    @pytest.mark.parametrize("budget", [120, 300, 700, 1500, 4000])
+    def test_budget_never_exceeded(self, vault: Path, backend, budget: int) -> None:
+        query = "When did I bake sourdough on Tuesday, asked with a long padded question? " * 3
+        files = {f"sessions/n{i}.md": self._chat(30, evidence_at=i + 1) for i in range(8)}
+        out = self._recall(vault, backend, files, "**user:** " + self.FILLER * 80, query, budget=budget)
+        assert tokens.count_tokens(out) <= budget
