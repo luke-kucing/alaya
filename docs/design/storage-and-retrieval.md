@@ -417,11 +417,12 @@ audit.jsonl               append-only, fsync per entry (or audit events in the l
    - append the event rows;
    - set each namespace's `arena_len`.
 
-   **The commit is the commit point.**
+   **The commit is the commit point.** The catalog runs with `synchronous=FULL` (plus `PRAGMA fullfsync=ON` on macOS). The benchmarks used `NORMAL`, which is safe against a process crash but can lose the last commits on power loss. That is fine for derived rows, but the event log in the same file is not derived. Group commit makes this one flush per batch, not per note.
 4. Publish:
    - update the resident binary codes, the slot table and the graph deltas (RCU swap);
    - add tantivy documents;
-   - commit tantivy every 64 writes or 1 s, then clear the dirty marks.
+   - commit tantivy every 64 writes or 1 s, then clear the dirty marks;
+   - until that commit, keep the new chunks in a small in-memory **recent buffer** that every BM25 query also scans (brute force over at most a few hundred chunks, µs). **Read-your-writes is a requirement:** an agent that writes a memory and recalls it in the next call must find it by keyword as well as by vector.
 
 **Recovery at open:**
 - truncate each arena to its manifest length;
@@ -437,7 +438,7 @@ The vault is not re-read on recovery.
 4. Fetch hit metadata with one indexed catalog query.
 
 **Maintenance:**
-- Compact a namespace's arenas when dead slots pass 25%: write new arena files, then switch the manifest generation in one transaction.
+- Compact a namespace's arenas when dead slots pass 25%: write new arena files, then switch the manifest generation in one transaction. Old arena files are unmapped and deleted only after every reader holding the old generation has finished (an epoch counter, the same RCU rule as the graph). Readers never see a file vanish mid-query.
 - tantivy merges its segments itself.
 - Nothing runs on a timer that a query has to wait for; the compaction stalls measured on LanceDB do not exist in this design.
 
