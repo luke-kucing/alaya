@@ -207,6 +207,30 @@ fn main() {
         println!("| {} | {} | {} | {} | {} |", c.name, same, crlf_note, rt, ed);
     }
     println!("| **total** | {sp_ok}/{} | | {ye_rt}/{n_fm} | {ye_ed}/{n_fm} |", cases.len());
+    // adding a new key through yaml-edit: every original line must survive byte-for-byte
+    println!("\n| case | yaml-edit set(\"status\") on the block: every original line intact, status reads back |\n|---|---|");
+    let mut add_ok = 0;
+    for c in &cases {
+        let Some(b) = block(&c.src) else { continue };
+        let (f, _) = yaml_edit::YamlFile::from_str_relaxed(b);
+        let ok = match f.document() {
+            Some(d) => {
+                d.set("status", "done");
+                let out = f.to_string();
+                let kept = b.split_inclusive('\n').all(|l| out.contains(l.trim_end_matches('\n')));
+                let pre = out.starts_with(b.trim_end_matches('\n'));
+                let added = out.contains("status: done");
+                if !(kept && added) {
+                    eprintln!("yaml-edit add {}: {:?} -> {:?}", c.name, b, out);
+                }
+                format!("{} (original is a prefix: {pre})", kept && added)
+            }
+            None => "no document".into(),
+        };
+        add_ok += ok.starts_with("true") as usize;
+        println!("| {} | {ok} |", c.name);
+    }
+    println!("| **total** | {add_ok} |");
     // hostile values through yaml-edit's setter: must stay one scalar (no key injection)
     for v in ["Meeting: Q3 plan", "evil\ntags: [pwn]", "# not a comment", "[[Note#H|alias]]", "- dash", "'quote"] {
         let (f, _) = yaml_edit::YamlFile::from_str_relaxed("title: T\ndate: 2026-01-01\n");

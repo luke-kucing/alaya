@@ -5,7 +5,7 @@
 Measured on alaya `main` (`c62475f`), 2026-12-27.
 - Machine: Apple M5 Pro (6 super + 12 performance cores, 64 GB), macOS 26. Rust 1.100, Python 3.12.
 - Scripts are in `tests/eval/design/stack/` ([Reproduce](#reproduce)). Nothing in `src/` changed, and no LLM calls were made: every quality number is a retrieval metric.
-- Every claim is either **measured** on this machine or marked **survey only**, with a source.
+- Every claim is either **measured** on this machine or marked **survey only** (with a source where one exists).
 
 > **Read every latency, load, RSS and throughput number in this doc as a ratio within one run, not as an absolute.**
 > The timing battery ran on 2026-12-27 while another project's jobs held this machine's GPU at 86-100% utilisation
@@ -23,7 +23,7 @@ Measured on alaya `main` (`c62475f`), 2026-12-27.
 |---|---|---|---|---|
 | Embedder model | **embeddinggemma-300m (v1), unchanged** | EmbeddingGemma 2 | Gold evidence on 52,662 chunks: EG2 -0.021 dense / -0.036 hybrid `ev_hit@10` (±0.03); granite-small -0.07; LEAF/arctic -0.09 to -0.12; static potion -0.10 to -0.13 | EG2 is the candidate for code/image adapters and late chunking |
 | Embedder precision | **8-bit (GGUF Q8_0); 4-bit (Q4_K_M) acceptable where RAM is tight** | fp32 | Q8_0: cosine 0.9998, top-10 overlap 0.98, `ev_hit@10` +0.002 ±0.007, **no re-embed of an fp32 index**. Q4_K_M: +0.002 ±0.015 hybrid, overlap 0.91 | Requantized from Q8_0 here; a direct fp32→Q4 conversion needs gated weights |
-| Embedder runtime (**provisional**) | **llama.cpp in-process** (`llama-cpp-2`), GGUF mmap; Metal for bulk ingest where present | ONNX Runtime (`ort`) with `model_q4.onnx` / fp32 | Same run, same load: cold load + server start 0.93 s (Q8_0) vs 2.0 s for `ort` fp32 (Rust, cold); query 23 ms (llama.cpp CPU, Q8_0) vs 38-49 ms (ORT fp32) — 0.5-0.6×; RSS 467-777 MB vs 788-1,069 MB; Metal ingest 14 ms/chunk vs 331 (ORT CPU, same conditions) | Rerun clean. llama.cpp CPU ingest is slower than ORT (565 vs 331 ms/chunk), so CPU-only hosts may prefer ORT for bulk ingest; `llama-cpp-2` is a third-party 0.1.x binding |
+| Embedder runtime (**provisional: query speed unresolved**) | **llama.cpp in-process** (`llama-cpp-2`), GGUF mmap; Metal/CUDA for bulk ingest | ONNX Runtime (`ort`), CPU EP pinned | Decided on quality per byte and ingest, not on query speed: its Q4_K_M is neutral on gold (+0.002 ±0.015) where ORT's q4 leans negative (-0.013 ±0.017); Metal ingest ~2× ORT CPU (19.7 vs 42-49 ms/chunk in the first run; 14.4 vs #389's clean 28); cold spawn-to-ready 0.93 s vs 1.6 s for a same-size `ort` q4 session. **Query speed flips between the two contaminated runs** (llama.cpp CPU Q8_0 11.5 vs ORT fp32 10.3 ms in one, 23 vs 39-49 in the other) | Rerun clean. llama.cpp CPU ingest is 1.7-6× slower than ORT, so CPU-only hosts may need ORT for bulk ingest; `llama-cpp-2` is a third-party 0.1.x binding |
 | Language | **Rust** | Go | tantivy and iroh are Rust-only; ort/llama.cpp/SQLite bind over C ABI; rmcp spawn→initialize 9.5 ms | rmcp's 2026-07-28 support is beta |
 | MCP | **rmcp 3.17, stateless streamable HTTP on one server; stdio forwarder over a Unix socket** | rust-mcp-sdk 2.0 | rmcp 9.5 ms spawn→initialize, 0.07 ms per tool call (stdio); today's Python server 2.4-3.6 s spawn→initialize in the same run | Not Tier 1 |
 | YAML | **yaml-edit 0.3** (lossless, error-recovering), line splicer as fallback | saphyr + re-quote retry + splicer | The only crate that parses `title: Meeting: Q3 plan` (6 others error) and round-trips 17/17 blocks byte-for-byte; 15 µs per block (vs 5 µs saphyr) | 0.3.x, one maintainer; first-wins on duplicate keys |
@@ -37,7 +37,7 @@ Measured on alaya `main` (`c62475f`), 2026-12-27.
 
 ### What changes in the #389 design
 
-- **The query embedding is no longer a fixed 7.3 ms floor.** Q8_0 or Q4_K_M give the same gold evidence (§1) at lower cost; the #389 per-query budget (~12 ms) should be re-anchored by the clean rerun of `timing.sh`.
+- **Quantization is quality-neutral** down to Q4_K_M (§1), so the port can ship an 8-bit or 4-bit model (230-334 MB instead of 1.24 GB) without a quality argument. Whether it also lowers the 7.3 ms query floor in #389's budget is not settled: re-anchor it with the clean rerun of `timing.sh`.
 - **Add a BM25-only phase to startup.** BM25 alone scores `ev_hit@10` 0.570 on this corpus, equal to fp32 hybrid, so the server answers the first recall from tantivy while the model loads; this is what makes "first recall ≤ 1 s, model load included" safe regardless of the runtime.
 - **The manifest's model id must include the precision and the file hash**, not just `embeddinggemma-300m`: most public GGUFs of the same name lack the projection head and produce unrelated vectors (cosine ≈ 0). Vectors may only be shared between peers (#389 p2p constraint 4) on an exact `(model, precision, file hash)` match, though Q8_0 and fp32 are interchangeable for retrieval (overlap 0.98).
 - **The stdio attach in #389 §3 becomes a stateless forwarder**: the 2026-07-28 MCP spec drops `initialize` and session ids, so the stdio process forwards JSON-RPC lines over a Unix socket.
@@ -155,7 +155,16 @@ What the numbers say:
 
 ### Cost: load, latency, RSS, ingest
 
-All rows from one run under the load described at the top. **Compare rows with each other; for absolute values scale by the fp32 baseline** (39 ms here vs 7.3 ms clean, 331 vs 28 ms per chunk).
+Two contaminated runs exist: the **first run** (smoke, 64 chunks per variant, while another embedding job loaded the CPU) and the **timing run** below (500 chunks, GPU and memory bus saturated). Where they disagree on a direction, the doc says so. For absolute values, anchor on #389's clean fp32 (7.3 ms per query, 28 ms per chunk).
+
+| first run (64 chunks) | query p50 ms | ingest ms/chunk |
+|---|---:|---:|
+| fastembed fp32 / ORT fp32 | 9.7 / 10.3 | 41.8 / 48.9 |
+| ORT q4 / int8 / fp16 file | 9.4 / 42.0 / 15.5 | 47.3 / 45.7 / 91.1 |
+| llama.cpp Q8_0 CPU | 11.5 | 268.6 |
+| llama.cpp Q8_0 Metal | 15.7 | 19.7 |
+
+Timing run:
 
 Python harness (`embed.py`, 500-chunk sample, length-sorted batches of 16; llama.cpp rows go through `llama-server` over localhost HTTP, ~0.1-0.3 ms per call):
 
@@ -167,7 +176,7 @@ Python harness (`embed.py`, 500-chunk sample, length-sorted batches of 16; llama
 | ORT int8 | 1.67 | **1,734** | **202** | 5.2 | 326 | 0.98 |
 | ORT q4 | 1.91 | 711 | 38.8 | 1.00 | 258 | 0.78 |
 | llama.cpp Q8_0, CPU | 1.35 | 777 | **23.3** | **0.60** | 565 | 1.7 |
-| llama.cpp Q8_0, Metal (full 52k run, GPU shared with the other job) | 0.47 | 467 | 12.1 | 0.31 | **14.4** (batch 64) | **0.04** |
+| llama.cpp Q8_0, Metal (full 52k run, hours earlier, GPU shared with the other job) | 0.47 | 467 | 12.1 | n/a | 14.4 (batch 64) | n/a (different run) |
 | llama.cpp Q4_K_M / Q6_K, Metal (full runs) | 0.38-0.47 | 402-420 | 12-13 | | 16-18 | |
 | EmbeddingGemma 2, ORT fp32 / int8 / q4 | 1.74 / 0.71 / 0.70 | 1,095 / 789 / 705 | 45.3 / 49.5 / 16.6 | | 172 / 93 / 292 | 0.52 / 0.28 / 0.88 |
 | EmbeddingGemma 2, llama.cpp Q8_0, Metal (full run) | – | 521 | 46.7 (cold run) | | 54 | |
@@ -184,7 +193,7 @@ Native Rust (`rust/src/bin/embed.rs`: `ort` 2.0.0-rc.15 with the CPU EP pinned, 
 | embeddinggemma fp16 file | 1,536 / 1,837 | 55 | 71-75 | 587-619 |
 | embeddinggemma int8 | 1,947 / 1,799 | 294 | 111-113 | 382 → **1,538 after queries** |
 | embeddinggemma q4 | 1,868 / 1,588 | 23 | 30-40 | 457 |
-| embeddinggemma fp32, optimized graph cached (`--save-opt`, then load with optimization off) | 1,096 (vs 1,309 same pass) | – | – | – |
+| embeddinggemma fp32 / q4, optimized graph cached (`--save-opt`, then load with optimization off) | fp32 1,096 vs 1,309 default, 1,065 vs 1,080 in a second pass; q4 1,303 vs 1,244, 1,053 vs 1,032 | – | – | – |
 | EmbeddingGemma 2 fp32 / int8 / q4 | 1,597 / 1,525 / 1,456 warm; 1,553 / 1,515 / 1,257 cold | 30 / 319 / 87 | 48-57 / 195-204 / 93-95 | 872 / 401-431 / 463-499 |
 | LEAF (23M) | 181 / 175 | 26 | 20-22 | 81-85 |
 | arctic-embed-m-v1.5 (110M) | 413 / 478 | 20 | 27-28 | 609 |
@@ -192,11 +201,12 @@ Native Rust (`rust/src/bin/embed.rs`: `ort` 2.0.0-rc.15 with the CPU EP pinned, 
 | llama.cpp `llama-server` Q8_0 cold (spawn → health, Metal / CPU) | 930 / 880 | – | 29 / 24 | 467 / 778 |
 | EmbeddingGemma 2 Q8_0 cold (Metal) | 1,860 | – | 47 | 521 |
 
-What the numbers say (as ratios):
-- **ONNX Runtime's int8 is the worst option on Apple silicon**: 5× slower queries than fp32 and an RSS that grows to 1.5-1.7 GB (it keeps dequantized copies). Its q4 file matches fp32 speed at 2/3 of the RSS, but drifts more than llama.cpp's Q4 types (§1).
-- **llama.cpp Q8_0 is the fastest equivalent query path on CPU (0.6× ORT fp32) and loads fastest cold** (GGUF is memory-mapped; spawn to ready 0.9 s including a server process, vs 2.0 s for an `ort` session). Its CPU ingest is 1.7× slower than ORT, while its Metal ingest is ~23× faster than ORT CPU in the same conditions.
-- **Rust does not make the model faster**: native `ort` fp32 (32 ms) ≈ Python fastembed (39 ms); the model is the cost. Rust's win is load: ~1-2 s for a session against #389's 5.7 s Python load, before any GGUF/mmap gains.
-- **The fp16 ONNX file is a trap on CPU**: equivalent vectors, but 2-3.6× slower (ORT inserts casts) for 20% less RSS.
+What the numbers say (as ratios; directions that held in both runs only):
+- **ONNX Runtime's int8 is the worst option here**: 4-5× slower queries than fp32 in both runs, and an RSS that grows to 1.5-1.7 GB after the first queries. Its q4 file matches fp32 query speed at ~2/3 of the RSS, but drifts more than llama.cpp's Q4 types (§1).
+- **llama.cpp vs ONNX Runtime on CPU queries is unresolved**: llama.cpp Q8_0 was 1.1× ORT fp32 in the first run and 0.5-0.6× in the timing run. Its CPU ingest is slower in both (1.7× and 6×). Its **Metal ingest is ~2× ORT CPU** (first run 19.7 vs 42-49 ms/chunk; 14.4 vs #389's clean 28). Its cold start (memory-mapped GGUF, 0.9 s spawn to ready, including a server process) beats a same-size `ort` q4 session (1.6 s).
+- **Rust does not make the model faster**: native `ort` fp32 (32 ms) ≈ Python fastembed (39 ms) in the same run; the model is the cost. Rust's win is load: 0.8-2 s for a session against #389's 5.7 s Python load.
+- **Caching ONNX Runtime's optimized graph had no measurable effect** on load (within the 0.8-1.3 s run-to-run spread).
+- **The fp16 ONNX file is a trap on CPU**: equivalent vectors, but 1.6-3.6× slower for 20% less RSS (survey only for the cause; the model card says the activations do not support fp16).
 - **CoreML/Neural Engine is not usable for this model**: NaN or garbage by default, and 1.7 s per query when forced to fp32 MLProgram (dynamic shapes recompile).
 - EmbeddingGemma 2 ingests up to 3.6× faster than v1 at int8 on ORT (0.28× per chunk), which would matter for bulk ingest, but it is no better on gold evidence (§1).
 
@@ -204,9 +214,9 @@ What the numbers say (as ratios):
 
 - **Model: keep embeddinggemma-300m.** Nothing tested beats it on gold evidence; smaller and static models lose 0.07-0.13 `ev_hit@10`, and EmbeddingGemma 2 is no better (-0.02 to -0.04, ±0.03).
 - **Precision: 8-bit by default (GGUF Q8_0), 4-bit (Q4_K_M) where RAM matters.** Quantization down to Q4_K_M changed gold evidence by ≤ 0.004 (±0.015). Q8_0 is a drop-in for existing fp32 vectors (cosine 0.9998), so the port can read today's index without re-embedding.
-- **Runtime (provisional until the clean rerun): llama.cpp in-process through `llama-cpp-2`**, GGUF memory-mapped, CPU for queries and Metal (or CUDA) for bulk ingest where present. In the same run it had the fastest equivalent query (0.6× ORT fp32), the fastest cold start (0.9 s spawn-to-ready even as a separate server) and the lowest RSS (467-777 MB vs ~0.8-1.1 GB). **Runner-up: `ort` with the CPU EP pinned**, fp32 or `model_q4.onnx`: mature, 1.7× faster than llama.cpp for CPU-only bulk ingest, but a 1.5-2 s session load and more RAM.
-- **Against the targets** (to confirm clean): first recall ≤ 1 s is met by BM25-first startup regardless of model load (Novel ideas); idle RSS ≤ 1 GB is met by Q8_0 or Q4 (467-777 MB with the model resident; fp32 ORT is borderline at 0.8-1.1 GB); recall p50 ≤ 15 ms needs the query embed under ~10 ms, which #389 measured at 7.3 ms for fp32 and which Q8_0 on llama.cpp ran at 0.6× of in this run.
-- **Ingest throughput** (today ~7 notes/s): on Apple silicon, Metal batch-64 ingest ran at 0.04× ORT CPU's per-chunk cost under the same load, i.e. ~20× more chunks per second; on CPU-only hosts, ORT q4 is the faster ingest path. Batching beyond 16 helps only on the GPU.
+- **Runtime (provisional until the clean rerun): llama.cpp in-process through `llama-cpp-2`**, GGUF memory-mapped, Metal (or CUDA) for bulk ingest where present. It wins on what held in both runs: better quality per byte at 4 bits (§1), ~2× faster GPU ingest than ORT on CPU, and a faster cold start than a same-size `ort` session. **Query speed is the open question** (the two runs disagree); if the clean rerun shows ORT clearly faster per query, use **`ort` with the CPU EP pinned** for queries (fp32 or `model_q4.onnx`) and keep llama.cpp for GPU ingest. ORT is also the faster CPU-only ingest path (1.7-6×).
+- **Against the targets** (to confirm clean): first recall ≤ 1 s is met by BM25-first startup regardless of model load (Novel ideas); idle RSS ≤ 1 GB is met by any 8-bit or 4-bit model (457-777 MB resident; fp32 ORT is borderline at 0.8-1.1 GB); recall p50 ≤ 15 ms needs the query embed under ~10 ms, which #389 measured at 7.3 ms for fp32 ORT.
+- **Ingest throughput** (today ~7 notes/s): Metal batch-64 ingest is ~2× ORT CPU per chunk; on CPU-only hosts ORT is the faster ingest path.
 
 ## 2. Language
 
@@ -256,7 +266,8 @@ One-field edits (set `title`, add `status`), byte-for-byte:
 |---|---|
 | Rust port of `set_frontmatter_field` (line splicer, value JSON-encoded) | **18 / 19 identical to the Python oracle**; the 19th is CRLF, where the oracle is wrong (below) and the port keeps `\r\n` |
 | `yaml-edit` round trip (parse → print, no edit) | **17 / 17 byte-identical**, malformed cases included |
-| `yaml-edit` `set("title", …)`: every byte outside the `title` line unchanged | 15 / 17; the two misses are correct edits my check was too strict for (a block with no trailing newline gains one; an empty block) |
+| `yaml-edit` `set("title", …)`: every byte outside the `title` line unchanged | 15 / 17: the block without a trailing newline gains one before the appended key (a correct edit), and the empty block yields no document, so nothing is edited (the splicer handles it) |
+| `yaml-edit` `set("status", …)` (a new key) on every block: every original line survives byte-for-byte | **16 / 16** blocks that have a document, malformed ones included; the original block is a prefix of the output each time |
 | `yaml-edit` setter with hostile values (`Meeting: Q3 plan`, `evil\ntags: [pwn]`, `# not a comment`, `[[Note#H\|alias]]`, `- dash`, `'quote`) | 6 / 6 read back as the same single string: it quotes or uses a block scalar as needed, so no key injection |
 | edit cost | line splicer 0.8 µs per edit |
 
@@ -323,7 +334,7 @@ Leiden (`leiden.py`): 10k notes: igraph 0.14 s (modularity 0.283), graspologic-n
 | | choice | runner-up | what decides it | risks |
 |---|---|---|---|---|
 | Online PPR | **Our own CSR + power iteration** (the #389 design; ~60 lines, `graph.rs`) | petgraph | petgraph 0.8's `page_rank` is O(V²·deg) per iteration: for every node it scans every node's out-edges looking for an edge to it (source, `algo/page_rank.rs`), and it has no personalized variant. Measured above. | – |
-| Offline analytics (#395): Leiden | **igraph (C core) in the offline sidecar**, or a Rust Leiden port of graspologic-native's core if it must be in-process | graspologic-native (Rust core, Python binding) | igraph is 2× faster and finds higher-modularity partitions (0.28 vs 0.26) at 100k notes; #395 is offline, so a sidecar costs nothing on the query path. | graspologic-native is in maintenance; igraph is GPL-2.0, which is fine in a separate sidecar process but not linked into the binary. |
+| Offline analytics (#395): Leiden | **igraph (C core) in the offline sidecar**, or a Rust Leiden port of graspologic-native's core if it must be in-process | graspologic-native (Rust core, Python binding) | igraph is 2× faster and finds higher-modularity partitions (0.28 vs 0.26) at 100k notes; #395 is offline, so a sidecar costs nothing on the query path. | python-igraph is GPL-2.0-or-later (survey only, from its PyPI metadata): fine in a separate sidecar process, not linked into the binary. |
 | PageRank, betweenness, paths, link prediction | **On our CSR snapshot**, hand-written (each is tens of lines on a CSR), petgraph only for BFS/Dijkstra conveniences | `graphrs`, `rustworkx-core` (survey only) | The CSR is already resident (#389); copying it into a petgraph `Graph` costs memory for algorithms we can write directly. | – |
 | GNN (link prediction, node embeddings) | **Optional offline sidecar: PyTorch Geometric** on the CSR snapshot, results written back as derived attributes | cuGraph (NVIDIA-only) | Survey only. #395 is offline; a GNN never sits on the query path. PyG runs on CPU and Apple MPS; cuGraph needs CUDA. | A Python sidecar for an optional feature. |
 
@@ -374,7 +385,7 @@ A small spike (`rust-iroh/`), not a build: two iroh 1.7 endpoints in one process
 | **Binary-native embedders** (models trained for 1-bit codes) | yes, for the models in hand | **Not needed.** The three-stage scan keeps the model's own top-10 at `bin3_rec10` 0.990-0.998 for every model tested (fp32 gemma 0.998); a model trained for binary codes has at most 0.002 to gain at this scale. |
 | **EmbeddingGemma 2** (2026-09, Apache 2.0, 8K context, MRL, multimodal) | yes | **Do not switch now.** -0.021 dense / -0.036 hybrid against v1 (±0.03), with no latency or memory win at the same precision (§1 cost table). Keep it as the candidate for code and image sources and for late chunking (8K context); re-test when those adapters land. |
 | **Late chunking / contextual chunk embeddings** (#380) | no | **Revisit with #380 on a long-context model.** EmbeddingGemma 1 truncates at 2,048 tokens; EmbeddingGemma 2's 8K context makes late chunking of whole notes possible. alaya already has `late_chunking.py` for jina-v3. |
-| **GPU / Neural Engine for ingest** | yes | **Adopt the GPU for bulk ingest through llama.cpp (Metal, and CUDA on Linux); reject CoreML/ANE.** llama.cpp Metal Q8_0 at batch 64 embedded the full 52k corpus at 14.4 ms/chunk while sharing the GPU with another job (ORT CPU: 331 ms/chunk under the same load). ONNX Runtime's CoreML EP gives NaN (fp16 activations) or, forced to fp32 MLProgram, 1.7 s per query because dynamic shapes recompile. Queries stay on the CPU, where a single sequence has no GPU launch overhead. |
+| **GPU / Neural Engine for ingest** | yes | **Adopt the GPU for bulk ingest through llama.cpp (Metal, and CUDA on Linux); reject CoreML/ANE.** llama.cpp Metal Q8_0 embedded at ~2× ORT CPU's rate: 19.7 vs 42-49 ms/chunk in the first run, and 14.4 ms/chunk (batch 64, full 52k corpus, GPU shared with another job) against #389's clean ORT 28 ms. ONNX Runtime's CoreML EP gives NaN (fp16 activations) or, forced to fp32 MLProgram, 1.7 s per query because dynamic shapes recompile. Queries stay on the CPU, where a single sequence has no GPU launch overhead. |
 | **Speculative recall for the #386 prompt hook** | no (arithmetic) | **Not worth it.** The whole default recall is ~12-15 ms in-process (#389) and the hook's cost is spawning a client and connecting; a 6 ms native spawn plus an LRU query cache (already in `embedder.py`) cover it. Speculating on partial prompts spends embeddings on text that changes. |
 | **WASM plugins for source adapters** (code, PDF, chat) | no | **Adopt for third-party adapters only**, on wasmtime 52 with the component model (a WIT interface: `bytes → chunks, edges, meta, source_date`). Adapters run on the write path, off the query path, so WASM overhead is irrelevant; first-party adapters stay native Rust. Extism 1.42 is the simpler bytes-in/bytes-out alternative. Survey only. |
 | **2026 agent-memory work** | no | HIPPOCAMPUS ([arXiv 2602.13594](https://www.arxiv.org/pdf/2602.13594)) replaces dense vectors with binary signatures over token streams: consistent with the binary-first scan, but its signatures are random-indexing, not neural. True Memory ([arXiv 2605.04897](https://arxiv.org/pdf/2605.04897)) runs agent memory as one SQLite file on edge devices: the same catalog-centred shape as #389. Neither changes the design. Survey only. |
