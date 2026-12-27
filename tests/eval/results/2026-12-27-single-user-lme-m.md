@@ -34,6 +34,8 @@ calls. Intervals are paired 95% (1.96 SE).
     `base_join`).
   - 135,393 chunks took 5,543 s (24 chunks/s, CPU).
   - Gate: 64 cached chunks were re-embedded, min cosine 1.00000.
+  - `alaya` was imported from the shared venv's editable install (the main checkout's `src/`), not from this
+    branch. The parity gate shows it matches the cache.
 - **Search and checks.**
   - Each question searches only its own haystack. BM25 is re-indexed per question with its own IDF (bm25s, en
     stopwords, as in `score.py`).
@@ -50,12 +52,14 @@ calls. Intervals are paired 95% (1.96 SE).
    - Dense scores `ev_hit@10` 0.875, with 15 of 120 questions missed. That compares with 0.987 on the S haystacks.
    - Dense `ev_all@10` is 0.683 and `ev_all@50` 0.908.
    - Headroom is in multi-session (dense `ev_all@10` 0.516) and temporal-reasoning (0.485, `ev_hit@10` 0.758).
+   - Knowledge-update and single-session-assistant are at 1.000 for dense, so 32 of the 120 questions carry no
+     `ev_hit@10` signal. `ev_all@10` (0.683) is the metric with real headroom for model comparisons.
    - The cost is resolution. At n=120 a paired interval is about ±0.04-0.07, so only differences of about 5 points
-     or more between models will separate. To halve that, run all 470 questions. That means roughly 4x the new
-     chunks, so expect several hours of embedding.
+     or more between models will separate. To halve that, run all 470 questions. The number of new chunks that
+     takes was not measured. It is under 4x, because haystacks overlap: 295k rows held 170k unique texts.
 2. **Dense beats BM25 on a single user**: +0.092 ±0.073 `ev_hit@10`, +0.083 ±0.082 `ev_all@10`. This reverses the
-   pooled result, which was a pooling artefact.
-3. **Hybrid adds a little over dense, and the weight is not identifiable.**
+   pooled result, which was a pooling artefact. It is the only difference at n=120 that clears its interval.
+3. **Hybrid is not separable from dense at n=120, and the weight is not identifiable.**
    - Min-max at w=0.5 scores 0.908 in-sample. Picked on each half and scored on the other, both halves pick 0.5:
      held-out 0.908, +0.033 ±0.046 vs dense, +0.125 ±0.059 vs BM25.
    - The bootstrap 95% range of the best weight is 0.4-0.9. Every weight from 0.4 to 1.0 is within 1.96 SE of the best.
