@@ -17,7 +17,7 @@ The rule was "best", not "good enough". The requirements come from three use cas
 |---|---|---|
 | Source of truth | The vault, plus an append-only **signed event log** for memory writes. Every index is derived from those two. | The only costly derivation is embedding: 28 ms per chunk (`bench_pipeline`). A rebuild is safe, just slow. |
 | Durable index store | **Hybrid.** One SQLite catalog (WAL, one transaction per write batch) holds sources, chunks, metadata, edges, the manifest, free slots and dirty marks. Vectors live in append-only arenas beside it. tantivy holds BM25. | **Writes:** 847 notes/s at 50k notes, against 2,303 for all-in-SQLite and 33 for LanceDB with compaction. Embedding caps real ingest at ~7 notes/s anyway. **Query:** 8.6 ms (Python driver), against 200 ms for all-in-SQLite (FTS5) and 46 ms for LanceDB. **Crashes:** 0 torn notes and 0 lost acknowledged writes in 10 kills. LanceDB plus its sidecar drifted after 1 of 20 kills. |
-| Vector index | **Exact, no ANN index.** Per namespace: a 1-bit sign-code Hamming scan, then int8 rescoring of the top-1,000, then f32 rescoring of the top-50. | 768-d, one thread: **0.68 ms at 50k (real data, recall@10 0.999), 1.85 ms at 500k (0.998), 4.96 ms at 2M (0.992).** The best HNSW (faiss M=32) gets 0.51 ms at 2M with recall 0.967, but costs 6.7 GB, a 138 s build, 3.8 ms per insert and no delete. |
+| Vector index | **Exact, no ANN index.** Per namespace: a 1-bit sign-code scan keeps a pool of P1 (calibrated per model, 1,000-4,000), int8 keeps 100, f32 picks the dense top-50 for fusion. See "Top-50 output" in §1. | 768-d, one thread: **0.68 ms at 50k (real data, recall@10 0.999), 1.85 ms at 500k (0.998), 4.96 ms at 2M (0.992).** The best HNSW (faiss M=32) gets 0.51 ms at 2M with recall 0.967, but costs 6.7 GB, a 138 s build, 3.8 ms per insert and no delete. |
 | Quantization and dims | Score at 768-d. Never truncate to 256-d for the final score. | 256-d Matryoshka keeps 0.68 / 0.60 / 0.50 of the 768-d top-10 at 50k / 500k / 2M. Binary 768-d codes (96 B) are smaller than int8 256-d (256 B) and far more faithful. |
 | Tiering | **Resident:** binary codes plus the int8 arena (mmap'd and prefetched at open), the slot table, graph CSR, tantivy dictionaries. **Cold** (mmap, at most 50 rows read per query): f32 rows. Chunk text stays in SQLite, or in the source. | 2M vectors: the working set is ~1.7 GB (binary + int8), against 5.9 GB for f32 resident, at 5.4 ms per query against 56 ms. A cold int8 tier would cost ~100 ms per query, so it is prefetched. The cold f32 stage adds 3.4 ms with serial SSD reads (8.8 ms against 5.4 ms warm). |
 | Graph | A resident CSR (out and in) plus per-node deltas, updated per write. **PPR by power iteration on the resident CSR** (identical results to today). Local push PPR only for team-size graphs. Immutable snapshots serve offline analytics (#395). | Per multi-hop query at 1k / 10k / 100k notes: today 20 / 208 / 2,705 ms; resident CSR plus power iteration **0.21 / 2.0 / 22 ms with overlap@10 = 1.0**. Local push needs eps ≤ 1e-6 to reach 0.96-0.99 overlap; that is 551k edge visits at 100k (pure Python 125 ms; native estimate ~2-5 ms). |
@@ -48,6 +48,13 @@ That is **~12 ms**. Add 2 ms for gated graph expansion (10k-note graph) and ~4 m
 - **Format-agnostic sources.** Markdown first; code, PDFs, chat logs and agent memory later. See "Sources are adapters".
 - **Decentralized memory later (#397).** See "Constraints from p2p memory".
 
+**Targets for #388's decision gate** (50k notes, warm unless stated):
+- recall p50 ≤ 15 ms;
+- first recall after a cold start ≤ 1 s, model load included (today 2.8-3.8 s import plus 5.7 s model load);
+- idle RSS with the embedder loaded ≤ 1 GB (today 2.55 GB peak at 5k notes).
+
+The embedder, not the store, sets most of these. The `embeddinggemma-300m` ONNX file is 1.24 GB in fp32, against 587 MB for the whole hybrid store at 50k notes. Its runtime and quantization are part of the stack decision.
+
 ### What is not a note (needs real durability)
 
 | state today | rebuildable from the vault? | in the port |
@@ -57,7 +64,14 @@ That is **~12 ms**. Add 2 ms for gated graph expansion (10k-note graph) and ~4 m
 | `audit.jsonl` (two-phase confirm trail) | no | Kept as an append-only record with fsync per entry. It is not an index. It can become events too. |
 | Confirm-token single-use set (`confirm._used`) | no, memory only | Today a token can be replayed after a restart, within its 60 s TTL. The catalog keeps used signatures until they expire. |
 | Task ledger | yes: notes under `tasks/`, plus `.ledger.lock` | Unchanged. The writer thread replaces the lock file. |
-| Embeddings | yes, but costly | They are the only expensive derived data, so the arenas must survive crashes. They do (see the crash table). |
+| Embeddings | yes, but costly: 28 ms per chunk, so ~2 h at 50k notes and ~16 h at 2M vectors | They are the only expensive derived data, so the arenas must survive crashes. They do (see the crash table). **Reuse rule:** a vector is keyed by `(content id, model id)`. A rebuild, a rename, or an edit re-embeds only chunks whose text changed; an edit keeps the slots of unchanged chunks instead of freeing them. |
+
+### Which record wins
+
+- **The note file wins for content.** Users own their Markdown, and zk and Obsidian must keep working, so a hand edit is never overwritten from the log.
+- **The log wins only for state with no file home:** dream relations, supersessions on hand-written notes, audit entries, used confirm tokens. A memory write that creates or edits a note writes the file and an event; the file is what the index reads.
+- Under p2p (#397) a hand edit is recorded as an "edit observed" event, so peers converge on the file's content.
+- **Signing keys:** one key per device (or per server). Each event also records the principal and the agent that wrote it, so agents need no keys of their own. Rotation and revocation are decided in #397.
 
 ## Methodology and caveats
 
@@ -145,6 +159,27 @@ HNSW is the only family that is faster at 2M, and it pays for that with:
 - no exact scoping.
 
 IVF-PQ needs a full-vector refine pass to reach 0.95, and that brings back the f32 RAM. RaBitQ matches binary codes once refined, but runs 1.5× slower at 2M and is a faiss-only codec. Plain sign bits plus `popcount` is ~20 lines of Rust.
+
+### Top-50 output (review, `bench_cascade`)
+
+The tables above score a top-10 output. The read path feeds the **dense top-50** into fusion, so the cascade was re-measured at k=50 (`tests/eval/results/2026-12-27-c62475f-cascade-top50.md`; recall only, no timing).
+- **Symmetric** means Hamming distance between sign codes, as above.
+- **Asymmetric** scores the f32 query against the sign codes of the documents (`q · sign(x)`).
+
+| stage 1 → int8 → f32 top-50 | 50k rec50 | 500k rec50 | 2M rec50 |
+|---|---:|---:|---:|
+| symmetric 1,000 → 50 (the top-10 settings) | 0.989 | 0.977 | 0.959 |
+| symmetric 1,000 → 100 | 0.994 | 0.983 | 0.965 |
+| symmetric 4,000 → 100 | 0.999 | 0.997 | 0.994 |
+| **asymmetric 1,000 → 100** | **0.999** | **0.999** | **0.997** |
+| asymmetric 2,000 → 100 | 0.999 | 1.000 | 0.999 |
+| faiss HNSW M=32, ef=128 | 0.979 | 0.962 | not run |
+| faiss HNSW M=32, ef=1024 | 0.998 | 0.996 | not run |
+
+- **int8 must keep 2k, not 50.** Keeping 100 recovers everything the stage-1 pool holds; 200 and 400 add nothing.
+- **Asymmetric stage 1 matches a pool 4× larger.** Asymmetric 1,000 ≥ symmetric 4,000 at every size. Its scan costs more per row: a 4-bit query costs about 4 popcounts per row, or the scan can use byte lookup tables. Symmetric pays instead in rescoring 4× more int8 rows (~3 MB of random reads at 4,000). Which is cheaper is a native timing question for the port. Both reach ≥ 0.994 at 2M.
+- **Pool sizes are calibrated, not fixed.** When an index is built, measure stage-1 and int8 recall on a sample of real queries against exact f32, and size P1 for rec50 ≥ 0.995. A model change (#399) then cannot silently cost recall.
+- **HNSW at k=50 needs ef ≈ 1,024 to match**, which erodes its speed advantage; ef=128 loses 2-4% of the top-50.
 
 **Revisit ANN only if one namespace passes ~10M vectors.** By extrapolation, a 10M binary scan is ~22 ms on one core and ~3-5 ms sharded. The candidate then is usearch i8, mmap'd, per namespace.
 
@@ -397,8 +432,8 @@ The vault is not re-read on recovery.
 
 **Read path:**
 1. Resolve the principal to its readable namespaces.
-2. Per namespace, run binary Hamming (sharded above ~500k vectors) → int8 top-1,000 → f32 top-50, and tantivy BM25 top-50, in parallel.
-3. Fuse with today's per-model fusion (linear 0.7 for embeddinggemma), then PPR when the query is gated.
+2. Per namespace, run the binary stage (pool P1, calibrated; sharded above ~500k vectors) → int8 top-100 → f32 top-50, and tantivy BM25 top-50, in parallel.
+3. Merge dense hits across namespaces by raw score (same model, so scores compare), then fuse dense with BM25 by today's per-model fusion (linear 0.7 for embeddinggemma), then PPR when the query is gated.
 4. Fetch hit metadata with one indexed catalog query.
 
 **Maintenance:**
@@ -436,7 +471,7 @@ The Markdown adapter owns wikilink resolution, including today's zk title links 
 - Every row and arena belongs to a `namespace` (u32): a user's vault, a team vault, or an agent's scratch space. Each namespace carries a replication policy: `private`, `shared:<team>` or `public`.
 - A client token maps to a principal, and a principal to `(namespace, read|write)` grants, resolved once per request. A query names its namespaces, and the server rejects any it may not read. There is no "all".
 - **Isolation is physical.** Each namespace has its own vector arena, its own tantivy index and its own graph partition, so a query only touches arenas it may read. A forgotten filter cannot leak rows, and scoped search is exact and faster.
-- Cross-namespace recall (a user plus their team) scans each granted namespace and fuses the results with RRF.
+- Cross-namespace recall (a user plus their team) scans each granted namespace and **merges dense hits by raw score**: one model, so the scores compare, and the merge is exactly the global top-k. RRF across two namespaces (80/20 split, 50k) kept only 0.70 of the true top-50 (`bench_cascade --merge`). BM25 scores depend on each index's statistics, so BM25 merges by RRF or after normalisation.
 - Writes to a shared namespace go through the single writer with group commit. The writing agent and session are recorded in `meta{}` and in the event's author key.
 
 ## Constraints from p2p memory (#397)
@@ -498,6 +533,7 @@ $R.bench_store crash --store hybrid --trials 10
 $R.bench_store batch --store sqlite
 $R.bench_store concurrency --store hybrid        # threads in one process (GIL-bound)
 $R.bench_store procs --store hybrid              # reader processes + 1 writer
+uv run --no-sync --with faiss-cpu python -m tests.eval.design.bench_cascade --n 50000 --hnsw --merge  # top-50 recall; also --n 500000 / 2000000
 $R.bench_graph --sizes 1000,10000,100000
 $R.bench_tiering --n 2000000
 $R.bench_pipeline --notes 50000                  # downloads the sparse, rerank and late-interaction models
