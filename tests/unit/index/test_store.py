@@ -62,6 +62,42 @@ class TestUpsertNote:
         assert store.count() == 2
 
 
+class TestCompaction:
+    """#387: LanceDB leaves one fragment per write; compaction keeps recall flat as the vault grows."""
+
+    def _write(self, store: VaultStore, n: int) -> None:
+        for i in range(n):
+            path = f"notes/n{i}.md"
+            chunks = _make_chunks(path, f"note {i} about kubernetes")
+            upsert_note(path, chunks, _fake_embeddings(chunks), store)
+
+    def test_compact_merges_fragments_and_keeps_rows(self, tmp_path: Path) -> None:
+        store = VaultStore(tmp_path / "lance")
+        with patch("alaya.index.store._COMPACT_EVERY", 10**9):
+            self._write(store, 6)
+        table = store._get_table()
+        assert table.stats()["fragment_stats"]["num_fragments"] == 6
+        store.compact()
+        assert table.stats()["fragment_stats"]["num_fragments"] == 1
+        assert store.count() == 6
+
+    def test_writes_trigger_compaction_every_n(self, tmp_path: Path) -> None:
+        store = VaultStore(tmp_path / "lance")
+        with patch("alaya.index.store._COMPACT_EVERY", 3), patch.object(store, "compact", wraps=store.compact) as spy:
+            self._write(store, 7)
+            delete_note_from_index("notes/n0.md", store)
+            delete_note_from_index("notes/n1.md", store)
+        assert spy.call_count == 3  # after writes 3, 6 and 9 (7 upserts + 2 deletes)
+
+    def test_failed_compaction_does_not_break_writes(self, tmp_path: Path) -> None:
+        store = VaultStore(tmp_path / "lance")
+        store._get_table()
+        with patch("alaya.index.store._COMPACT_EVERY", 1), \
+             patch.object(type(store._table), "optimize", side_effect=OSError("disk full")):
+            self._write(store, 2)
+        assert store.count() == 2
+
+
 class TestDeleteNoteFromIndex:
     def test_removes_chunks_for_path(self, tmp_path: Path) -> None:
         store = VaultStore(tmp_path / "lance")
