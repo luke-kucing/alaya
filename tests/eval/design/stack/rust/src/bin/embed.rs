@@ -92,6 +92,13 @@ fn main() {
             ort::session::builder::AutoDevicePolicy::PreferCPU
         };
         let mut b = ort::session::Session::builder(&env).unwrap().with_auto_device(policy).unwrap();
+        // `--save-opt p`: write the optimized graph once; `--no-opt`: load a pre-optimized graph without re-optimizing
+        if let Some(p) = get("--save-opt") {
+            b = b.with_optimized_model_path(p).unwrap();
+        }
+        if args.iter().any(|a| a == "--no-opt") {
+            b = b.with_optimization_level(ort::session::builder::GraphOptimizationLevel::Disable).unwrap();
+        }
         if let Some(n) = get("--threads") {
             b = b.with_intra_threads(n.parse().unwrap()).unwrap();
         }
