@@ -46,12 +46,12 @@ def top(x: np.ndarray, k: int = K) -> np.ndarray:
     return idx[np.argsort(-x[idx], kind="stable")]
 
 
-def lin_top(d, b, w):
-    """score.py's ``hybrid``: min-max within each list's own top-50, a doc missing from one list scores 0 there."""
+def lin_top(d, b, w, depth=K):
+    """score.py's ``hybrid``: min-max within each list's own top-``depth``, a doc missing from one list scores 0."""
     s: dict[int, float] = {}
-    for j, v in zip(top(d), mm(d[top(d)])):
+    for j, v in zip(top(d, depth), mm(d[top(d, depth)])):
         s[int(j)] = w * v
-    for j, v in zip(top(b), mm(b[top(b)])):
+    for j, v in zip(top(b, depth), mm(b[top(b, depth)])):
         s[int(j)] = s.get(int(j), 0.0) + (1 - w) * v
     return np.array(sorted(s, key=s.get, reverse=True)[:K])
 
@@ -79,6 +79,7 @@ def full(d, b, w, norm):
 WS = [round(0.1 * i, 1) for i in range(11)]
 VARIANTS = {"BM25 only": lambda d, b: top(b), "dense only": lambda d, b: top(d),
             **{f"minmax top-50 w={w}": partial(lin_top, w=w) for w in WS},
+            **{f"minmax top-{n} w=0.7": partial(lin_top, w=0.7, depth=n) for n in (80, 120)},  # production depths
             "RRF k=60 (top-50 each)": rrf,
             **{f"full minmax w={w}": partial(full, w=w, norm=mm) for w in WS},
             **{f"full z-score w={w}": partial(full, w=w, norm=z) for w in WS}}
@@ -95,7 +96,10 @@ def main() -> int:
     sids, texts, qs = [c["sid"] for c in corpus], [c["text"] for c in corpus], [lab["q"] for lab in labels]
     cv, qv = np.load(OUT / "vecs" / "base.npy"), np.load(OUT / "vecs" / "base.q.npy")
     data = {q["question_id"]: q for q in json.loads(LME.read_text())}
-    sess = {sid: s for q in data.values() for sid, s in zip(q["haystack_session_ids"], q["haystack_sessions"])}
+    sess: dict[str, list] = {}
+    for q in data.values():  # first occurrence wins, as in embed_corpus.rounds
+        for sid, s in zip(q["haystack_session_ids"], q["haystack_sessions"]):
+            sess.setdefault(sid, s)
     index = {(c["sid"], c["round"]): i for i, c in enumerate(corpus)}
     n = len(labels)
     out: list[str] = []
@@ -145,6 +149,8 @@ def main() -> int:
     for c in corpus:
         turns = sess[c["sid"]][2 * c["round"]: 2 * c["round"] + 2]
         full_texts.append("\n".join(f"{t['role']}: {t['content']}" for t in turns))
+    assert all(f[:CUT] == t for f, t in zip(full_texts, texts)), "untruncated text does not match the corpus"
+    assert all(set(m) == set(lab["evidence"]) for m, lab in zip(cls, labels)), "classified chunks != evidence"
     sb_full = bm25_matrix(full_texts, qs)
     ranks = {"BM25": [top(sb[i], 10) for i in range(n)], "dense": [top(sd[i], 10) for i in range(n)],
              "hybrid w=0.7": [lin_top(sd[i], sb[i], 0.7)[:10] for i in range(n)],
@@ -180,13 +186,25 @@ def main() -> int:
     show(f"2a. Fusion on the pooled corpus (best by ev_hit@10, picked in-sample: {best})", rows)
     assert res["minmax top-50 w=0.0"]["ev_hit@10"].mean() == res["BM25 only"]["ev_hit@10"].mean()
     assert res["minmax top-50 w=1.0"]["ev_hit@10"].mean() == res["dense only"]["ev_hit@10"].mean()
-    h, b = res["minmax top-50 w=0.7"]["ev_hit@10"], res["BM25 only"]["ev_hit@10"]
-    rows = [{"pair": "hybrid w=0.7 vs BM25", "both hit": int((h * b).sum()), "hybrid only": int((h > b).sum()),
-             "BM25 only": int((b > h).sum()), "neither": int(((1 - h) * (1 - b)).sum())}]
-    h = res[best]["ev_hit@10"]
-    rows.append({"pair": f"{best} vs BM25", "both hit": int((h * b).sum()), "hybrid only": int((h > b).sum()),
-                 "BM25 only": int((b > h).sum()), "neither": int(((1 - h) * (1 - b)).sum())})
+    b, rows = res["BM25 only"]["ev_hit@10"], []
+    for name, h in (("score.py hybrid() w=0.7 (the doc's 0.570)", ref["hybrid w=0.7"]["ev_hit@10"]),
+                    ("minmax top-50 w=0.7 (this script)", res["minmax top-50 w=0.7"]["ev_hit@10"]),
+                    (best, res[best]["ev_hit@10"])):
+        rows.append({"variant vs BM25": name, "both hit": int((h * b).sum()), "variant only": int((h > b).sum()),
+                     "BM25 only": int((b > h).sum()), "neither": int(((1 - h) * (1 - b)).sum())})
     show("2b. Discordant questions (ev_hit@10)", rows)
+    # score.py's hybrid() takes BM25 ids from bm25s.retrieve, this script from get_scores: same scores, tie order may differ
+    ours = [lin_top(sd[i], sb[i], 0.7)[:10] for i in range(n)]
+    theirs = hybrid(qv, cv, bm_ids, bm_sc)[:, :10]
+    diff = [i for i in range(n) if set(ours[i].tolist()) != set(theirs[i].tolist())]
+    bm_ties = sum(len(np.unique(bm_sc[i])) < K for i in diff)
+    h7 = res["minmax top-50 w=0.7"]["ev_hit@10"]
+    show("2b'. score.py hybrid() vs this script's w=0.7, and depth / pooled-normalisation effects at w=0.7",
+         [{"check": "questions whose top-10 set differs (of which with tied BM25 top-50 scores)",
+           "value": f"{len(diff)} ({bm_ties})"},
+          {"check": "ev_hit@10 differs on", "value": str(int((ref['hybrid w=0.7']['ev_hit@10'] != h7).sum()))},
+          *({"check": f"{k} - minmax top-50 w=0.7", "value": ci(res[k]["ev_hit@10"], h7)}
+            for k in ("minmax top-80 w=0.7", "minmax top-120 w=0.7", "full minmax w=0.7", "full z-score w=0.7"))])
     rows = []
     for fam in ("minmax top-50", "full minmax", "full z-score"):
         cv_hit = np.empty(n)
@@ -245,6 +263,23 @@ def main() -> int:
                      "own non-gold haystack sessions": src.count("own") / len(src),
                      "other questions' sessions": src.count("other") / len(src)})
     show("3c. Pooled top-10 by source", rows)
+    # unlabelled positives: chunks in other sessions that duplicate a question's evidence (exact text or cosine >= 0.95)
+    by_text: dict[str, list[int]] = {}
+    for j, t in enumerate(texts):
+        by_text.setdefault(t, []).append(j)
+    alias = []
+    for lab in labels:
+        e = np.array(lab["evidence"])
+        near = set(np.nonzero((cv @ cv[e].T).max(1) >= 0.95)[0].tolist()) | {j for x in e for j in by_text[texts[x]]}
+        alias.append({j for j in near if sids[j] not in lab["gold"]})
+    rows = []
+    for k in ("BM25 only", "dense only", "minmax top-50 w=0.7", best):
+        r10 = [set(VARIANTS[k](sd[i], sb[i])[:10].tolist()) for i in range(n)]
+        hit = np.array([bool(r & set(lab["evidence"])) for r, lab in zip(r10, labels)], float)
+        dup = np.array([bool(r & (set(lab["evidence"]) | a)) for r, lab, a in zip(r10, labels, alias)], float)
+        rows.append({"variant": k, "ev_hit@10": float(hit.mean()), "counting duplicates as hits": float(dup.mean())})
+    show(f"3d. Duplicated evidence in other sessions ({sum(map(bool, alias))} of {n} questions have any; "
+         f"{sum(map(len, alias))} chunks)", rows)
 
     # 4. per question type
     rows = []
