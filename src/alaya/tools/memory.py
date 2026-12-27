@@ -293,7 +293,7 @@ _STOPWORDS = frozenset(
     "its me my of on or our so than that the their them then there these they this to us was we were what "
     "when where which who whom why will with would you your about any all also just like many much".split()
 )
-# Turn ranking, measured on a LongMemEval dev slice (seed 7, disjoint from the reported seed 0):
+# Turn ranking, tuned on a LongMemEval slice (10 per type, seed 7; it overlaps the reported seed-0 sample):
 # a turn in a retrieved chunk gets this fraction of the note's best lexical score added;
 _CHUNK_BONUS = 0.5
 # a turn next to a matching one ranks at this fraction of its neighbour's score;
