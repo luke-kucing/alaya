@@ -422,7 +422,7 @@ audit.jsonl               append-only, fsync per entry (or audit events in the l
    - update the resident binary codes, the slot table and the graph deltas (RCU swap);
    - add tantivy documents;
    - commit tantivy every 64 writes or 1 s, then clear the dirty marks;
-   - until that commit, keep the new chunks in a small in-memory **recent buffer** that every BM25 query also scans (brute force over at most a few hundred chunks, µs). **Read-your-writes is a requirement:** an agent that writes a memory and recalls it in the next call must find it by keyword as well as by vector.
+   - until that commit, keep the new chunks in a small in-memory **recent buffer** that every BM25 query also scans (brute force over at most a few hundred chunks, µs). **Read-your-writes is a requirement:** an agent that writes a memory and recalls it in the next call must find it by keyword as well as by vector. BM25 hits are also checked against the catalog's current chunk ids, so text from an edited or deleted source that tantivy has not yet dropped is never returned.
 
 **Recovery at open:**
 - truncate each arena to its manifest length;
@@ -438,7 +438,7 @@ The vault is not re-read on recovery.
 4. Fetch hit metadata with one indexed catalog query.
 
 **Maintenance:**
-- Compact a namespace's arenas when dead slots pass 25%: write new arena files, then switch the manifest generation in one transaction. Old arena files are unmapped and deleted only after every reader holding the old generation has finished (an epoch counter, the same RCU rule as the graph). Readers never see a file vanish mid-query.
+- Compact a namespace's arenas when dead slots pass 25%: write new arena files, then switch the manifest generation in one transaction. Each query holds a reference-counted snapshot of the generation it started on, and the old files are unmapped and unlinked when the last reference drops. One process owns the directory, so no cross-process epoch is needed. At open, delete arena files from generations the manifest no longer names (left by a crash mid-compaction).
 - tantivy merges its segments itself.
 - Nothing runs on a timer that a query has to wait for; the compaction stalls measured on LanceDB do not exist in this design.
 
@@ -474,6 +474,13 @@ The Markdown adapter owns wikilink resolution, including today's zk title links 
 - **Isolation is physical.** Each namespace has its own vector arena, its own tantivy index and its own graph partition, so a query only touches arenas it may read. A forgotten filter cannot leak rows, and scoped search is exact and faster.
 - Cross-namespace recall (a user plus their team) scans each granted namespace and **merges dense hits by raw score**: one model, so the scores compare, and the merge is exactly the global top-k. RRF across two namespaces (80/20 split, 50k) kept only 0.70 of the true top-50 (`bench_cascade --merge`). BM25 scores depend on each index's statistics, so BM25 merges by RRF or after normalisation.
 - Writes to a shared namespace go through the single writer with group commit. The writing agent and session are recorded in `meta{}` and in the event's author key.
+
+### Agent memory (review decision)
+
+- **One namespace per agent identity** (`coder`, `researcher`, ...), not per run. A run is a `session` id on its rows. Scratch rows decay by TTL inside the namespace, so nothing is torn down and the namespace count stays in the tens. A namespace per run would pay for an arena, a tantivy index and a graph partition every run, and buy nothing the session id doesn't.
+- **Grants:** an agent reads its own namespace plus the user's (by grant) and writes only its own. The user reads agent namespaces when they choose.
+- **Promotion splits by reversibility, with no confidence threshold.** Dream promotes additive insights and relations into the user's namespace automatically, as events with provenance (agent, session, source events). A supersession of a hand-written note is destructive, so it lands as a *pending* event and waits for the user's review, like `guard()`. Model-reported confidence is not used as a gate, because the model reports it itself and it defaults to 0.9.
+- **Audit covers reads too.** Writes and promotions are already events. Each recall also appends a record (agent, session, query, hit ids) to the **local audit log**: it is not part of the signed, replicated memory log, so reads never become replicated writes. A user can then answer "what did this agent see, write and promote" for any session.
 
 ## Constraints from p2p memory (#397)
 
@@ -516,7 +523,7 @@ None of these changes a measured cost. Hashing a chunk with BLAKE3 is negligible
 5. **Learned-sparse postings.** tantivy with custom term weights, or a small postings arena of our own. #391 decides whether it ships at all.
 6. **PPR at team scale.** Power iteration at 100k notes is 22 ms. Is local push at eps 1e-6 (overlap 0.96) acceptable there, or should power iteration be restricted to the seeds' k-hop subgraph?
 7. **Group-commit window.** 2 ms or 32 writes is a guess. Tune it once arenas fsync per batch. Also isolate why reader processes slowed the hybrid writer (512 → 337 writes/s with one reader), and check that in-process reader threads do not do the same.
-8. **Arena fsync cost on macOS** (`F_FULLFSYNC`) once per batch, against detect-and-rebuild only.
+8. **Arena and catalog fsync cost on macOS** (`F_FULLFSYNC`, `synchronous=FULL` + `fullfsync`) once per batch. The crash test used `kill -9`, which never exercises fsync, and the benchmarks ran `synchronous=NORMAL`, so the write numbers above do not include it. Re-measure in the port.
 9. **Event-log compaction and tombstones** for p2p deletion (#397): what "forget" means for events already replicated.
 10. **BM25 parity.** Today's BM25 is LanceDB's native FTS. The prototype's tantivy used the `en_stem` tokenizer. The port must pick a tokenizer and analyzer that reproduce today's BM25 ranking, or show in the conformance run that the change does not cost `evidence_hit_all`.
 11. Windows: mmap and fsync semantics were not tested.
