@@ -337,7 +337,8 @@ def _note_excerpt(vault: Path, rel: str, query: str, budget: int, retrieved: lis
 
     *retrieved* is the note's chunk texts, best first; the result is at most *budget* tokens.
     None (keep the retrieved chunks) when the note can't be read, already fits, has one
-    turn or paragraph, or no turn shares a term with the query.
+    turn or paragraph, no turn shares a term with the query, or no turn from outside the
+    best chunk fits.
     """
     from alaya.vault import parse_frontmatter
 
@@ -386,7 +387,8 @@ def _note_excerpt(vault: Path, rel: str, query: str, budget: int, retrieved: lis
 
     while chosen and count_tokens(render(chosen)) > budget:
         chosen.pop(min(chosen, key=lambda i: (in_best[i], scores[i])))
-    return render(chosen) if chosen else None
+    # Nothing from outside the best chunk fits: the retrieved chunks say it better (no gaps or hint).
+    return render(chosen) if any(not in_best[i] for i in chosen) else None
 
 
 def memory_recall(

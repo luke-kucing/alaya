@@ -915,6 +915,14 @@ class TestRecallExcerpt:
                            "A sourdough note.\n\nMore.", "sourdough")
         assert "A sourdough note." in out and "truncated" not in out
 
+    def test_truncated_single_chunk_keeps_chunk(self, vault: Path, backend) -> None:
+        """Graph-eval case: a note cut short by the budget keeps its chunk's opening, not just its heading."""
+        body = "# ADR 403\n\nSelected NATS JetStream leaf nodes for messaging. " + self.FILLER * 40
+        out = self._recall(vault, backend, {"decisions/adr-403.md": f"---\ntitle: ADR 403\n---\n\n{body}\n"},
+                           body, "What messaging layer?", budget=120)
+        assert "Selected NATS JetStream" in out
+        assert tokens.count_tokens(out) <= 120
+
     @pytest.mark.parametrize("rel", ["../outside.md", ".git/config", "ideas/missing.md"])
     def test_unreadable_or_hostile_path_keeps_chunk(self, vault: Path, backend, rel: str) -> None:
         out = self._recall(vault, backend, {rel: ""}, "chunk about sourdough", "sourdough")
