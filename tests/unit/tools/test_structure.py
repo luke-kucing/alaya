@@ -269,3 +269,36 @@ class TestFindAndReplaceWikilinks:
             assert isinstance(updated, list)
         finally:
             bad.chmod(0o644)
+
+
+class TestRewritesRespectCodeAndLineEndings:
+    """#401/#402 through the real tools: code samples are not rewritten, CRLF notes stay CRLF on disk."""
+
+    def test_find_and_replace_skips_code(self, vault: Path) -> None:
+        note = vault / "projects/code-sample.md"
+        note.write_text("[[old-note]]\n```\n[[old-note]]\n```\n`[[old-note]]`\n")
+        find_and_replace_wikilinks("old-note", "new-note", vault)
+        assert note.read_text() == "[[new-note]]\n```\n[[old-note]]\n```\n`[[old-note]]`\n"
+
+    def test_rename_keeps_crlf_bytes(self, vault: Path) -> None:
+        ref = vault / "projects/windows.md"
+        ref.write_bytes(b"---\r\ntitle: Windows\r\n---\r\nsee [[voice-capture]]\r\nend\r\n")
+        rename_note("ideas/voice-capture.md", "audio-capture", vault)
+        assert ref.read_bytes() == b"---\r\ntitle: Windows\r\n---\r\nsee [[audio-capture]]\r\nend\r\n"
+
+
+class TestAtomicWriteLineEndings:
+    def test_crlf_file_stays_crlf(self, tmp_path: Path) -> None:
+        from alaya.tools._locks import atomic_write
+        p = tmp_path / "n.md"
+        p.write_bytes(b"a\r\nb\r\n")
+        atomic_write(p, p.read_text() + "c\n")
+        assert p.read_bytes() == b"a\r\nb\r\nc\r\n"
+
+    def test_lf_and_new_files_stay_lf(self, tmp_path: Path) -> None:
+        from alaya.tools._locks import atomic_write
+        p = tmp_path / "n.md"
+        atomic_write(p, "a\nb\n")
+        assert p.read_bytes() == b"a\nb\n"
+        atomic_write(p, "a\nb\nc\n")
+        assert p.read_bytes() == b"a\nb\nc\n"

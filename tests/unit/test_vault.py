@@ -187,3 +187,77 @@ class TestParseFrontmatterMalformed:
         from alaya.vault import parse_frontmatter
 
         assert parse_frontmatter("---\n: bad yaml [\ntitle: T\n---\nBody.")[0] == {"title": "T"}
+
+
+class TestSetFrontmatterFieldLineEndings:
+    """#401: CRLF notes keep CRLF; a BOM stays in front of the opening fence."""
+
+    def test_crlf_field_appended_with_crlf(self):
+        src = "---\r\ntitle: Meeting: Q3 plan\r\ntags: [a]\r\n---\r\nbody\r\n"
+        out = set_frontmatter_field(src, "status", "done")
+        assert out == '---\r\ntitle: Meeting: Q3 plan\r\ntags: [a]\r\nstatus: "done"\r\n---\r\nbody\r\n'
+
+    def test_crlf_field_replaced_in_place(self):
+        out = set_frontmatter_field("---\r\nstatus: open\r\n---\r\nbody\r\n", "status", "done")
+        assert out == '---\r\nstatus: "done"\r\n---\r\nbody\r\n'
+
+    def test_crlf_without_frontmatter(self):
+        out = set_frontmatter_field("body line\r\nmore\r\n", "status", "done")
+        assert out == '---\r\nstatus: "done"\r\n---\r\n\r\nbody line\r\nmore\r\n'
+
+    def test_crlf_empty_block(self):
+        assert set_frontmatter_field("---\r\n---\r\nbody", "k", 1) == "---\r\nk: 1\r\n---\r\nbody"
+
+    def test_bom_kept_and_frontmatter_found(self):
+        out = set_frontmatter_field("\ufeff---\ntitle: T\n---\nbody", "status", "done")
+        assert out == '\ufeff---\ntitle: T\nstatus: "done"\n---\nbody'
+
+    def test_no_trailing_newline_after_close(self):
+        assert set_frontmatter_field("---\ntitle: x\n---", "s", "d") == '---\ntitle: x\ns: "d"\n---'
+
+
+class TestWikilinksOutsideCode:
+    """#402: links in code spans and escaped links are text, not links."""
+
+    def test_fenced_inline_and_escaped_skipped(self):
+        from alaya.vault import extract_wikilinks
+        text = (
+            "real [[A]]\n```\n[[InFence]]\n```\n~~~md\n[[InTilde]]\n~~~\n"
+            "inline `[[InCode]]` and ``a ` [[InDouble]]`` and \\[[Escaped]]\n"
+        )
+        assert extract_wikilinks(text) == ["A"]
+
+    def test_escaped_backslash_keeps_link(self):
+        from alaya.vault import extract_wikilinks
+        assert extract_wikilinks("C:\\\\[[Real]]") == ["Real"]
+
+    def test_unclosed_backtick_is_literal(self):
+        from alaya.vault import extract_wikilinks
+        assert extract_wikilinks("a ` stray [[Kept]]") == ["Kept"]
+
+    def test_backtick_span_does_not_cross_paragraphs(self):
+        from alaya.vault import extract_wikilinks
+        assert extract_wikilinks("a ` one\n\n[[Kept]] two `") == ["Kept"]
+
+    def test_unclosed_fence_runs_to_eof(self):
+        from alaya.vault import extract_wikilinks
+        assert extract_wikilinks("[[A]]\n```\n[[Hidden]]\n") == ["A"]
+
+    def test_table_escaped_pipe_alias(self):
+        from alaya.vault import extract_wikilinks, wikilink_prefix_pattern
+        assert extract_wikilinks("| [[Target\\|alias]] | [[Other#H\\|b]] |") == ["Target", "Other"]
+        assert wikilink_prefix_pattern("Target").search("| [[Target\\|alias]] |")
+
+    def test_mask_code_keeps_offsets(self):
+        from alaya.vault import mask_code
+        text = "x `[[a]]`\n```\n[[b]]\n```\n\\[[c]]"
+        masked = mask_code(text)
+        assert len(masked) == len(text) and masked.count("\n") == text.count("\n")
+        assert "[[" not in masked
+
+    def test_sub_skips_code(self):
+        from alaya.vault import sub_wikilinks, wikilink_prefix_pattern
+        text = "[[Old]] and `[[Old]]`\n```\n[[Old|x]]\n```\n[[Old#H]]"
+        out, n = sub_wikilinks(wikilink_prefix_pattern("Old"), lambda _m: "[[New", text)
+        assert n == 2
+        assert out == "[[New]] and `[[Old]]`\n```\n[[Old|x]]\n```\n[[New#H]]"

@@ -18,6 +18,8 @@ from alaya.vault import (
     slugify as _slugify,
     wikilink_prefix_pattern,
     WIKILINK_RE,
+    mask_code,
+    sub_wikilinks,
 )
 from alaya.tools.write import _validate_directory
 from alaya.tools._locks import get_path_lock, atomic_write
@@ -40,7 +42,7 @@ def find_and_replace_wikilinks(old_key: str, new_key: str, vault: Path) -> list[
             with get_path_lock(md_file):
                 content = md_file.read_text()
                 replacement = f"[[{new_key}"
-                new_content, count = pattern.subn(lambda _m, r=replacement: r, content)
+                new_content, count = sub_wikilinks(pattern, lambda _m, r=replacement: r, content)
                 if count:
                     atomic_write(md_file, new_content)
                     updated.append(str(md_file.relative_to(vault)))
@@ -76,7 +78,7 @@ def _obsidian_link_targets(src: Path, vault: Path, backend) -> dict[Path, set[st
         except OSError as e:
             logger.warning("Skipping %s during wikilink scan: %s", md_file, e)
             continue
-        for m in WIKILINK_RE.finditer(text):
+        for m in WIKILINK_RE.finditer(mask_code(text)):
             # cheap stem check first: resolve_wikilink may scan the vault per call
             if m.group(1).strip().rsplit("/", 1)[-1].strip().lower() != stem:
                 continue
@@ -88,19 +90,15 @@ def _obsidian_link_targets(src: Path, vault: Path, backend) -> dict[Path, set[st
 
 def _rewrite_obsidian_links(text: str, targets: set[str], new_stem: str) -> tuple[str, int]:
     """Swap the stem of each link whose target is in `targets`, keeping folder, #heading and |alias."""
-    count = 0
-
     def repl(m: re.Match) -> str:
-        nonlocal count
         if m.group(1) not in targets:
             return m.group(0)
-        count += 1
         folder = m.group(1).rpartition("/")[0]
         new_target = f"{folder}/{new_stem}" if folder else new_stem
         a, b = m.start(1) - m.start(0), m.end(1) - m.start(0)
         return m.group(0)[:a] + new_target + m.group(0)[b:]
 
-    return WIKILINK_RE.sub(repl, text), count
+    return sub_wikilinks(WIKILINK_RE, repl, text)
 
 
 def find_references(
@@ -121,7 +119,7 @@ def find_references(
             continue
         rel = str(md_file.relative_to(vault))
 
-        if wikilink_pattern.search(content):
+        if wikilink_pattern.search(mask_code(content)):
             results.append({"path": rel, "type": "wikilink"})
         elif text_pattern and text_pattern.search(content):
             results.append({"path": rel, "type": "text"})
@@ -308,7 +306,7 @@ def preview_rename(relative_path: str, new_title: str, vault: Path, backend=None
         pattern = wikilink_prefix_pattern(old_key)
         for md_file in _iter_vault_md(vault):
             try:
-                hits = len(pattern.findall(md_file.read_text()))
+                hits = len(pattern.findall(mask_code(md_file.read_text())))
             except OSError as e:
                 logger.warning("Skipping %s during rename preview: %s", md_file, e)
                 continue

@@ -113,14 +113,22 @@ def atomic_write(path: Path, content: str) -> None:
 
     On POSIX, os.replace() is guaranteed atomic when src and dst are on the
     same filesystem (which is always true for a sibling temp file).
+
+    Keeps the existing file's line endings: ``read_text`` turns CRLF into LF, so
+    without this every edit would rewrite a CRLF note as LF (#401).
     """
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     tmp = Path(tmp_name)
     try:
         os.close(fd)
+        nl = "\n"
         if path.exists():
             os.chmod(tmp_name, stat.S_IMODE(path.stat().st_mode))
-        tmp.write_text(content)
+            old = path.read_bytes()
+            crlf = old.count(b"\r\n")
+            if crlf > old.count(b"\n") - crlf:  # mostly CRLF
+                nl = "\r\n"
+        tmp.write_text(content.replace("\r\n", "\n").replace("\n", nl) if nl != "\n" else content, newline="")
         tmp.replace(path)
     except Exception:
         tmp.unlink(missing_ok=True)

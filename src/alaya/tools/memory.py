@@ -26,7 +26,7 @@ from alaya.events import emit, NoteEvent, EventType
 from alaya.tokens import count_tokens, truncate_to_tokens
 from alaya.tools._locks import get_path_lock, atomic_write
 from alaya.tools.search import AGENT_MEMORY_TYPE
-from alaya.vault import _yaml_quote, resolve_note_path, set_frontmatter_field as _set_frontmatter_field
+from alaya.vault import _yaml_quote, extract_wikilinks, resolve_note_path, set_frontmatter_field as _set_frontmatter_field
 
 logger = logging.getLogger(__name__)
 
@@ -876,7 +876,6 @@ def memory_stale(
     if budget_tokens <= 0 or limit <= 0:
         raise ValueError("budget_tokens and limit must be positive")
     root = resolve_note_path(scope, vault, allow_dir=True) if scope else vault.resolve()
-    link_re = re.compile(r"\[\[([^\]|#]+)")
 
     now = datetime.now(UTC)
     memory: dict[str, tuple[dict, str, set[str]]] = {}  # path -> meta, link key, outlinks
@@ -887,7 +886,7 @@ def memory_stale(
         except OSError:
             continue
         rel = str(md.relative_to(vault))
-        outlinks = {m.strip() for m in link_re.findall(content)}
+        outlinks = set(extract_wikilinks(content))
         for target in outlinks:
             inlinks.setdefault(target, set()).add(rel)
         meta = _parse_frontmatter(content)
@@ -981,7 +980,7 @@ def _linked_notes(content: str, vault: Path, backend=None) -> list[tuple[str, st
     """Resolve wikilinks in *content* to (relative_path, text) pairs."""
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for link in re.findall(r"\[\[([^\]|#]+)", content):
+    for link in extract_wikilinks(content):
         name = link.strip()
         if not name or name in seen:
             continue

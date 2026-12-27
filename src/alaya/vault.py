@@ -10,7 +10,8 @@ from typing import Any
 import yaml
 
 # Canonical wikilink regex: captures note target, stripping optional #heading and |alias.
-WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
+# The `\\?` drops the backslash of Obsidian's table form `[[Target\|alias]]` from the target.
+WIKILINK_RE = re.compile(r"\[\[([^\]|#]+?)\\?(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
 _FM_OPEN_RE = re.compile(r"\A---[ \t]*\r?\n")
 _FM_CLOSE_RE = re.compile(r"\r?\n---[ \t]*(?=\r?\n|\Z)")
 
@@ -18,25 +19,89 @@ _FM_CLOSE_RE = re.compile(r"\r?\n---[ \t]*(?=\r?\n|\Z)")
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
-def heading_lines(lines: list[str], level: int = 2) -> list[tuple[int, str]]:
-    """Return (line_index, heading_text) for each real ATX heading of exactly `level`.
+def _in_fence(lines: list[str]) -> list[bool]:
+    """Per line: is it part of a fenced code block (``` or ~~~), fence lines included?
 
-    Lines inside fenced code blocks (``` or ~~~) are not headings. An unclosed
-    fence runs to EOF. A closing fence uses the same char and is at least as long.
+    An unclosed fence runs to EOF. A closing fence uses the same char and is at least as long.
     """
-    marker = "#" * level + " "
-    out: list[tuple[int, str]] = []
+    out: list[bool] = []
     fence = ""
-    for i, line in enumerate(lines):
+    for line in lines:
         m = _FENCE_RE.match(line.rstrip("\r\n"))
         if fence:
+            out.append(True)
             if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
                 fence = ""
         elif m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
             fence = m.group(1)
-        elif line.startswith(marker):
-            out.append((i, line[len(marker):].strip()))
+            out.append(True)
+        else:
+            out.append(False)
     return out
+
+
+def heading_lines(lines: list[str], level: int = 2) -> list[tuple[int, str]]:
+    """Return (line_index, heading_text) for each real ATX heading of exactly `level`.
+
+    Lines inside fenced code blocks (``` or ~~~) are not headings.
+    """
+    marker = "#" * level + " "
+    return [
+        (i, line[len(marker):].strip())
+        for i, (line, fenced) in enumerate(zip(lines, _in_fence(lines)))
+        if not fenced and line.startswith(marker)
+    ]
+
+
+_BACKTICKS_RE = re.compile(r"`+")
+_ESCAPE_RE = re.compile(r"\\[\\\[]")
+_BLANK_LINE_RE = re.compile(r"\n[ \t]*\r?\n")
+
+
+def _blank(s: str) -> str:
+    """Same-length filler: keep line breaks so offsets and line numbers still line up."""
+    return re.sub(r"[^\r\n]", " ", s)
+
+
+def mask_code(text: str) -> str:
+    """*text* with fenced code, inline code spans and escaped ``\\[`` blanked to spaces.
+
+    Same length as *text*, so match offsets found in the result index the original.
+    Wikilinks there are literal text in Obsidian and zk, not links (#402).
+    """
+    lines = text.splitlines(keepends=True)
+    text = "".join(_blank(ln) if f else ln for ln, f in zip(lines, _in_fence(lines)))
+    # Inline code: a run of N backticks closes at the next run of exactly N, within one paragraph.
+    out, pos = [], 0
+    runs = list(_BACKTICKS_RE.finditer(text))
+    i = 0
+    while i < len(runs):
+        opener = runs[i]
+        blank = _BLANK_LINE_RE.search(text, opener.end())
+        para_end = blank.start() if blank else len(text)
+        close = next((j for j in range(i + 1, len(runs))
+                      if runs[j].start() < para_end and len(runs[j].group()) == len(opener.group())), None)
+        if close is None:  # unclosed: the backticks are literal
+            i += 1
+            continue
+        out += [text[pos:opener.start()], _blank(text[opener.start():runs[close].end()])]
+        pos = runs[close].end()
+        i = close + 1
+    text = "".join(out) + text[pos:]
+    # `\\` is a literal backslash (the link after it is real); `\[` escapes the bracket.
+    return _ESCAPE_RE.sub(lambda m: m.group() if m.group() == "\\\\" else "\\ ", text)
+
+
+def sub_wikilinks(pattern: re.Pattern[str], repl, text: str) -> tuple[str, int]:
+    """``pattern.subn(repl, text)`` that leaves code spans and escaped links untouched."""
+    out, pos, count = [], 0, 0
+    for m in pattern.finditer(mask_code(text)):
+        new = repl(m)
+        if new != m.group(0):
+            count += 1
+        out += [text[pos:m.start()], new]
+        pos = m.end()
+    return "".join(out) + text[pos:], count
 
 
 def extract_wikilinks(content: str, *, strip_folder: bool = False) -> list[str]:
@@ -44,10 +109,11 @@ def extract_wikilinks(content: str, *, strip_folder: bool = False) -> list[str]:
 
     Strips ``#heading`` anchors and ``|alias`` display text. When *strip_folder*
     is True (Obsidian filename-based links), also strips any leading ``folder/``
-    path prefix so ``[[sub/Target#Sec|alias]]`` yields ``Target``.
+    path prefix so ``[[sub/Target#Sec|alias]]`` yields ``Target``. Links inside
+    code spans and escaped links (``\\[[X]]``) are text, not links.
     """
     targets: list[str] = []
-    for match in WIKILINK_RE.finditer(content):
+    for match in WIKILINK_RE.finditer(mask_code(content)):
         target = match.group(1).strip()
         if strip_folder and "/" in target:
             target = target.rsplit("/", 1)[-1].strip()
@@ -105,7 +171,7 @@ def stem_groups(paths) -> "callable":
 
 def wikilink_prefix_pattern(key: str) -> re.Pattern[str]:
     """Match the ``[[<key>`` prefix of exact, aliased, and heading wikilinks."""
-    return re.compile(r"\[\[" + re.escape(key) + r"(?=[|#\]])")
+    return re.compile(r"\[\[" + re.escape(key) + r"(?=\\?[|#\]])")
 
 
 def slugify(text: str, *, max_length: int = 80, default: str = "") -> str:
@@ -124,23 +190,30 @@ def set_frontmatter_field(content: str, key: str, value: Any) -> str:
 
     Serializes *value* as JSON (valid YAML flow syntax for scalars, lists, and
     dicts) so colons, quotes, and newlines never corrupt frontmatter or inject
-    keys. Preserves all other frontmatter lines verbatim, even if malformed.
+    keys. Preserves all other frontmatter lines verbatim, even if malformed, and
+    the note's own line endings (CRLF stays CRLF, #401) and byte-order mark.
     """
-    line = f"{key}: {json.dumps(value, ensure_ascii=False)}\n"
+    bom = "﻿" if content.startswith("﻿") else ""
+    content = content[len(bom):]
     open_m = _FM_OPEN_RE.match(content)
+    first_line = open_m.group() if open_m else content[: content.find("\n") + 1]
+    nl = "\r\n" if first_line.endswith("\r\n") else "\n"
+    line = f"{key}: {json.dumps(value, ensure_ascii=False)}{nl}"
     if not open_m:
-        return f"---\n{line}---\n\n{content}"
+        return f"{bom}---{nl}{line}---{nl}{nl}{content}"
 
     close_m = _FM_CLOSE_RE.search(content, open_m.end() - 1)
     if not close_m:
-        return f"---\n{line}---\n\n{content}"
+        return f"{bom}---{nl}{line}---{nl}{nl}{content}"
 
     if close_m.start() < open_m.end():
         # Empty frontmatter block: ---\n---
-        return f"---\n{line}{content[open_m.end():]}"
+        return f"{bom}---{nl}{line}{content[open_m.end():]}"
 
-    fm_lines = content[open_m.end():close_m.start() + 1].splitlines(keepends=True)
-    after = content[close_m.start() + 1:]
+    # close_m starts at the newline ending the last frontmatter line; keep it with that line.
+    split = close_m.start() + (2 if content.startswith("\r\n", close_m.start()) else 1)
+    fm_lines = content[open_m.end():split].splitlines(keepends=True)
+    after = content[split:]
     kept: list[str] = []
     skipping = False
     placed = False
@@ -156,7 +229,7 @@ def set_frontmatter_field(content: str, key: str, value: Any) -> str:
             continue
         skipping = False
         kept.append(existing)
-    return "---\n" + "".join(kept) + ("" if placed else line) + after
+    return bom + "---" + nl + "".join(kept) + ("" if placed else line) + after
 
 
 @dataclass
