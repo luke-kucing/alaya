@@ -81,7 +81,7 @@ def _cold_embed_cache() -> None:
 
 def build(vault: Path, n: int, pristine: Path) -> tuple[list[str], float | None]:
     """Generate and index once; afterwards restore the index from *pristine* so every run starts equal."""
-    from alaya.backend.config import get_backend
+    from alaya.backend.config import get_backend, resolve_data_dir
     from alaya.index.reindex import reindex_all
     from alaya.index.store import get_store
 
@@ -91,7 +91,7 @@ def build(vault: Path, n: int, pristine: Path) -> tuple[list[str], float | None]
         shutil.rmtree(tmp, ignore_errors=True)
         queries = [q["query"] for q in generate(tmp, n, 0, "obsidian")]
         shutil.rmtree(tmp)
-    data = vault / ".obsidian"
+    data = resolve_data_dir(vault)
     index_s = None
     if not pristine.exists():
         os.environ["ALAYA_VAULT_DIR"] = str(vault)
@@ -225,7 +225,7 @@ def markdown(r: dict) -> str:
               "files_versions", "disk_mb"):
         lines.append(f"| {k} | {b['layout'][k]} | {a['layout'][k]} |")
     lines.append(f"| indices | {b['layout']['indices']} | {a['layout']['indices']} |")
-    lines += ["", "ms per recall (calls per recall). Harness = ops.md's 50 queries; multi-hop = 50 hops=1/2 queries.",
+    lines += ["", "ms per recall (calls per recall). Harness = ops.md's 50 queries; multi-hop = next 50 gated queries.",
               "", "| stage | harness, before | harness, after optimize | multi-hop, before | multi-hop, after |",
               "|---|---:|---:|---:|---:|"]
     zero = {"ms_per_recall": 0, "calls_per_recall": 0}

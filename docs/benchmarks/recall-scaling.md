@@ -20,7 +20,9 @@ explain the whole number users see.
 
 ## Finding
 
-1. **LanceDB fragments cause the growth that ops.md measured, and `optimize()` removes it.** Every note write
+1. **LanceDB fragments cause the growth, and `optimize()` removes it.** On this machine the curve has the
+   same shape as ops.md's (67, 187 and 322 ms at 1k, 5k and 10k notes). The 4-core CI runner was not re-run.
+   Every note write
    leaves one fragment and two versions: the delete commits a version even when it matched nothing. Nothing
    compacts them. Hybrid search pays per fragment, almost all of it on the vector side. FTS stays flat at
    about 3.5 ms. After compaction, the harness p50 is flat across vault sizes: 30, 34 and 35 ms.
@@ -64,7 +66,7 @@ There is no vector index (only `text_idx`, FTS), so every vector query is a flat
 scan costs about 30 µs per fragment, and projecting fewer columns makes no difference. After compaction, a
 flat scan of 11.5k chunks takes 3-4 ms.
 
-## Stage times, multi-hop queries (50 `hops=1/2` queries, all pass the `_ASKS_VIA` gate)
+## Stage times, multi-hop queries (the next 50 queries that pass the `_ASKS_VIA` gate, all `hops=1`)
 
 | stage | 1k before | 1k after | 5k before | 5k after | 10k before | 10k after |
 |---|---:|---:|---:|---:|---:|---:|
@@ -81,10 +83,15 @@ flat scan of 11.5k chunks takes 3-4 ms.
 | 5,000 | 5,750 | 5,000 | 10,002 | 2,373 MB | 366 s | 14-22 s | 1 / 1 / 20 MB |
 | 10,000 | 11,500 | 10,000 | 20,002 | 9,419 MB | 1,434 s | 57-59 s | 1 / 1 / 40 MB |
 
-- Disk use and index time both grow with the square of the note count. Each of the 2n commits writes a
-  manifest that lists every fragment so far, so 10k notes leave 9.4 GB of version manifests for 40 MB of data.
-  Indexing 10k notes takes 3.9 times as long as indexing 5k. This also explains why ops.md's notes/s falls as
-  the vault grows.
+- Disk use grows with the square of the note count. Each of the 2n commits writes a manifest that lists every
+  fragment so far. At 10k notes, `_versions/` holds 9.2 GB and `data/` holds 84 MB. Index time grows faster
+  than linearly: 8.9 times for 5 times the notes (1k to 5k), and 3.9 times for twice the notes (5k to 10k).
+  This is a likely reason why ops.md's notes/s falls as the vault grows.
+- These are fresh bulk indexes: 0 deleted rows and 0 deletion files. Re-upserting existing notes (watcher
+  edits, a second reindex) would also add deletion files. That case was not measured.
+- A bare `table.optimize()` (default 7-day retention) on the 5k copy gives the same latency cure: the vector
+  query drops from 142 to 3.3 ms and the table ends with 1 fragment. It took 12.5 s, but it keeps all 10,004
+  versions and 2.4 GB on disk.
 - The `optimize()` time includes deleting every old version (`cleanup_older_than=timedelta(0)`). With the
   default 7-day retention, the old manifests stay on disk. Compaction and cleanup were not timed separately.
 - **FTS index state:** right after `reindex_all`, all rows are indexed (`num_unindexed_rows = 0`), in one
@@ -98,8 +105,8 @@ flat scan of 11.5k chunks takes 3-4 ms.
 | cost | grows with | class | what the port should do |
 |---|---|---|---|
 | A fragment and two versions per note write; vector scan pays per fragment | notes written (vault size plus edits) | **(a) storage** | Never leave one fragment per write. Either compact (after bulk index, every N writes or when idle, plus version cleanup) or use a store that updates in place (one SQLite file). |
-| Manifest per commit, O(n²) disk use and index time | notes written | **(a) storage** | Batch writes (one commit per batch, not two per note), or use a store without per-commit manifests. |
-| FTS rebuilt at every process start; watcher writes left unindexed | vault size | (a) storage / (b) | Build the FTS index once and update it incrementally. |
+| Manifest per commit: disk use O(n²), index time superlinear | notes written | **(a) storage** | Batch writes (one commit per batch, not two per note), or use a store without per-commit manifests. |
+| FTS rebuilt at every process start (`_fts_ready` is per process, `replace=True`); watcher writes left unindexed | vault size | (b) algorithm | Build the FTS index once and update it incrementally. |
 | Graph reloaded from SQLite, `json.loads` per node, COO arrays built in Python per gated query | graph size (vault) | **(b) algorithm** + (c) | Keep the adjacency in RAM (CSR, the hot tier in #389), update it per note, and run PPR over it. Do not copy the reload-per-query design. |
 | `_weigh_memory`, `_note_day`, `_note_excerpt` read and parse each returned note's file: about 100 YAML parses per recall for about 23 notes | hits (constant in vault size) | **(b) algorithm** | Store `type`, `confidence`, `ttl_days`, `updated`, `superseded_by` and the note date as index metadata. Read a note's body once, only for the excerpt. About 10 ms today. |
 | Query embedding | constant | model inference | About 7 ms of ONNX. It is not storage or Python, and the port keeps it. |
@@ -126,7 +133,8 @@ either (no "current/now" queries). Sparse search is off by default and was not m
 
 **No Python fix in this change.** Compaction cures the storage half, but a one-liner after `reindex_all` would
 not cover `reindex_incremental` or the watcher's per-note upserts, which re-fragment the table. If the port
-slips, the stopgap is `table.optimize()` after any reindex and every N upserts, under the existing upsert lock.
+slips, the stopgap is `table.optimize()` after any reindex and every N upserts, under the existing upsert lock. Pass
+`cleanup_older_than` as well, or the version manifests stay on disk.
 
 Run-to-run noise: an earlier identical run gave 85, 252 and 323 ms (1k, 5k and 10k) before compaction and
 34, 44 and 34 ms after. Same conclusions.
