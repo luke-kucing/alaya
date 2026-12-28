@@ -33,7 +33,7 @@ The rule was "best", not "good enough". The requirements come from three use cas
 - fusion ~0;
 - metadata for ~25 hits in one indexed SQLite query: < 1 ms (today ~10 ms of YAML parsing, #387).
 
-That is **~12 ms**. Add 2 ms for gated graph expansion (10k-note graph) and ~4 ms for an optional cached late-interaction rerank. Today's compacted recall is 34 ms, and 187-322 ms uncompacted (#387). The embedding is the floor.
+That is **~12 ms**. Add ~2 ms for graph expansion (10k-note graph), which now runs on every query in additive form, and ~4 ms for an optional cached late-interaction rerank. Today's compacted recall is 34 ms, and 187-322 ms uncompacted (#387). The embedding is the floor.
 
 ## What alaya must serve
 
