@@ -19,12 +19,12 @@ The rule was "best", not "good enough". The requirements come from three use cas
 | Durable index store | **Hybrid.** One SQLite catalog (WAL, one transaction per write batch) holds sources, chunks, metadata, edges, the manifest, per-namespace dead-slot counts and dirty marks. It is derived and deletable (`synchronous=NORMAL`). Vectors live in append-only arenas beside it. tantivy holds BM25. | **Writes:** 847 notes/s at 50k notes, against 2,303 for all-in-SQLite and 33 for LanceDB with compaction. Embedding caps real ingest at ~7 notes/s anyway. **Query:** 8.6 ms (Python driver), against 200 ms for all-in-SQLite (FTS5) and 46 ms for LanceDB. **Crashes:** 0 torn notes and 0 lost acknowledged writes in 10 kills. LanceDB plus its sidecar drifted after 1 of 20 kills. |
 | Vector index | **Exact, no ANN index.** Per namespace: a 1-bit sign-code scan keeps a pool of P1 (calibrated per model, 1,000-4,000), int8 keeps 100, f32 picks the dense top-50 for fusion. See "Top-50 output" in §1. | 768-d, one thread: **0.68 ms at 50k (real data, recall@10 0.999), 1.85 ms at 500k (0.998), 4.96 ms at 2M (0.992).** The best HNSW (faiss M=32) gets 0.51 ms at 2M with recall 0.967, but costs 6.7 GB, a 138 s build, 3.8 ms per insert and no delete. |
 | Quantization and dims | Score at 768-d. Never truncate to 256-d for the final score. | 256-d Matryoshka keeps 0.68 / 0.60 / 0.50 of the 768-d top-10 at 50k / 500k / 2M. Binary 768-d codes (96 B) are smaller than int8 256-d (256 B) and far more faithful. |
-| Tiering | **Resident:** binary codes plus the int8 arena (mmap'd and prefetched at open), the slot table, graph CSR, tantivy dictionaries. **Cold** (mmap, at most 50 rows read per query): f32 rows. Chunk text stays in SQLite, or in the source. | 2M vectors: the working set is ~1.7 GB (binary + int8), against 5.9 GB for f32 resident, at 5.4 ms per query against 56 ms. A cold int8 tier would cost ~100 ms per query, so it is prefetched. The cold f32 stage adds 3.4 ms with serial SSD reads (8.8 ms against 5.4 ms warm). |
-| Graph | Two jobs (review decision). **Ranking:** a resident CSR (out and in) plus per-node deltas, updated per write; **PPR by power iteration** (identical results to today), only for gated multi-hop queries. Its benefit to answers is unmeasured, so it needs a #388 gate before it is in the default path. **State:** `supersedes` and edge validity, applied to every query at output time. Each namespace owns its edge block; a traversal opens only the caller's readable blocks. Immutable snapshots serve offline analytics (#395). | Per multi-hop query at 1k / 10k / 100k notes: today 20 / 208 / 2,705 ms; resident CSR plus power iteration **0.21 / 2.0 / 22 ms with overlap@10 = 1.0**. Local push needs eps ≤ 1e-6 to reach 0.96-0.99 overlap; that is 551k edge visits at 100k (pure Python 125 ms; native estimate ~2-5 ms). Power iteration is over the 15 ms budget at 100k (22 ms), so personal vaults (≤ 10k notes, 2 ms) are the target. **State, measured** (`tests/eval/results/2026-12-27-design-tests.md`, branch `eval/399-design-tests`): on 70 LongMemEval-M knowledge-update questions a stale fact outranks the current one in 56%. |
+| Tiering | **Resident:** binary codes plus the int8 arena (mmap'd and prefetched at open), the slot table, the edge blocks of the namespaces in use, tantivy dictionaries. **Cold** (mmap, at most 50 rows read per query): f32 rows. Chunk text stays in SQLite, or in the source. | 2M vectors: the working set is ~1.7 GB (binary + int8), against 5.9 GB for f32 resident, at 5.4 ms per query against 56 ms. A cold int8 tier would cost ~100 ms per query, so it is prefetched. The cold f32 stage adds 3.4 ms with serial SSD reads (8.8 ms against 5.4 ms warm). **Memory is budgeted per device, not per vault** (review decision; table in §5). The latencies predate the three-stage decision and are to be re-measured natively. |
+| Graph | Two jobs (review decision). **Ranking:** a resident CSR (out and in) plus per-node deltas, updated per write; **PPR by power iteration** (identical results to today), run on **every query in additive form** (review decision): hybrid's top 7 stay, 3 slots are reserved for graph hits that score ≥ 1.5× the hit they replace. No query-type gate. Measured on HotpotQA, 2WikiMultiHopQA and MuSiQue (`tests/eval/results/2026-12-28-graph-benefit.md`): all-passages@10 +.088 / +.399 / +.054 against hybrid; single-hop controls flat (PopQA +.000, NQ any-gold@10 −.002). See §4 for caveats. **State:** `supersedes` and edge validity, applied to every query at output time. Each namespace owns its edge block; a traversal opens only the caller's readable blocks. Immutable snapshots serve offline analytics (#395). | Per query at 1k / 10k / 100k notes: today 20 / 208 / 2,705 ms; resident CSR plus power iteration **0.21 / 2.0 / 22 ms with overlap@10 = 1.0**. Local push needs eps ≤ 1e-6 to reach 0.96-0.99 overlap; that is 551k edge visits at 100k (pure Python 125 ms; native estimate ~2-5 ms). Power iteration is over the 15 ms budget at 100k (22 ms), so personal vaults (≤ 10k notes, 2 ms) are the target. **State, measured** (`tests/eval/results/2026-12-27-design-tests.md`, branch `eval/399-design-tests`): on 70 LongMemEval-M knowledge-update questions a stale fact outranks the current one in 56%. |
 | Concurrency | **One server process per device data directory**, outside any vault, serving all vaults and agent namespaces with one model load. One writer thread with group commit. Reader threads read the writer's in-memory snapshot without locks (unmeasured; #388 gate in §3). stdio clients attach to the server, never to the files. | The reason for one server is duplicated resident tiers and cross-process invalidation. Supporting evidence only: with 1 / 8 / 32 reader processes plus 1 writer, the hybrid's writer falls from 512 writes/s alone to 337 / 160 / 47 (cause not isolated). The 165 / 1,108 / 3,280 reads/s used precomputed query vectors, so they are scan rates; real recall is bounded by the 7.3 ms query embed. Group commit: SQLite 2,943 → 5,915 notes/s (batch 1 → 32), LanceDB 133 → 713. LanceDB reader processes crashed after the writer's compaction with `cleanup_older_than=0`. |
 | Scoping | A namespace (u32) on every row, each with a replication policy (`private` / `shared` / `public`). Per-namespace arenas and BM25 indexes. Tokens map to principals; principals map to namespace grants. | One namespace holding 1% of 2M vectors: an exact scan of its own arena takes 0.54 ms with recall 1.0. A global HNSW with a filter takes 1.35 ms with recall 0.85. |
 | Ids | Content-addressed (BLAKE3) chunk and blob ids. Arena slots are local and never leave the peer. | Needed for p2p (#397) and for dedup. It changes no measured cost. |
-| Search pipeline | Default: dense + BM25 → **today's per-model fusion** (linear, vector weight 0.7 for embeddinggemma, from `models.py`; RRF only where a model sets no weight) → top-50, then graph expansion when the query is gated, then superseded chunks dropped or labelled. Late-interaction rerank runs only with cached document vectors. A cross-encoder runs only on request. No date index (review decision). | Embed 7.3 ms, BM25 3.2 ms, dense ~1-2 ms, RRF 4 µs, PPR 2-22 ms. Cross-encoder over the top-50: 213-308 ms. Late interaction with cached vectors: 1.8-8.6 ms. **Token-level rerank** (MaxSim on embeddinggemma's own token states, no second model), 268 questions: all-evidence-in-top-10 0.720 → 0.806 (+0.086 ±0.042) at 4-bit, +0.067 ±0.041 pooled to 20%, 575 ±209 fewer tokens to cover all evidence. It costs 84.6 KB per chunk at 4-bit (27.6× the f32 vector, ~8.5 GB per 100k chunks), so it is an optional per-namespace arena, off by default. **Time channel:** only 29 of 127 temporal questions parse by rules; the gain is within noise (+0.024 ±0.034). |
+| Search pipeline | Default: dense + BM25 → **today's per-model fusion** (linear, vector weight 0.7 for embeddinggemma, from `models.py`; RRF only where a model sets no weight) → top-50, then additive graph expansion on every query, then an **output stage** (review decision): superseded facts dropped or labelled, near-duplicate chunks removed, results packed into the reader's token budget (counted in the reader's tokenizer), the `degraded` flag carried. One optional rerank ("precision mode"). A cross-encoder runs only on request. No date index (review decision). Not in the first port: today's optional LLM features (hypothetical-document query expansion, LLM-written chunk context, LLM relevance filter); they may return as plugins if a test shows they earn it. | Embed 7.3 ms, BM25 3.2 ms, dense ~1-2 ms, RRF 4 µs, PPR 2-22 ms (~1 ms added by additive expansion, Python). Cross-encoder over the top-50: 213-308 ms. Late interaction with cached vectors: 1.8-8.6 ms. **Token-level rerank** (MaxSim on embeddinggemma's own token states, no second model), 268 questions: all-evidence-in-top-10 0.720 → 0.806 (+0.086 ±0.042) at 4-bit, +0.067 ±0.041 pooled to 20%, 575 ±209 fewer tokens to cover all evidence. It costs 84.6 KB per chunk at 4-bit (27.6× the f32 vector, ~8.5 GB per 100k chunks), so it is an optional per-namespace arena, off by default. **Time channel:** only 29 of 127 temporal questions parse by rules; the gain is within noise (+0.024 ±0.034). |
 
 **Per-query budget at 50k notes (~260k chunks), native estimate:**
 - query embedding 7.3 ms;
@@ -50,8 +50,9 @@ That is **~12 ms**. Add 2 ms for gated graph expansion (10k-note graph) and ~4 m
 
 **Targets for #388's decision gate** (50k notes, warm unless stated):
 - recall p50 ≤ 15 ms;
-- first recall after a cold start ≤ 1 s, model load included (today 2.8-3.8 s import plus 5.7 s model load);
-- idle RSS with the embedder loaded ≤ 1 GB (today 2.55 GB peak at 5k notes).
+- first recall after a cold start ≤ 1.5 s (review decision): the server waits up to ~1.5 s for the model; if it is not ready, the answer comes from BM25 alone and is marked `degraded` (today 2.8-3.8 s import plus 5.7 s model load);
+- idle RSS with the embedder loaded ≤ 1 GB (**provisional**: the target is undecided between a 1 GB build and a 1.5-2 GB build, see §5; today 2.55 GB peak at 5k notes);
+- time to scan 50k files for notes changed while the server was down: number to set in the port (review decision).
 
 The embedder, not the store, sets most of these. The `embeddinggemma-300m` ONNX file is 1.24 GB in fp32, against 587 MB for the whole hybrid store at 50k notes. Its runtime and quantization are part of the stack decision.
 
@@ -316,7 +317,13 @@ Local push only pays at team scale, and only at small eps. At eps 1e-6 it touche
 Recursive CTEs give reach, not ranking. They are useful for `graph_query`'s bounded k-hop, not for PPR.
 
 **The graph has two jobs (review decision).** They are judged separately.
-1. **Ranking.** PPR expansion by power iteration on the resident CSR, run only for multi-hop (gated) queries. This section measures its cost only; **its benefit to answers is unmeasured.** Research (2025-26) finds graphs help multi-hop questions and hurt plain fact lookup, and no study covers hand-written note links. **#388 gate (planned, not run):** report with-graph against without-graph on a standard multi-hop benchmark (HotpotQA, 2WikiMultiHopQA or MuSiQue, with hyperlinks as edges) before graph expansion ships in the default path.
+1. **Ranking (review decision).** PPR expansion by power iteration on the resident CSR, run on **every query in additive form**, with no query-type gate. Measured (`tests/eval/results/2026-12-28-graph-benefit.md`, branch `eval/389-graph-benefit`) on HotpotQA, 2WikiMultiHopQA and MuSiQue (multi-hop), with NQ and PopQA as single-hop controls. Metric: all-supporting-passages@10 against hybrid, paired 95%.
+   - **PPR always:** HotpotQA +.087 ±.020, 2Wiki +.428 ±.031, MuSiQue +.028 ±.026, NQ any-gold@10 −.007 ±.006.
+   - **Additive** (keep hybrid's top 7; graph hits fill slots 8-10 only when their score is ≥ 1.5× the hit they replace): HotpotQA +.088 ±.019, 2Wiki +.399 ±.031, MuSiQue +.054 ±.021, PopQA +.000, NQ any-gold@10 −.002 ±.003. NQ all@10 still −.072 ±.018 (redundant answer passages pushed out). About 1 ms added (Python).
+   - **Today's gate** (`_ASKS_VIA` in the Python code) fires on 0-19% of questions (56% on MuSiQue) and keeps only +.087 of 2Wiki's +.428.
+   - **Decision:** additive on every query (top 7 fixed, 3 reserved slots, threshold 1.5×). PPR by power iteration stays; 1-hop expansion matched it on metrics and is kept as a simplification to revisit.
+   - Real hyperlinks beat title-mention links by .029-.042.
+   - **Caveats:** closed corpora inflate the gain; pooling all five corpora (4.7× the passages) shrank it by 13-20%; answer accuracy not measured; r and edge type were chosen on all questions, the threshold was cross-fitted. Re-check on a real vault's link structure (Open questions).
 2. **State.** Which fact replaced which (`supersedes`) and edge validity. This is a cheap lookup applied to every query at output time: a superseded chunk is dropped or labelled before results are returned. **Measured** (`tests/eval/results/2026-12-27-design-tests.md`, branch `eval/399-design-tests`): on 70 LongMemEval-M knowledge-update questions a stale fact outranks the current one in 56%. A perfect supersession marker changes retrieval little (current@10 +0.042 ±0.046) and a recency boost does not help (+0.057 ±0.055), so the value is in what the reader is shown, not in ranking. The reader-side effect is not yet measured.
 
 **Scale (review decision):** power iteration is 2 ms at 10k notes and 22 ms at 100k, over the 15 ms budget at 100k. Personal vaults (≤ 10k notes) are the target; team-scale graphs are out of scope for now, so local push is not part of the design.
@@ -366,7 +373,20 @@ What the numbers say:
   - The 192 MB of codes is the floor, not the steady state.
 - **Cold f32 rescoring costs 3.4 ms for 50 serial reads.** Issue the 50 reads in parallel (a small I/O pool, or `F_RDADVISE` / `madvise(WILLNEED)` on the candidate rows) to bring it close to warm.
 - At personal scale (≤ 500k vectors) all of this fits in < 500 MB, so tiering only matters for teams.
-- Recency and memory-type priority (#389 §2) fall out of the OS page cache: recently queried rows stay warm. If needed, `mlock` the binary codes and the slot table, and `madvise` hot namespaces.
+- Recency and memory-type priority (#389 §2) fall out of the OS page cache: recently queried rows stay warm. **No `mlock` and no per-namespace `madvise` tuning** (review decision): at personal scale everything is loaded at open.
+- **The latencies above predate the three-stage decision** (review decision). They rescored 1,000 rows at int8 and 50 at f32; the decision is an asymmetric stage 1, then int8 100, then f32 50. The memory numbers hold; re-measure the latencies natively.
+
+**Memory budget (review decision).** Memory is budgeted per device, not per vault: one server holds the user's vault plus the agent namespaces. At 50k notes (~262k chunks):
+
+| entry | size | status |
+|---|---|---|
+| embedder | 467-777 MB at 8-bit | loaded-machine numbers from stack.md; to re-measure |
+| embedding context, one per worker thread | unmeasured | unmeasured |
+| binary + int8 vectors | 864 B per vector, ~225 MB | from the table above |
+| tantivy readers | unmeasured | unmeasured |
+| graph edge blocks | ~48 MB at 100k notes | estimate |
+
+**The memory target is undecided (review decision).** Two builds compete: **1 GB** (4-bit model, no token rerank) against **1.5-2 GB** (8-bit model plus a rerank file sized to the remaining budget). A test settles it; it is planned, not run. The current target (idle RSS ≤ 1 GB) is provisional until then.
 
 ## 6. Search pipeline: cost per stage
 
@@ -390,9 +410,12 @@ ONNX models ran through fastembed with default threads (all cores). Sparse posti
 | late interaction top-50, doc vectors cached | mxbai-edge-17m / colbert-small / LateOn | **1.8 / 3.6 / 8.6** | cache: 17 / 31 / 46 KB per chunk (f16), i.e. 4.5-12 GB at 262k chunks |
 
 **Default pipeline per query shape.** Router and SPLADE quality are #390 and #391; costs are from this table.
-- **Default recall:** embed + BM25 + three-stage dense → today's per-model fusion → metadata. ~12 ms. The benchmarks fused with RRF only as a cost proxy; linear fusion costs the same.
-- **Multi-hop / "via" queries:** + PPR on the resident graph. +2 ms at 10k notes.
-- **Precision mode (opt-in):** + cached late-interaction rerank of the top-50. +2-9 ms, and the cache is a storage cost, see "Open questions".
+- **Default recall:** embed + BM25 + three-stage dense → today's per-model fusion → additive graph expansion → metadata → output stage. ~12 ms. The benchmarks fused with RRF only as a cost proxy; linear fusion costs the same. The ~12 ms mixes Python, numpy and native timings and is an estimate; this table does not prove it. **Gate:** median recall ≤ 15 ms at 50k notes.
+- **Output stage (review decision):** after ranking, drop or label superseded facts, remove near-duplicate chunks, pack results into the reader's token budget (counted in the reader's tokenizer), and carry the `degraded` flag. The pipeline used to end at fusion plus metadata.
+- **Graph expansion:** on every query, additive (top 7 fixed, 3 reserved slots, threshold 1.5×); +~1 ms at 10k notes (§4).
+- **First recall while the model loads (review decision):** wait up to ~1.5 s; if the model is not ready, answer from BM25 alone and mark the response `degraded`. Always-BM25-first is **not** adopted: on the single-user ruler (`tests/eval/results/2026-12-27-single-user-lme-m.md`, branch `eval/399-single-user`) BM25 scores ev_hit@10 0.783 against hybrid 0.900. The "BM25 equals hybrid" figure in stack.md came from a pooled corpus that mixes 470 users and is an artefact.
+- **Fusion weight (review decision):** vector weight 0.7 held on the single-user ruler (best held-out weight 0.5; best minus 0.7 = +0.008 ±0.028). On large mixed corpora the best weight fell to 0.4-0.5 (`tests/eval/results/2026-12-27-fusion-audit.md`); team-scale calibration is out of scope.
+- **Precision mode (opt-in, review decision):** one optional rerank, chosen by the planned memory test (§5) between (a) embeddinggemma's own token states (+0.086 ±0.042 all-evidence@10 at 84.6 KB per chunk, 4-bit) and (b) a separate small late-interaction model (17-46 KB per chunk f16, 1.8-8.6 ms; quality on the ruler unmeasured). Compared at equal disk size. The cache is a storage cost, see "Open questions".
 - **Vocabulary mismatch (opt-in, #391):** + learned-sparse postings. +2-7 ms per query, but +8-35 ms per chunk at write time.
 - **Cross-encoder:** an explicit tool option only. 213-308 ms is 20× the whole default pipeline.
 
@@ -413,7 +436,7 @@ catalog.db                SQLite, WAL. namespaces, grants, sources, chunks (cont
                           edges, events (derived copy of the device log, plus the last applied event),
                           manifest (arena lengths and generations, model ids, format version),
                           dead-slot count per namespace, dirty marks, used confirm tokens
-ns/<id>/vec.b1            binary codes (hot, resident; mlock optional)
+ns/<id>/vec.b1            binary codes (hot, resident)
 ns/<id>/vec.i8            int8 rows (mmap, prefetched at open: part of the working set)
 ns/<id>/vec.f32           f32 rows (cold, mmap)
 ns/<id>/bm25/             tantivy index
@@ -459,10 +482,15 @@ The vault is not re-read on recovery.
 **Read path:**
 1. Resolve the principal to its readable namespaces.
 2. Per namespace, run the binary stage (pool P1, calibrated; sharded above ~500k vectors) → int8 top-100 → f32 top-50, and tantivy BM25 top-50, in parallel.
-3. Merge dense hits across namespaces by raw score (same model, so scores compare), then fuse dense with BM25 by today's per-model fusion (linear 0.7 for embeddinggemma), then PPR when the query is gated. PPR gets the readable namespace set from step 1 and opens only those edge blocks (review decision).
+3. Merge dense hits across namespaces by raw score (same model, so scores compare), then fuse dense with BM25 by today's per-model fusion (linear 0.7 for embeddinggemma), then additive graph expansion on every query (top 7 fixed, 3 reserved slots, threshold 1.5×). The expansion gets the readable namespace set from step 1 and opens only those edge blocks (review decision).
 4. Fetch hit metadata with one indexed catalog query.
-5. **Drop or label superseded chunks** using the `supersedes` edges (review decision). This runs on every query, after ranking.
-6. **Optional token rerank (review decision):** only for a namespace that has a `tok.q4` arena: MaxSim over the top candidates' token states. Off by default; see the Search pipeline row for the numbers.
+5. **Output stage (review decision),** on every query, after ranking:
+   - drop or label superseded chunks using the `supersedes` edges;
+   - remove near-duplicate chunks;
+   - pack results into the reader's token budget, counted in the reader's tokenizer;
+   - carry the `degraded` flag.
+6. **Optional rerank (review decision):** "precision mode", one of two kinds chosen by the planned memory test (§5): MaxSim over embeddinggemma's own token states (a namespace with a `tok.q4` arena), or a separate small late-interaction model with cached vectors. Off by default; see §6 and the Search pipeline row for the numbers.
+7. **First recall while the model loads:** wait up to ~1.5 s for the model; if it is not ready, run BM25 alone and mark the response `degraded`.
 
 There is no date index (review decision): only 29 of 127 temporal questions parse by rules and the gain is within noise (+0.024 ±0.034). `source_date` stays a column.
 
@@ -477,9 +505,11 @@ There is no date index (review decision): only 29 of 127 temporal questions pars
 - mmap the arenas;
 - read the binary codes (192 MB at 2M, ~50 ms) and the slot table, then prefetch the int8 arena in the background (queries can start meanwhile; they are slower until it is warm);
 - open tantivy;
-- load the CSR snapshot.
+- load the edge blocks of the namespaces in use.
 
 Native estimate: tens of ms at 50k notes, with no model load until the first query.
+
+**Catch-up (review decision):** the server exits when idle, so at each start it serves queries from the existing index while a background scan finds notes changed while it was down. #388 gate: time to scan 50k files (number to set in the port).
 
 ## Sources are adapters, not Markdown
 
@@ -559,9 +589,14 @@ None of these changes a measured cost. Hashing a chunk with BLAKE3 is negligible
 9. **Event-log compaction and tombstones** for p2p deletion (#397): what "forget" means for events already replicated.
 10. **BM25 parity.** Today's BM25 is LanceDB's native FTS. The prototype's tantivy used the `en_stem` tokenizer. The port must pick a tokenizer and analyzer that reproduce today's BM25 ranking, or show in the conformance run that the change does not cost `evidence_hit_all`.
 11. Windows: mmap and fsync semantics were not tested.
-12. **Graph benefit, not measured (review decision).** The #388 gate: with-graph against without-graph on HotpotQA, 2WikiMultiHopQA or MuSiQue (hyperlinks as edges). Planned, not run. Until then graph expansion is not in the default path.
+12. **Graph benefit on a real vault (review decision).** Measured on closed benchmark corpora (§4): additive expansion helps multi-hop and is flat on single-hop controls. Closed corpora inflate the gain, pooling shrank it by 13-20%, and answer accuracy is not measured. Re-check on a real vault's link structure.
 13. **Reader-side effect of supersession (review decision).** Retrieval barely moves (current@10 +0.042 ±0.046); whether dropping or labelling the stale chunk raises answer accuracy is not measured.
 14. **Cheaper token rerank (review decision).** 84.6 KB per chunk at 4-bit is too much for the default. Try 4-bit plus pooling plus fewer dims, a hot subset only, or re-encoding the top candidates at query time. Native CPU cost of MaxSim is also unmeasured.
+15. **Memory target (review decision).** 1 GB (4-bit model, no token rerank) against 1.5-2 GB (8-bit model plus a rerank file sized to the remaining budget). The test is planned, not run. Unmeasured: the per-thread embedding context and the tantivy readers; the embedder's loaded-machine numbers are to be re-measured.
+16. **Native latencies after the three-stage decision (review decision).** The §5 latencies used 1,000 int8 and 50 f32 rescores; re-measure with int8 100 and f32 50. Also the ~12 ms budget, which mixes Python, numpy and native timings.
+17. **Precision-mode rerank (review decision).** Token states (+0.086 ±0.042, 84.6 KB per chunk) against a separate small late-interaction model (17-46 KB per chunk, quality on the ruler unmeasured), compared at equal disk size.
+18. **Catch-up scan time** for 50k files at start (#388 gate; number to set in the port).
+
 
 ## Reproduce
 
