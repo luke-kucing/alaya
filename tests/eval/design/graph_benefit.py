@@ -291,6 +291,20 @@ class ResidentGraph:
                 for i in order[:limit]]
 
 
+def link_cache(n: int, edges: list[list[int]]) -> SimpleNamespace:
+    """The ``cache`` handed to ``expand_with_graph``: notes with their out-links.
+
+    Keyed by passage id, not title: a title-keyed index keeps one passage per repeated title, which would give the
+    1-hop arm a different graph from the PPR arms.
+    """
+    outl: dict[int, set[str]] = {}
+    for a, b in edges:
+        outl.setdefault(a, set()).add(str(b))
+    notes = [SimpleNamespace(path=f"p/{i}.md", title=str(i), stem=str(i), outlinks=sorted(outl.get(i, ())), links=[])
+             for i in range(n)]
+    return SimpleNamespace(iter_notes=lambda: notes)
+
+
 def hybrid(d: np.ndarray, b: np.ndarray, depth: int = DEPTH) -> tuple[list[int], dict[int, float]]:
     """``audit_fusion.lin_top`` (w=0.7) with its fused scores kept: expansion needs them.
 
@@ -369,16 +383,7 @@ def score_one(ds: str, args, enc, show, summary: list, checks: list) -> None:
     # production's excerpt loader reads the note file; the passage is the note body
     graph_rag._load_note_excerpt = lambda vault, rel, max_chars=1600: texts[int(rel[2:-3])][:max_chars]
     graphs = {e: ResidentGraph(titles, lst) for e, lst in data["edges"].items()}
-    caches = {}
-    for e, lst in data["edges"].items():
-        outl: dict[int, set[str]] = {}
-        for a, b in lst:
-            outl.setdefault(a, set()).add(str(b))
-        # keyed by passage id, not title: a title-keyed index keeps one passage per repeated title,
-        # which would give this arm a different graph from the PPR arms
-        notes = [SimpleNamespace(path=f"p/{i}.md", title=str(i), stem=str(i), outlinks=sorted(outl.get(i, ())), links=[])
-                 for i in range(len(titles))]
-        caches[e] = SimpleNamespace(iter_notes=lambda notes=notes: notes)
+    caches = {e: link_cache(len(titles), lst) for e, lst in data["edges"].items()}
 
     arms: dict[str, dict[str, list]] = {}
     ms: dict[str, list[float]] = {}
