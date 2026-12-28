@@ -236,29 +236,31 @@ def maxsim4(q, codes, lo, step, starts) -> np.ndarray:
     return maxsim(q, dequant(codes, lo, step), starts)
 
 
+def token_states(ort, texts: list[str], prefix: str) -> tuple[list[np.ndarray], np.ndarray]:
+    """Unit token vectors without special and prefix tokens, plus the ONNX sentence vector."""
+    toks, sent = [None] * len(texts), np.empty((len(texts), 768), np.float32)
+    order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+    for lo in range(0, len(order), 16):
+        idx = order[lo: lo + 16]
+        enc = ort.tok.encode_batch([prefix + texts[i] for i in idx])
+        n = max(len(e.ids) for e in enc)
+        ids = np.array([e.ids + [0] * (n - len(e.ids)) for e in enc], np.int64)
+        am = np.array([[1] * len(e.ids) + [0] * (n - len(e.ids)) for e in enc], np.int64)
+        hid, emb = ort.s.run(["last_hidden_state", "sentence_embedding"], {"input_ids": ids, "attention_mask": am})
+        for k, (i, e) in enumerate(zip(idx, enc)):
+            keep = [t for t, (sp, (_, end)) in enumerate(zip(e.special_tokens_mask, e.offsets))
+                    if not sp and end > len(prefix)]
+            h = hid[k, keep]
+            toks[i] = h / np.linalg.norm(h, axis=1, keepdims=True)
+            sent[i] = emb[k] / np.linalg.norm(emb[k])
+    return toks, sent
+
+
 def tokens(args) -> int:
     from tests.eval.design.stack.embed import Ort
     ort = Ort("onnx-community/embeddinggemma-300m-ONNX:onnx/model.onnx")  # the file fastembed serves production
     ort.tok.no_padding()
-
-    def states(texts: list[str], prefix: str) -> tuple[list[np.ndarray], np.ndarray]:
-        """Unit token vectors without special and prefix tokens, plus the ONNX sentence vector."""
-        toks, sent = [None] * len(texts), np.empty((len(texts), 768), np.float32)
-        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
-        for lo in range(0, len(order), 16):
-            idx = order[lo: lo + 16]
-            enc = ort.tok.encode_batch([prefix + texts[i] for i in idx])
-            n = max(len(e.ids) for e in enc)
-            ids = np.array([e.ids + [0] * (n - len(e.ids)) for e in enc], np.int64)
-            am = np.array([[1] * len(e.ids) + [0] * (n - len(e.ids)) for e in enc], np.int64)
-            hid, emb = ort.s.run(["last_hidden_state", "sentence_embedding"], {"input_ids": ids, "attention_mask": am})
-            for k, (i, e) in enumerate(zip(idx, enc)):
-                keep = [t for t, (sp, (_, end)) in enumerate(zip(e.special_tokens_mask, e.offsets))
-                        if not sp and end > len(prefix)]
-                h = hid[k, keep]
-                toks[i] = h / np.linalg.norm(h, axis=1, keepdims=True)
-                sent[i] = emb[k] / np.linalg.norm(emb[k])
-        return toks, sent
+    states = partial(token_states, ort)
 
     data = Data()
     base = baselines(data)
