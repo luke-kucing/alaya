@@ -380,7 +380,7 @@ What the numbers say:
 
 | entry | size | status |
 |---|---|---|
-| embedder | 467-777 MB at 8-bit | loaded-machine numbers from stack.md; to re-measure |
+| embedder | 621 MB RSS (341 MB footprint) at Q4_K_M, the default; 802 MB (434 MB) at Q8_0 | budget test, CPU, machine under outside load; re-measure idle |
 | embedding context, one per worker thread | unmeasured | unmeasured |
 | binary + int8 vectors | 864 B per vector, ~225 MB | from the table above |
 | tantivy readers | unmeasured | unmeasured |
@@ -541,6 +541,7 @@ The Markdown adapter owns wikilink resolution, including today's zk title links 
 
 - **One namespace per agent identity** (`coder`, `researcher`, ...), not per run. A run is a `session` id on its rows. Scratch rows decay by TTL inside the namespace, so nothing is torn down and the namespace count stays in the tens. A namespace per run would pay for an arena, a tantivy index and a graph partition every run, and buy nothing the session id doesn't.
 - **Grants:** an agent reads its own namespace plus the user's (by grant) and writes only its own. The user reads agent namespaces when they choose.
+- **Consolidation stays a queue (review decision).** Alaya runs no model itself: it queues what needs consolidating and an agent pulls from the queue.
 - **Promotion splits by reversibility, with no confidence threshold.** Dream promotes additive insights and relations into the user's namespace automatically, as events with provenance (agent, session, source events). A supersession of a hand-written note is destructive, so it lands as a *pending* event and waits for the user's review, like `guard()`. Model-reported confidence is not used as a gate, because the model reports it itself and it defaults to 0.9.
 - **Audit covers reads too.** Writes and promotions are already events. Each recall also appends a record (agent, session, query, hit ids) to the **local audit log**: it is not part of the signed, replicated memory log, so reads never become replicated writes. A user can then answer "what did this agent see, write and promote" for any session.
 
