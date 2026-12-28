@@ -13,6 +13,8 @@ Edges between passages, no LLM:
 - ``mention``: A links to B when A's text (not its title) contains B's exact title, case-sensitive, on word
   boundaries. A title shared by several passages links to all of them; passages sharing a title never link to
   each other (they are one article).
+- ``mention-one`` (only where titles repeat): the same, but to one passage per title, the last one, which is the
+  one production's title index (``_note_index``, ``_build_link_index``) keeps. A wikilink names one note.
 
 Arms: BM25, dense, min-max hybrid (w=0.7, ``audit_fusion.lin_top`` at production's depth 80), and per edge variant: production's
 ``expand_with_bitemporal_graph`` (PPR, the ``memory_recall`` path) always on, the same gated by production's
@@ -24,6 +26,9 @@ real ``SqliteGraphStore`` with ``--check``.
 Phases (``$ALAYA_DESIGN_WORK/graph-benefit``; downloads in ``<dataset>/``, everything derived in ``derived/``):
 
     links-hotpot < dump.jsonl | links-2wiki --zip para_with_hyperlink.zip | prep | embed | score [--check]
+
+    ALAYA_DESIGN_WORK=~/.local/share/alaya-design uv run --no-sync --with bm25s --with PyStemmer --with tiktoken \
+      --with scipy python -I tests/eval/design/graph_benefit.py score --check
 """
 from __future__ import annotations
 
@@ -200,6 +205,11 @@ def prep(args) -> int:
         edges = {"mention": mention_edges(titles, bodies)}
         if ds in HAS_LINKS:
             edges["hyperlink"] = hyperlink_edges(ds, titles)
+        fan = sum(len(by_title[titles[b]]) > 1 for _, b in edges["mention"][0])
+        if fan:  # a wikilink names one note: keep the passage a title index keeps (the last one, as production)
+            edges["mention-one"] = (sorted({(a, by_title[titles[b]][-1]) for a, b in edges["mention"][0]}), {})
+        facts.append({"dataset": ds, "edges": "mention", "fact": "unique titles / passages; edges to a repeated title",
+                      "value": f"{len(by_title):,} / {len(titles):,}; {fan:,} of {len(edges['mention'][0]):,}"})
         (DER / ds).mkdir(parents=True, exist_ok=True)
         (DER / ds / "prep.json").write_text(json.dumps({
             "titles": titles, "texts": [f"{t}\n{b}" for t, b in zip(titles, bodies)], "questions": questions,
@@ -380,6 +390,9 @@ def score_one(ds: str, args, enc, show, summary: list, checks: list) -> None:
         if (sj := cur.get("subject")) is not None:
             for k in (5, 10):
                 r.setdefault(f"subject@{k}", []).append(float(sj in ids[:k]))
+        if ds == "nq_rear":  # every gold passage holds the answer: one is enough
+            for k in (5, 10):
+                r.setdefault(f"any@{k}", []).append(float(bool(gold & set(ids[:k]))))
         r["r@5"].append(len(gold & set(ids[:5])) / len(gold))
         r["r@10"].append(len(gold & set(ids[:10])) / len(gold))
         r["all@10"].append(float(gold <= set(ids[:10])))
@@ -440,7 +453,7 @@ def score_one(ds: str, args, enc, show, summary: list, checks: list) -> None:
          [{"arm": a, "R@5": float(r["r@5"].mean()), "R@5 vs hybrid": ci(r["r@5"], hy["r@5"]),
            "R@10": float(r["r@10"].mean()), "R@10 vs hybrid": ci(r["r@10"], hy["r@10"]),
            "all@10": float(r["all@10"].mean()), "all@10 vs hybrid": ci(r["all@10"], hy["all@10"]),
-           **{f"{m}{x}": v for m in ("subject@5", "subject@10") if m in r
+           **{f"{m}{x}": v for m in ("subject@5", "subject@10", "any@5", "any@10") if m in r
               for x, v in (("", float(r[m].mean())), (" vs hybrid", ci(r[m], hy[m])))},
            "tokens top-10": float(r["tokens"].mean()),
            "expansion ms p50 / p95 (Python)": (lambda x: f"{percentile(x, 50):.2f} / {percentile(x, 95):.2f}")(
@@ -454,9 +467,10 @@ def score_one(ds: str, args, enc, show, summary: list, checks: list) -> None:
                          "hybrid all@10": float(hy["all@10"][sel].mean()) if sel.any() else "",
                          "paired delta": ci(a[sel], hy["all@10"][sel]) if sel.sum() > 1 else ""})
     if len(graphs) == 2:
-        for m in ("all@10", "r@10"):
-            rows.append({"edges": "hyperlink - mention", "subset": f"all questions, {m}", "n": n,
-                         "paired delta": ci(res["hybrid + PPR always (hyperlink)"][m], res["hybrid + PPR always (mention)"][m])})
+        e2, e1 = graphs
+        for m in ("all@10", "r@10", *(("any@10",) if "any@10" in hy else ())):
+            rows.append({"edges": f"{e1} - {e2}", "subset": f"all questions, PPR always, {m}", "n": n,
+                         "paired delta": ci(res[f"hybrid + PPR always ({e1})"][m], res[f"hybrid + PPR always ({e2})"][m])})
     show(f"{ds}: gate split (``_ASKS_VIA`` fires on {fired.mean():.1%}; classify_query: "
          + ", ".join(f"{k} {v}" for k, v in sorted(strategies.items())) + ") and edge variants", rows)
     summary.append({"dataset": ds, "gate fires": f"{fired.mean():.1%}",
