@@ -14,32 +14,48 @@ own LongMemEval-M haystack.
 ## Verdicts
 
 1. **Token-level rerank: adopt, at 4-bit.**
-   - Fusing MaxSim with the hybrid score (a = 0.75, picked on held-out halves) lifts `ev_all@10` by +0.104 ±0.038
-     on all 268 questions (0.720 → 0.825), and by +0.133 ±0.065 on the ruler's 120 alone.
-   - `ev_hit@10` gains +0.030 ±0.020; it is near the ceiling (0.903).
-   - Tokens needed to cover all evidence fall by 576 ±183 (1,553 → 978), with the same ~2,090 tokens in the top 10.
-   - 4-bit token states score the same as f32 (fused +0.104 ±0.038 for both). Pooling to 20% keeps about
-     three quarters of the gain (+0.075 ±0.035).
-   - **Storage of the best arm (4-bit fused):** 218 content tokens per chunk × 388 bytes = 84.6 KB per chunk,
-     27.6× today's 3,072-byte vector. That is 8.5 GB per 100k chunks.
-   - The alternative is to store nothing and recompute the 50 candidates' token states at query time. That took
-     about 2.5 s per question here on CPU (ONNX forward pass, not tuned).
-   - MaxSim itself is cheap: 1.1 ms per 50 candidates in f32, 0.14 ms pooled (numpy, one thread; not a native
+   - Pure MaxSim rerank of the baseline top 50 (the arms asked for) lifts `ev_all@10` on all 268 questions:
+     - 4-bit: +0.086 ±0.042 (0.720 → 0.806);
+     - f32: +0.090 ±0.043;
+     - pooled to 20%: +0.067 ±0.041.
+   - The ruler's 120 alone give +0.100 ±0.071 at 4-bit.
+   - `ev_hit@10` gains +0.015 ±0.025; it is near the ceiling (0.903).
+   - Tokens needed to cover all evidence fall by 575 ±209 at 4-bit (1,553 → 979), with the same ~2,090 tokens in the
+     top 10.
+   - Extra arm, not asked for: fusing MaxSim with the hybrid score gives +0.104 ±0.038 at 4-bit. Its weight a = 0.75
+     was the edge of the sweep, picked on both halves.
+   - **Storage of the best arm (4-bit):** 218 content tokens per chunk × 388 bytes = 84.6 KB per chunk, 27.6×
+     today's 3,072-byte vector, or about 8.5 GB per 100k chunks.
+     - The 218 is the mean over top-50 candidates of chunks capped at 1,000 chars. It is not a corpus mean, so a
+       vault's real cost depends on its chunk lengths.
+     - Not storing token states and re-encoding the 50 candidates per query is the alternative. Its cost was not
+       measured cleanly. The tokens phase averaged 2.5 s per question of wall time, but that includes pooling,
+       quantising and timing reps.
+   - MaxSim itself is cheap: 1.1 ms per 50 candidates in f32 and 0.14 ms pooled (numpy, one thread; not a native
      number). The 4-bit figure of 6.3 ms is numpy dequantisation overhead.
-2. **Facts that change: build the `supersedes` link; a recency boost alone is not worth it.**
-   - On the 67 knowledge-update questions with evidence on two or more dates, the current fact outranks every stale
-     one in only 0.448 of baseline rankings.
-   - Oracle supersession raises that to 0.985 (+0.537 ±0.120). Current evidence in the top 10 goes 0.931 → 0.972
-     (+0.042 ±0.046).
-   - The held-out recency boost gets +0.060 ±0.057 on outranking and +0.028 ±0.038 on current@10. It picked the
-     largest strength tried (0.2) on both halves, and it lost one question's `ev_hit@10` (1.000 → 0.986).
+2. **Facts that change: the problem is real; this retrieval eval cannot show that `supersedes` fixes it.**
+   - The size of the problem: in 70 knowledge-update questions with stale evidence, the current fact outranks every
+     stale chunk in only 0.443 of baseline rankings. Stale evidence wins in 56% of them.
+   - Oracle supersession's +0.543 on that measure holds by construction, because stale chunks are removed. Its real
+     retrieval gain is within noise:
+     - current evidence in the top 10: 0.931 → 0.972, +0.042 ±0.046;
+     - tokens to reach the current evidence: −115 ±26.
+   - The case for a `supersedes` link is on the reader side: the stale facts still in the top 10 compete with the
+     current one. Scoring that needs an LLM reader, which this eval does not have.
+   - Recency boost, over the strengths tried (0.05-0.2):
+     - outranking: +0.057 ±0.055;
+     - current@10: +0.028 ±0.038;
+     - one question's `ev_hit@10` is lost (1.000 → 0.986).
+   - The effect grew with strength, and 0.2 was the edge of the sweep, picked on both halves. Stronger settings were
+     not tried, so the result is "not worth it at s ≤ 0.2".
 3. **Time channel: inconclusive, leaning not worth it now.**
    - Rules parse 29 of 127 temporal questions, and 22 of those windows hold an evidence session.
+   - The low rate comes from the questions, not the parser. Of the 98 that do not parse, 24 contain a time word, and
+     all 24 ask for an interval ("how many days ago", "between X and Y"), which has no window to filter on.
    - Hard filter with fallback: `ev_all@10` +0.024 ±0.034 on all 127, and +0.103 ±0.149 on the 29 that parse.
-   - The boost moves nothing in the top 10 (held-out +0.000). At s ≤ 0.2 it only lifts `ev_all@50`
-     (0.835 → 0.866).
-   - The parsed questions are the hardest in the set (baseline `ev_hit@10` 0.448), so the headroom is real. But too
-     few questions parse to separate the arms.
+   - The boost moves nothing in the top 10 (held-out +0.000) and only lifts `ev_all@50` (0.835 → 0.866).
+   - The parsed questions are the hardest in the set (baseline `ev_hit@10` 0.448), but there are too few of them to
+     separate the arms.
 
 ## Data and method
 
@@ -73,8 +89,9 @@ own LongMemEval-M haystack.
       on one interleaved half and scored on the other.
   - `ev_all@50` cannot move, because a rerank keeps the same 50.
 - **Test 2.**
-  - current = evidence chunks in the latest-dated evidence session (`haystack_dates`); stale = evidence from earlier
-    sessions.
+  - current = evidence chunks in the latest evidence session by full timestamp (`haystack_dates`, date and time);
+    stale = evidence from earlier sessions.
+  - Three questions have evidence in two sessions on the same day, so time of day decides which is current.
   - Recency adds s · (session date, min-max over the haystack) to every candidate's fused score in the hybrid pool
     (both top-50 lists), with s ∈ {0.05, 0.1, 0.2} picked on "outranks" on one half.
   - The oracle removes stale evidence from the pool before the top-50 cut.
@@ -90,6 +107,8 @@ own LongMemEval-M haystack.
 
 - Combined 4-bit + pooled tokens (~17 KB per chunk), and a native (Rust) MaxSim timing.
 - A recency strength above 0.2, which was the edge of the sweep and was picked on both halves.
+- Reader-side effect of stale evidence (needs an LLM reader).
+- Query-time cost of re-encoding the top 50 instead of storing token states.
 - Whether the added knowledge-update and temporal-reasoning questions skew test 1. The ruler-120-only table is
   given for that reason.
 - How well the time parser reads the questions. Only the parse rate and "window holds evidence" (22 of 29) were
@@ -148,18 +167,18 @@ Token counts exclude special and prefix tokens; query tokens mean 18. 4-bit time
 | 4-bit tokens (fp16 min+step) | 84,636 | 27.6 | 218 | 6.26 | 6.79 |
 | pooled to 20% (f32) | 135,251 | 44 | 44 | 0.144 | 0.207 |
 
-### 2. Facts that change: 72 knowledge-update questions (67 with evidence on 2+ dates)
+### 2. Facts that change: 72 knowledge-update questions (70 with evidence at 2+ session times)
 
-current = evidence chunks in the latest-dated evidence session; stale = earlier evidence. outranks = share of the 67 multi-date questions where the best current chunk ranks above every stale chunk (stale outside the top 50 counts as below). Recency adds s·(session date, min-max over the haystack) to the fused score of every candidate in the hybrid pool; s in (0.05, 0.1, 0.2) picked on outranks on one half, scored on the other. Oracle drops stale evidence from the pool, so its ev_* use current evidence only. cover tok = tokens to reach the current evidence, on the 71 questions every arm covers.
+current = evidence chunks in the latest evidence session (date and time); stale = earlier evidence. outranks = share of the 70 questions with stale evidence where the best current chunk ranks above every stale chunk (stale outside the top 50 counts as below). Recency adds s·(session date, min-max over the haystack) to the fused score of every candidate in the hybrid pool; s in (0.05, 0.1, 0.2) picked on outranks on one half, scored on the other. Oracle drops stale evidence from the pool, so its ev_* use current evidence only. cover tok = tokens to reach the current evidence, on the 71 questions every arm covers.
 
 | arm | ev_hit@10 | ev_all@10 | ev_all@50 | current@10 | outranks | Δcurrent@10 vs base | Δoutranks vs base | tok@10 | cover tok | Δcover tok |
 |---|---|---|---|---|---|---|---|---|---|---|
-| baseline | 1 | 0.819 | 0.986 | 0.931 | 0.448 |  |  | 2,095 | 837 |  |
-| recency s=0.05 (in-sample) | 1 | 0.847 | 0.986 | 0.958 | 0.463 | +0.028 ±0.038 | +0.015 ±0.029 | 2,096 | 788 | -49.380 ±33.159 |
-| recency s=0.1 (in-sample) | 1 | 0.847 | 0.972 | 0.958 | 0.478 | +0.028 ±0.038 | +0.030 ±0.041 | 2,096 | 778 | -58.915 ±44.230 |
-| recency s=0.2 (in-sample) | 0.986 | 0.847 | 0.972 | 0.958 | 0.507 | +0.028 ±0.038 | +0.060 ±0.057 | 2,102 | 750 | -86.704 ±54.655 |
-| recency, s held-out (0.2, 0.2) | 0.986 | 0.847 | 0.972 | 0.958 | 0.507 | +0.028 ±0.038 | +0.060 ±0.057 | 2,102 | 750 | -86.704 ±54.655 |
-| oracle supersession | 0.972 | 0.972 | 0.986 | 0.972 | 0.985 | +0.042 ±0.046 | +0.537 ±0.120 | 2,091 | 728 | -109.268 ±26.286 |
+| baseline | 1 | 0.819 | 0.986 | 0.931 | 0.443 |  |  | 2,095 | 834 |  |
+| recency s=0.05 (in-sample) | 1 | 0.847 | 0.986 | 0.958 | 0.457 | +0.028 ±0.038 | +0.014 ±0.028 | 2,096 | 784 | -49.380 ±33.159 |
+| recency s=0.1 (in-sample) | 1 | 0.847 | 0.972 | 0.958 | 0.471 | +0.028 ±0.038 | +0.029 ±0.039 | 2,096 | 775 | -58.915 ±44.230 |
+| recency s=0.2 (in-sample) | 0.986 | 0.847 | 0.972 | 0.958 | 0.5 | +0.028 ±0.038 | +0.057 ±0.055 | 2,102 | 744 | -89.549 ±54.691 |
+| recency, s held-out (0.2, 0.2) | 0.986 | 0.847 | 0.972 | 0.958 | 0.5 | +0.028 ±0.038 | +0.057 ±0.055 | 2,102 | 744 | -89.549 ±54.691 |
+| oracle supersession | 0.972 | 0.972 | 0.986 | 0.972 | 0.986 | +0.042 ±0.046 | +0.543 ±0.118 | 2,091 | 719 | -114.958 ±26.154 |
 
 ### 3. Time channel, all 127 temporal-reasoning questions
 

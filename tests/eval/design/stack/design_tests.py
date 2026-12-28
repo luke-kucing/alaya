@@ -564,12 +564,13 @@ def score(args) -> int:
     multi = []
     for i in ku:
         r, p = data.qs[i], pools[i]
-        sd = [day(r["sdates"][s]).toordinal() for s in r["sids"]]
+        # full timestamp in days: 3 questions have evidence sessions on one day at different times
+        sd = [day(t).toordinal() + int(t[-5:-3]) / 24 + int(t[-2:]) / 1440 for t in (r["sdates"][s] for s in r["sids"])]
         ev = r["evidence"]
         latest = max(sd[e] for e in ev)
         cur, stale = {e for e in ev if sd[e] == latest}, {e for e in ev if sd[e] < latest}
         multi.append(bool(stale))
-        lo, span = min(sd), max(1, max(sd) - min(sd))
+        lo, span = min(sd), max(1e-9, max(sd) - min(sd))
 
         m2 = partial(measure_ku, cur=cur, stale=stale, tok=tk(r))
         t2.setdefault("baseline", []).append(m2(rank(p), set(ev)))
@@ -582,9 +583,9 @@ def score(args) -> int:
             f"recency, s held-out ({picks[0]}, {picks[1]})": held, "oracle supersession": t2["oracle"]}
     rows, nc = rows_vs(arms, "baseline", ("ev_hit@10", "ev_all@10", "ev_all@50", "current@10", "outranks"),
                        ("current@10", "outranks"))
-    show(f"2. Facts that change: {len(ku)} knowledge-update questions ({sum(multi)} with evidence on 2+ dates)", rows,
-         f"current = evidence chunks in the latest-dated evidence session; stale = earlier evidence. outranks = share "
-         f"of the {sum(multi)} multi-date questions where the best current chunk ranks above every stale chunk "
+    show(f"2. Facts that change: {len(ku)} knowledge-update questions ({sum(multi)} with evidence at 2+ session times)", rows,
+         f"current = evidence chunks in the latest evidence session (date and time); stale = earlier evidence. outranks = share "
+         f"of the {sum(multi)} questions with stale evidence where the best current chunk ranks above every stale chunk "
          f"(stale outside the top 50 counts as below). Recency adds s·(session date, min-max over the haystack) to the "
          f"fused score of every candidate in the hybrid pool; s in {STRENGTHS} picked on outranks on one half, scored "
          f"on the other. Oracle drops stale evidence from the pool, so its ev_* use current evidence only. cover tok = "
