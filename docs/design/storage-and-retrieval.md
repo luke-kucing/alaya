@@ -15,16 +15,16 @@ The rule was "best", not "good enough". The requirements come from three use cas
 
 | component | recommended | the numbers that decide it |
 |---|---|---|
-| Source of truth | The vault, plus an append-only **signed event log** for memory writes. Every index is derived from those two. | The only costly derivation is embedding: 28 ms per chunk (`bench_pipeline`). A rebuild is safe, just slow. |
-| Durable index store | **Hybrid.** One SQLite catalog (WAL, one transaction per write batch) holds sources, chunks, metadata, edges, the manifest, free slots and dirty marks. Vectors live in append-only arenas beside it. tantivy holds BM25. | **Writes:** 847 notes/s at 50k notes, against 2,303 for all-in-SQLite and 33 for LanceDB with compaction. Embedding caps real ingest at ~7 notes/s anyway. **Query:** 8.6 ms (Python driver), against 200 ms for all-in-SQLite (FTS5) and 46 ms for LanceDB. **Crashes:** 0 torn notes and 0 lost acknowledged writes in 10 kills. LanceDB plus its sidecar drifted after 1 of 20 kills. |
-| Vector index | **Exact, no ANN index.** Per namespace: a 1-bit sign-code Hamming scan, then int8 rescoring of the top-1,000, then f32 rescoring of the top-50. | 768-d, one thread: **0.68 ms at 50k (real data, recall@10 0.999), 1.85 ms at 500k (0.998), 4.96 ms at 2M (0.992).** The best HNSW (faiss M=32) gets 0.51 ms at 2M with recall 0.967, but costs 6.7 GB, a 138 s build, 3.8 ms per insert and no delete. |
+| Source of truth | The vault, plus an append-only **signed event log** for memory writes. The log is per-device segment files inside the vault (`.alaya/events/<device-id>/`); `private` namespaces keep theirs in the device data dir (review decision). Every index, the catalog included, is derived from those two. | The only costly derivation is embedding: 28 ms per chunk (`bench_pipeline`). A rebuild is safe, just slow. |
+| Durable index store | **Hybrid.** One SQLite catalog (WAL, one transaction per write batch) holds sources, chunks, metadata, edges, the manifest, per-namespace dead-slot counts and dirty marks. It is derived and deletable (`synchronous=NORMAL`). Vectors live in append-only arenas beside it. tantivy holds BM25. | **Writes:** 847 notes/s at 50k notes, against 2,303 for all-in-SQLite and 33 for LanceDB with compaction. Embedding caps real ingest at ~7 notes/s anyway. **Query:** 8.6 ms (Python driver), against 200 ms for all-in-SQLite (FTS5) and 46 ms for LanceDB. **Crashes:** 0 torn notes and 0 lost acknowledged writes in 10 kills. LanceDB plus its sidecar drifted after 1 of 20 kills. |
+| Vector index | **Exact, no ANN index.** Per namespace: a 1-bit sign-code scan keeps a pool of P1 (calibrated per model, 1,000-4,000), int8 keeps 100, f32 picks the dense top-50 for fusion. See "Top-50 output" in §1. | 768-d, one thread: **0.68 ms at 50k (real data, recall@10 0.999), 1.85 ms at 500k (0.998), 4.96 ms at 2M (0.992).** The best HNSW (faiss M=32) gets 0.51 ms at 2M with recall 0.967, but costs 6.7 GB, a 138 s build, 3.8 ms per insert and no delete. |
 | Quantization and dims | Score at 768-d. Never truncate to 256-d for the final score. | 256-d Matryoshka keeps 0.68 / 0.60 / 0.50 of the 768-d top-10 at 50k / 500k / 2M. Binary 768-d codes (96 B) are smaller than int8 256-d (256 B) and far more faithful. |
-| Tiering | **Resident:** binary codes plus the int8 arena (mmap'd and prefetched at open), the slot table, graph CSR, tantivy dictionaries. **Cold** (mmap, at most 50 rows read per query): f32 rows. Chunk text stays in SQLite, or in the source. | 2M vectors: the working set is ~1.7 GB (binary + int8), against 5.9 GB for f32 resident, at 5.4 ms per query against 56 ms. A cold int8 tier would cost ~100 ms per query, so it is prefetched. The cold f32 stage adds 3.4 ms with serial SSD reads (8.8 ms against 5.4 ms warm). |
-| Graph | A resident CSR (out and in) plus per-node deltas, updated per write. **PPR by power iteration on the resident CSR** (identical results to today). Local push PPR only for team-size graphs. Immutable snapshots serve offline analytics (#395). | Per multi-hop query at 1k / 10k / 100k notes: today 20 / 208 / 2,705 ms; resident CSR plus power iteration **0.21 / 2.0 / 22 ms with overlap@10 = 1.0**. Local push needs eps ≤ 1e-6 to reach 0.96-0.99 overlap; that is 551k edge visits at 100k (pure Python 125 ms; native estimate ~2-5 ms). |
-| Concurrency | **One server process per data directory.** One writer thread with group commit. Reader threads read the writer's in-memory snapshot without locks. stdio clients attach to the server, never to the files. | Hybrid store with 1 / 8 / 32 reader processes plus 1 writer: 165 / 1,108 / 3,280 reads/s at p95 10 / 13 / 18 ms. But the cross-process writer falls from 512 writes/s alone to 337 / 160 / 47 (cause not isolated). Group commit: SQLite 2,943 → 5,915 notes/s (batch 1 → 32), LanceDB 133 → 713. LanceDB reader processes crashed after the writer's compaction with `cleanup_older_than=0`. |
+| Tiering | **Resident:** binary codes plus the int8 arena (mmap'd and prefetched at open), the slot table, the edge blocks of the namespaces in use, tantivy dictionaries. **Cold** (mmap, at most 50 rows read per query): f32 rows. Chunk text stays in SQLite, or in the source. | 2M vectors: the working set is ~1.7 GB (binary + int8), against 5.9 GB for f32 resident, at 5.4 ms per query against 56 ms. A cold int8 tier would cost ~100 ms per query, so it is prefetched. The cold f32 stage adds 3.4 ms with serial SSD reads (8.8 ms against 5.4 ms warm). **Memory is budgeted per device, not per vault** (review decision; table in §5). The latencies predate the three-stage decision and are to be re-measured natively. |
+| Graph | Two jobs (review decision). **Ranking:** a resident CSR (out and in) plus per-node deltas, updated per write; **PPR by power iteration** (identical results to today), run on **every query in additive form** (review decision): hybrid's top 7 stay, 3 slots are reserved for graph hits that score ≥ 1.5× the hit they replace. No query-type gate. Measured on HotpotQA, 2WikiMultiHopQA and MuSiQue (`tests/eval/results/2026-12-28-graph-benefit.md`): all-passages@10 +.088 / +.399 / +.054 against hybrid; single-hop controls flat (PopQA +.000, NQ any-gold@10 −.002). See §4 for caveats. **State:** `supersedes` and edge validity, applied to every query at output time. Each namespace owns its edge block; a traversal opens only the caller's readable blocks. Immutable snapshots serve offline analytics (#395). | Per query at 1k / 10k / 100k notes: today 20 / 208 / 2,705 ms; resident CSR plus power iteration **0.21 / 2.0 / 22 ms with overlap@10 = 1.0**. Local push needs eps ≤ 1e-6 to reach 0.96-0.99 overlap; that is 551k edge visits at 100k (pure Python 125 ms; native estimate ~2-5 ms). Power iteration is over the 15 ms budget at 100k (22 ms), so personal vaults (≤ 10k notes, 2 ms) are the target. **State, measured** (`tests/eval/results/2026-12-27-design-tests.md`, branch `eval/399-design-tests`): on 70 LongMemEval-M knowledge-update questions a stale fact outranks the current one in 56%. |
+| Concurrency | **One server process per device data directory**, outside any vault, serving all vaults and agent namespaces with one model load. One writer thread with group commit. Reader threads read the writer's in-memory snapshot without locks (unmeasured; #388 gate in §3). stdio clients attach to the server, never to the files. | The reason for one server is duplicated resident tiers and cross-process invalidation. Supporting evidence only: with 1 / 8 / 32 reader processes plus 1 writer, the hybrid's writer falls from 512 writes/s alone to 337 / 160 / 47 (cause not isolated). The 165 / 1,108 / 3,280 reads/s used precomputed query vectors, so they are scan rates; real recall is bounded by the 7.3 ms query embed. Group commit: SQLite 2,943 → 5,915 notes/s (batch 1 → 32), LanceDB 133 → 713. LanceDB reader processes crashed after the writer's compaction with `cleanup_older_than=0`. |
 | Scoping | A namespace (u32) on every row, each with a replication policy (`private` / `shared` / `public`). Per-namespace arenas and BM25 indexes. Tokens map to principals; principals map to namespace grants. | One namespace holding 1% of 2M vectors: an exact scan of its own arena takes 0.54 ms with recall 1.0. A global HNSW with a filter takes 1.35 ms with recall 0.85. |
 | Ids | Content-addressed (BLAKE3) chunk and blob ids. Arena slots are local and never leave the peer. | Needed for p2p (#397) and for dedup. It changes no measured cost. |
-| Search pipeline | Default: dense + BM25 → **today's per-model fusion** (linear, vector weight 0.7 for embeddinggemma, from `models.py`; RRF only where a model sets no weight) → top-50, then graph expansion when the query is gated. Late-interaction rerank runs only with cached document vectors. A cross-encoder runs only on request. | Embed 7.3 ms, BM25 3.2 ms, dense ~1-2 ms, RRF 4 µs, PPR 2-22 ms. Cross-encoder over the top-50: 213-308 ms. Late interaction with cached vectors: 1.8-8.6 ms. |
+| Search pipeline | Default: dense + BM25 → **today's per-model fusion** (linear, vector weight 0.7 for embeddinggemma, from `models.py`; RRF only where a model sets no weight) → top-50, then additive graph expansion on every query, then an **output stage** (review decision): superseded facts dropped or labelled, near-duplicate chunks removed, results packed into the reader's token budget (counted in the reader's tokenizer), the `degraded` flag carried. One optional rerank ("precision mode"). A cross-encoder runs only on request. No date index (review decision). Not in the first port: today's optional LLM features (hypothetical-document query expansion, LLM-written chunk context, LLM relevance filter); they may return as plugins if a test shows they earn it. | Embed 7.3 ms, BM25 3.2 ms, dense ~1-2 ms, RRF 4 µs, PPR 2-22 ms (~1 ms added by additive expansion, Python). Cross-encoder over the top-50: 213-308 ms. Late interaction with cached vectors: 1.8-8.6 ms. **Token-level rerank** (MaxSim on embeddinggemma's own token states, no second model), 268 questions: all-evidence-in-top-10 0.720 → 0.806 (+0.086 ±0.042) at 4-bit, +0.067 ±0.041 pooled to 20%, 575 ±209 fewer tokens to cover all evidence. At 4-bit on the full token states it costs 84.6 KB per chunk (~8.5 GB per 100k chunks). **Chosen variant (budget test, 2026-12-28):** token states projected to 256-d, 1-bit, pooled to 50%: about 3.5 KB per chunk (~350 MB per 100k chunks), read cold from disk, not held in RAM; all-evidence@10 +0.078 ±0.046 held-out (arm picked on one half of the questions, scored on the other); tokens to cover all evidence 1,553 → 1,022. The 7 KB variant (2-4-bit) gives +0.093 ±0.046; f32 768-d is 670 KB for +0.090 ±0.043; pooling to 10% or cutting to 64-d hurts. Still an optional per-namespace arena, off by default. **Time channel:** only 29 of 127 temporal questions parse by rules; the gain is within noise (+0.024 ±0.034). |
 
 **Per-query budget at 50k notes (~260k chunks), native estimate:**
 - query embedding 7.3 ms;
@@ -33,7 +33,7 @@ The rule was "best", not "good enough". The requirements come from three use cas
 - fusion ~0;
 - metadata for ~25 hits in one indexed SQLite query: < 1 ms (today ~10 ms of YAML parsing, #387).
 
-That is **~12 ms**. Add 2 ms for gated graph expansion (10k-note graph) and ~4 ms for an optional cached late-interaction rerank. Today's compacted recall is 34 ms, and 187-322 ms uncompacted (#387). The embedding is the floor.
+That is **~12 ms**. Add ~2 ms for graph expansion (10k-note graph), which now runs on every query in additive form, and ~4 ms for the optional token rerank (estimate; MaxSim itself was 0.16 ms in numpy, native and disk reads unmeasured). Today's compacted recall is 34 ms, and 187-322 ms uncompacted (#387). The embedding is the floor.
 
 ## What alaya must serve
 
@@ -48,6 +48,14 @@ That is **~12 ms**. Add 2 ms for gated graph expansion (10k-note graph) and ~4 m
 - **Format-agnostic sources.** Markdown first; code, PDFs, chat logs and agent memory later. See "Sources are adapters".
 - **Decentralized memory later (#397).** See "Constraints from p2p memory".
 
+**Targets for #388's decision gate** (50k notes, warm unless stated):
+- recall p50 ≤ 15 ms;
+- first recall after a cold start ≤ 1.5 s (review decision): the server waits up to ~1.5 s for the model; if it is not ready, the answer comes from BM25 alone and is marked `degraded` (today 2.8-3.8 s import plus 5.7 s model load);
+- idle RSS with the embedder loaded ≤ 1 GB (review decision: the 1 GB build holds, Q4_K_M embedder, see §5; today 2.55 GB peak at 5k notes);
+- time to scan 50k files for notes changed while the server was down: number to set in the port (review decision).
+
+The embedder, not the store, sets most of these. The `embeddinggemma-300m` ONNX file is 1.24 GB in fp32, against 587 MB for the whole hybrid store at 50k notes. Its runtime and quantization are part of the stack decision.
+
 ### What is not a note (needs real durability)
 
 | state today | rebuildable from the vault? | in the port |
@@ -57,7 +65,14 @@ That is **~12 ms**. Add 2 ms for gated graph expansion (10k-note graph) and ~4 m
 | `audit.jsonl` (two-phase confirm trail) | no | Kept as an append-only record with fsync per entry. It is not an index. It can become events too. |
 | Confirm-token single-use set (`confirm._used`) | no, memory only | Today a token can be replayed after a restart, within its 60 s TTL. The catalog keeps used signatures until they expire. |
 | Task ledger | yes: notes under `tasks/`, plus `.ledger.lock` | Unchanged. The writer thread replaces the lock file. |
-| Embeddings | yes, but costly | They are the only expensive derived data, so the arenas must survive crashes. They do (see the crash table). |
+| Embeddings | yes, but costly: 28 ms per chunk, so ~2 h at 50k notes and ~16 h at 2M vectors | They are the only expensive derived data, so the arenas must survive crashes. They do (see the crash table). **Reuse rule:** a vector is keyed by `(content id, model id)`. A rebuild, a rename, or an edit re-embeds only chunks whose text changed; an edit keeps the slots of unchanged chunks instead of freeing them. |
+
+### Which record wins
+
+- **The note file wins for content.** Users own their Markdown, and zk and Obsidian must keep working, so a hand edit is never overwritten from the log.
+- **The log wins only for state with no file home:** dream relations, supersessions on hand-written notes, audit entries, used confirm tokens. A memory write that creates or edits a note writes the file and an event; the file is what the index reads.
+- Under p2p (#397) a hand edit is recorded as an "edit observed" event, so peers converge on the file's content.
+- **Signing keys:** one key per device (or per server). Each event also records the principal and the agent that wrote it, so agents need no keys of their own. Rotation and revocation are decided in #397.
 
 ## Methodology and caveats
 
@@ -146,6 +161,27 @@ HNSW is the only family that is faster at 2M, and it pays for that with:
 
 IVF-PQ needs a full-vector refine pass to reach 0.95, and that brings back the f32 RAM. RaBitQ matches binary codes once refined, but runs 1.5× slower at 2M and is a faiss-only codec. Plain sign bits plus `popcount` is ~20 lines of Rust.
 
+### Top-50 output (review, `bench_cascade`)
+
+The tables above score a top-10 output. The read path feeds the **dense top-50** into fusion, so the cascade was re-measured at k=50 (`tests/eval/results/2026-12-27-c62475f-cascade-top50.md`; recall only, no timing).
+- **Symmetric** means Hamming distance between sign codes, as above.
+- **Asymmetric** scores the f32 query against the sign codes of the documents (`q · sign(x)`).
+
+| stage 1 → int8 → f32 top-50 | 50k rec50 | 500k rec50 | 2M rec50 |
+|---|---:|---:|---:|
+| symmetric 1,000 → 50 (the top-10 settings) | 0.989 | 0.977 | 0.959 |
+| symmetric 1,000 → 100 | 0.994 | 0.983 | 0.965 |
+| symmetric 4,000 → 100 | 0.999 | 0.997 | 0.994 |
+| **asymmetric 1,000 → 100** | **0.999** | **0.999** | **0.997** |
+| asymmetric 2,000 → 100 | 0.999 | 1.000 | 0.999 |
+| faiss HNSW M=32, ef=128 | 0.979 | 0.962 | not run |
+| faiss HNSW M=32, ef=1024 | 0.998 | 0.996 | not run |
+
+- **int8 must keep 2k, not 50.** Keeping 100 recovers everything the stage-1 pool holds; 200 and 400 add nothing.
+- **Asymmetric stage 1 matches a pool 4× larger.** Asymmetric 1,000 ≥ symmetric 4,000 at every size. Its scan costs more per row: a 4-bit query costs about 4 popcounts per row, or the scan can use byte lookup tables. Symmetric pays instead in rescoring 4× more int8 rows (~3 MB of random reads at 4,000). Which is cheaper is a native timing question for the port. Both reach ≥ 0.994 at 2M.
+- **Pool sizes are calibrated, not fixed.** When an index is built, measure stage-1 and int8 recall on a sample of real queries against exact f32, and size P1 for rec50 ≥ 0.995. A model change (#399) then cannot silently cost recall.
+- **HNSW at k=50 needs ef ≈ 1,024 to match**, which erodes its speed advantage; ef=128 loses 2-4% of the top-50.
+
 **Revisit ANN only if one namespace passes ~10M vectors.** By extrapolation, a 10M binary scan is ~22 ms on one core and ~3-5 ms sharded. The candidate then is usearch i8, mmap'd, per namespace.
 
 ## 2. Durable store under per-note writes
@@ -169,7 +205,7 @@ Every candidate holds the same data: chunks, vectors, BM25, edges and per-note m
   - tantivy BM25, committed every 64 notes or 1 s.
 
   Write order: append to the arena, then one LMDB transaction (the commit point), then feed tantivy. Recovery truncates each arena to the manifest's length and re-feeds tantivy every note marked dirty. No hand-rolled WAL.
-- **(c′) Hybrid:** (c) with SQLite in place of LMDB. Freed slots and dirty marks are rows, and a recovery check flags an arena that is shorter than its manifest. This is the recommendation.
+- **(c′) Hybrid:** (c) with SQLite in place of LMDB. Freed slots and dirty marks are rows (in the prototype; the design keeps only a dead-slot count, since slots are never reused), and a recovery check flags an arena that is shorter than its manifest. This is the recommendation.
 
 | store | notes | notes/s | re-upsert/s | disk MB | query p50 / p95 ms | open + first query ms | startup RSS MB | compaction stall |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -196,7 +232,7 @@ What the numbers say:
 - **Store write speed is not the bottleneck; embedding is.** One note costs ~150 ms of embedding (5.2 chunks × 28 ms). Every store except LanceDB writes 100× faster than that. LanceDB at 50k is 33 notes/s with compaction stalls every 100 writes (1.2 s p50, 6.3 s max), and its ingest RSS reached 5 GB.
 - **FTS5 is the weak part of (b).** BM25 top-50 alone at 50k notes takes **84 ms in FTS5 against 3.2 ms in tantivy** (9.8 ms in FTS5 once stopwords are removed; `bench_pipeline`). FTS5 scores every row a query term matches and has no top-k pruning; tantivy uses block-max WAND. FTS5 accounts for 84 of (b)'s 200 ms per query. The rest (the join to notes, fetching f32 BLOBs per candidate, Python) was not broken down. Moving the top-50 into a subquery before the joins did not change the total.
 - **Vectors in BLOBs make startup O(n).** (b) has to read every int8 BLOB to rebuild its scan cache: 449 ms at 262k chunks. Arenas are mmap'd, so their open cost is the slot table only. The hybrid's 131 ms is mostly the Python `np.fromfile` copy and the slot-table query; a native mmap removes the copy.
-- **Cross-store atomicity matters.** LanceDB cannot hold the graph and metadata, so it needs a second store, and one kill in 20 left the two disagreeing with nothing to reconcile them. In the hybrid, the SQLite transaction is the only commit point. Arenas and tantivy are either truncated to match it or re-fed from it.
+- **Cross-store atomicity matters.** LanceDB cannot hold the graph and metadata, so it needs a second store, and one kill in 20 left the two disagreeing with nothing to reconcile them. In the hybrid, the SQLite transaction is the only commit point. Arenas and tantivy are either truncated to match it or re-fed from it. (That is the prototype as measured. In the reviewed design the commit point is the event-log fsync and the catalog is derived: see "Write path".)
 - **(c) and (c′) are equivalent on speed and crash safety.** SQLite wins on everything else: it is already a dependency, it has SQL for migrations and admin, it has multi-process readers, and FTS5 stays available as a fallback. Turning freed slots into rows (instead of re-serialising a list) lifted re-upserts from 433 to 690/s at 50k notes.
 
 **Arena durability rule.** An arena write must be durable before the catalog commit that references it: `fdatasync` the arena, on macOS `F_FULLFSYNC`, then commit. Otherwise, at open, a catalog that references rows beyond the arena's length marks the namespace for rebuild. The prototype implements the check (`needs_rebuild`), not the fsync, because indexes are derived. The port should fsync arenas once per group commit. That is one fsync per batch, not per note.
@@ -248,16 +284,17 @@ Hybrid and custom do not fsync per commit, and their per-chunk work (tantivy doc
 
 What the numbers say:
 
-- **Readers scale with processes for the hybrid**, from 165 to 3,280 reads/s at p95 18 ms. That is tantivy searchers plus a read-only scan, with no shared lock. SQLite readers scale too (26 → 425/s), but each one pays for FTS5.
-- **Reader processes slow the hybrid's writer, cause unknown.** Writer alone: 512 writes/s (50% re-upserts). With 1 / 8 / 32 reader processes: 337 / 160 / 47. It drops a third with a single reader on 18 cores, so it is not simply CPU. Two candidates:
+- **Readers scale with processes for the hybrid**, from 165 to 3,280 reads/s at p95 18 ms. That is tantivy searchers plus a read-only scan, with no shared lock. These reads used precomputed query vectors (`bench_store.py`), so they are scan rates; real recall is bounded by the 7.3 ms query embed. SQLite readers scale too (26 → 425/s), but each one pays for FTS5.
+- **Reader processes slow the hybrid's writer, cause unknown.** This is supporting evidence for one server, not the reason (the reason is duplicated resident tiers and cross-process invalidation, in the stdio bullet below). Writer alone: 512 writes/s (50% re-upserts). With 1 / 8 / 32 reader processes: 337 / 160 / 47. It drops a third with a single reader on 18 cores, so it is not simply CPU. Two candidates:
   - readers reloading tantivy every 0.5 s while the writer commits and merges segments;
   - readers re-mmapping the growing f32 arena on every query.
 
   SQLite's writer held up: 1,505 alone, 1,744-1,949 with 1-8 readers, 946 with 32.
 
-  Reader processes in this benchmark also keep a dense snapshot from open; they never see later vectors. A real cross-process design would need refresh, which costs more. Both points favour **one server process whose reader threads share the writer's in-memory snapshot** (no reload, no re-mmap), not one process per client. Giving the writer priority, and capping the reader pool at cores − 2, are guesses to verify in Rust.
+  Reader processes in this benchmark also keep a dense snapshot from open; they never see later vectors. A real cross-process design would need refresh, which costs more. Both points are consistent with **one server process whose reader threads share the writer's in-memory snapshot** (no reload, no re-mmap), not one process per client. Giving the writer priority, and capping the reader pool at cores − 2, are guesses to verify in Rust.
+- **"Reader threads do not slow the writer" is unmeasured** (review decision). The thread rows above were GIL-bound. **#388 gate:** native writer throughput with 8 and 32 reader threads must be ≥ 80% of the writer alone.
 - **Group commit helps where commits cost something.** It gave 2× for SQLite and 5× for LanceDB in single-writer batching, and +60% for the hybrid at 32 threads (GIL-bound). It also keeps agents' writes from contending: one queue and one writer, so no `SQLITE_BUSY` retries. With durable arenas (one fsync per batch, per the arena rule), batching starts to pay for the hybrid too.
-- **stdio clients:** today every stdio client is its own process opening the same files. With in-memory resident tiers (binary codes, graph CSR, tantivy readers), that would duplicate RAM per client and need cross-process cache invalidation. Instead, a stdio launch connects to the running server for that data directory, or starts it (a lock file names the owner). The server owns all writes.
+- **stdio clients:** today every stdio client is its own process opening the same files. With in-memory resident tiers (binary codes, graph CSR, tantivy readers), that would duplicate RAM per client and need cross-process cache invalidation. Instead, a stdio launch connects to the running server for that data directory, or starts it (a lock file names the owner). The server owns all writes. The rest of the process model is under "The recommended design in detail".
 
 ## 4. Graph
 
@@ -279,23 +316,34 @@ Local push only pays at team scale, and only at small eps. At eps 1e-6 it touche
 
 Recursive CTEs give reach, not ranking. They are useful for `graph_query`'s bounded k-hop, not for PPR.
 
+**The graph has two jobs (review decision).** They are judged separately.
+1. **Ranking (review decision).** PPR expansion by power iteration on the resident CSR, run on **every query in additive form**, with no query-type gate. Measured (`tests/eval/results/2026-12-28-graph-benefit.md`, branch `eval/389-graph-benefit`) on HotpotQA, 2WikiMultiHopQA and MuSiQue (multi-hop), with NQ and PopQA as single-hop controls. Metric: all-supporting-passages@10 against hybrid, paired 95%.
+   - **PPR always:** HotpotQA +.087 ±.020, 2Wiki +.428 ±.031, MuSiQue +.028 ±.026, NQ any-gold@10 −.007 ±.006.
+   - **Additive** (keep hybrid's top 7; graph hits fill slots 8-10 only when their score is ≥ 1.5× the hit they replace): HotpotQA +.088 ±.019, 2Wiki +.399 ±.031, MuSiQue +.054 ±.021, PopQA +.000, NQ any-gold@10 −.002 ±.003. NQ all@10 still −.072 ±.018 (redundant answer passages pushed out). About 1 ms added (Python).
+   - **Today's gate** (`_ASKS_VIA` in the Python code) fires on 0-19% of questions (56% on MuSiQue) and keeps only +.087 of 2Wiki's +.428.
+   - **Decision:** additive on every query (top 7 fixed, 3 reserved slots, threshold 1.5×). PPR by power iteration stays; 1-hop expansion matched it on metrics and is kept as a simplification to revisit.
+   - Real hyperlinks beat title-mention links by .029-.042.
+   - **Caveats:** closed corpora inflate the gain; pooling all five corpora (4.7× the passages) shrank it by 13-20%; answer accuracy not measured; r and edge type were chosen on all questions, the threshold was cross-fitted. Re-check on a real vault's link structure (Open questions).
+2. **State.** Which fact replaced which (`supersedes`) and edge validity. This is a cheap lookup applied to every query at output time: a superseded chunk is dropped or labelled before results are returned. **Measured** (`tests/eval/results/2026-12-27-design-tests.md`, branch `eval/399-design-tests`): on 70 LongMemEval-M knowledge-update questions a stale fact outranks the current one in 56%. A perfect supersession marker changes retrieval little (current@10 +0.042 ±0.046) and a recency boost does not help (+0.057 ±0.055), so the value is in what the reader is shown, not in ranking. The reader-side effect is not yet measured.
+
+**Scale (review decision):** power iteration is 2 ms at 10k notes and 22 ms at 100k, over the 15 ms budget at 100k. Personal vaults (≤ 10k notes) are the target; team-scale graphs are out of scope for now, so local push is not part of the design.
+
 ### Graph structure for more than PPR (#395)
 
-- **Nodes:** dense `u32` ids, a kind byte (source, chunk, entity, tag), the namespace, and the content id of the source.
-- **Edges:** two CSRs, out and in. Each entry holds `(dst u32, rel u16, weight f32, valid_from, valid_to)`, with the dates as u32 day numbers, about 16 B per directed edge. At 100k notes and 750k edges that is ~24 MB.
+- **Nodes:** dense `u32` ids, device-global (not per namespace), a kind byte (source, chunk, entity, tag), the namespace, and the content id of the source.
+- **Edges:** two CSRs, out and in. Each entry holds `(dst u32, rel u16, weight f32, valid_from, valid_to)`. **Validity is ordered by the event log's hybrid logical clock, not by day numbers** (review decision): an agent can replace a fact several times in an hour. The two validity fields are u64 event-clock values (`valid_to` = max when open), so an entry is 26 B, padded to 32 B. At 100k notes and 750k edges, in both CSRs, that is ~48 MB (an estimate, not measured; it was ~24 MB with u32 days).
+- **Per-namespace edge blocks (review decision):** each namespace owns its own edge block (out and in CSR plus deltas) holding the edges whose source is in that namespace. A traversal takes the caller's readable namespace set as a **required argument**, opens only those blocks, and drops any edge whose destination namespace is not in the set. Edges may cross namespaces (an agent's memory linking to the user's note). Why: traversal cost and memory scale with what the caller can read, a namespace can be dropped or rebuilt alone, and an unreadable namespace's edges are never loaded into the traversal.
+- **Edges from the writer (review decision):** for agent memory the write call takes optional relations (`supersedes`, `relates_to`, `about`), and the writing agent declares them. Alaya does no entity extraction and no LLM call at write time.
 - **Writes:** each write lands in a per-node delta, a small vector of added edges plus a tombstone bitset. A source write touches its own out-delta and its targets' in-deltas, which is O(degree): 1-3 µs in Python.
 - **Merges:** a background merge folds the deltas into new CSR arrays once they exceed ~5% of edges, then swaps them in with an atomic pointer (RCU). Readers never take a lock. A full rebuild takes 272 ms at 100k in Python.
-- **PPR** (power iteration, or push) reads the CSR plus the deltas. Bitemporal gates (`as_of`, `max_chapter`) are edge filters inside the loop, so a time-travel query never reloads the graph.
+- **PPR** (power iteration) reads the CSR plus the deltas. Bitemporal gates (`as_of`, `max_chapter`) are edge filters inside the loop, so a time-travel query never reloads the graph.
 - **Offline analytics** run on the immutable snapshot taken at the last merge:
   - community detection (Leiden or Louvain);
   - PageRank and approximate betweenness;
   - bidirectional BFS and Dijkstra paths;
   - link prediction (common neighbours, Adamic-Adar, PPR).
 
-  Incremental refresh:
-  - recompute only the communities whose members changed;
-  - warm-start PageRank from the last vector;
-  - invalidate the cached link scores of touched nodes.
+  Each run is a full recompute on the snapshot. Leiden runs in-process through the MIT-licensed Rust core of graspologic-native (`network_partitions`); igraph is GPL and stays out. **Cut from the spec until #395 needs them (review decision):** incremental community refresh, warm-started PageRank, cached link-score invalidation, and any GNN sidecar.
 
   The results are stored as derived node and edge attributes in the catalog, tagged with their snapshot generation.
 - Edges arrive from adapters as refs (`source:<id>`, `entity:<label>`, `tag:<label>`), so code import and call edges and chat reply-to edges fit without a schema change.
@@ -325,7 +373,20 @@ What the numbers say:
   - The 192 MB of codes is the floor, not the steady state.
 - **Cold f32 rescoring costs 3.4 ms for 50 serial reads.** Issue the 50 reads in parallel (a small I/O pool, or `F_RDADVISE` / `madvise(WILLNEED)` on the candidate rows) to bring it close to warm.
 - At personal scale (≤ 500k vectors) all of this fits in < 500 MB, so tiering only matters for teams.
-- Recency and memory-type priority (#389 §2) fall out of the OS page cache: recently queried rows stay warm. If needed, `mlock` the binary codes and the slot table, and `madvise` hot namespaces.
+- Recency and memory-type priority (#389 §2) fall out of the OS page cache: recently queried rows stay warm. **No `mlock` and no per-namespace `madvise` tuning** (review decision): at personal scale everything is loaded at open.
+- **The latencies above predate the three-stage decision** (review decision). They rescored 1,000 rows at int8 and 50 at f32; the decision is an asymmetric stage 1, then int8 100, then f32 50. The memory numbers hold; re-measure the latencies natively.
+
+**Memory budget (review decision).** Memory is budgeted per device, not per vault: one server holds the user's vault plus the agent namespaces. At 50k notes (~262k chunks):
+
+| entry | size | status |
+|---|---|---|
+| embedder | 621 MB RSS (341 MB footprint) at Q4_K_M, the default; 802 MB (434 MB) at Q8_0 | budget test, CPU, machine under outside load; re-measure idle |
+| embedding context, one per worker thread | unmeasured | unmeasured |
+| binary + int8 vectors | 864 B per vector, ~225 MB | from the table above |
+| tantivy readers | unmeasured | unmeasured |
+| graph edge blocks | ~48 MB at 100k notes | estimate |
+
+**The memory target is settled (review decision, budget test 2026-12-28).** The ~1 GB budget holds and the 1.5-2 GB build is not needed. The embedder default is **Q4_K_M**. Against fp32 in hybrid search on 268 questions and 233,271 chunks: ev_hit@10 +0.011 ±0.013, ev_all@10 -0.004 ±0.013, ev_all@50 -0.011 ±0.013; Q8_0 equals fp32. Dense-only Q4 is wider (ev_all@10 -0.015 ±0.021). RSS is 621 MB (Q4) against 802 MB (Q8), measured under outside load. **A Q4 index is not interchangeable with an fp32 or Q8 one** (document cosine 0.984), so changing precision means re-embedding; this is why the model id includes precision. Q8_0 is the option when an existing fp32 index must be served unchanged. The token rerank (above) costs disk, not RAM, so it does not enter the memory budget.
 
 ## 6. Search pipeline: cost per stage
 
@@ -349,46 +410,69 @@ ONNX models ran through fastembed with default threads (all cores). Sparse posti
 | late interaction top-50, doc vectors cached | mxbai-edge-17m / colbert-small / LateOn | **1.8 / 3.6 / 8.6** | cache: 17 / 31 / 46 KB per chunk (f16), i.e. 4.5-12 GB at 262k chunks |
 
 **Default pipeline per query shape.** Router and SPLADE quality are #390 and #391; costs are from this table.
-- **Default recall:** embed + BM25 + three-stage dense → today's per-model fusion → metadata. ~12 ms. The benchmarks fused with RRF only as a cost proxy; linear fusion costs the same.
-- **Multi-hop / "via" queries:** + PPR on the resident graph. +2 ms at 10k notes.
-- **Precision mode (opt-in):** + cached late-interaction rerank of the top-50. +2-9 ms, and the cache is a storage cost, see "Open questions".
+- **Default recall:** embed + BM25 + three-stage dense → today's per-model fusion → additive graph expansion → metadata → output stage. ~12 ms. The benchmarks fused with RRF only as a cost proxy; linear fusion costs the same. The ~12 ms mixes Python, numpy and native timings and is an estimate; this table does not prove it. **Gate:** median recall ≤ 15 ms at 50k notes.
+- **Output stage (review decision):** after ranking, drop or label superseded facts, remove near-duplicate chunks, pack results into the reader's token budget (counted in the reader's tokenizer), and carry the `degraded` flag. The pipeline used to end at fusion plus metadata.
+- **Graph expansion:** on every query, additive (top 7 fixed, 3 reserved slots, threshold 1.5×); +~1 ms at 10k notes (§4).
+- **First recall while the model loads (review decision):** wait up to ~1.5 s; if the model is not ready, answer from BM25 alone and mark the response `degraded`. Always-BM25-first is **not** adopted: on the single-user ruler (`tests/eval/results/2026-12-27-single-user-lme-m.md`, branch `eval/399-single-user`) BM25 scores ev_hit@10 0.783 against hybrid 0.900. The "BM25 equals hybrid" figure in stack.md came from a pooled corpus that mixes 470 users and is an artefact.
+- **Fusion weight (review decision):** vector weight 0.7 held on the single-user ruler (best held-out weight 0.5; best minus 0.7 = +0.008 ±0.028). On large mixed corpora the best weight fell to 0.4-0.5 (`tests/eval/results/2026-12-27-fusion-audit.md`); team-scale calibration is out of scope.
+- **Precision mode (opt-in, review decision):** one optional rerank: MaxSim over embeddinggemma's own token states, in the 3.5 KB form above (256-d, 1-bit, pooled to 50%, +0.078 ±0.046 held-out). Separate late-interaction models (mxbai-edge-colbert 17m, answerai-small) lose per byte and collapse below 4-bit, so they are rejected. The cache is a storage cost, see "Open questions".
 - **Vocabulary mismatch (opt-in, #391):** + learned-sparse postings. +2-7 ms per query, but +8-35 ms per chunk at write time.
 - **Cross-encoder:** an explicit tool option only. 213-308 ms is 20× the whole default pipeline.
 
 ## The recommended design in detail
 
-**Layout (per data directory, one server owns it):**
+**Process model (review decision):**
+- **One server per device data directory, outside any vault** (`~/Library/Application Support/alaya/`, the XDG data dir on Linux). A data dir inside a synced vault (iCloud, Dropbox) corrupts SQLite WAL, arenas and tantivy across machines. macOS Unix socket paths are capped at 104 bytes (measured: 103 binds, 104 fails). One server serves several vaults and agent namespaces with one model load.
+- **Threads:** CPU-bound work (scan, tantivy, embedding) runs on a dedicated thread pool, never on the async (tokio) workers. The embedder loads one model once, with one context or session per thread (true for llama.cpp and for `ort`, whose `Session::run` takes `&mut self`). Query embeds go ahead of ingest embeds. Bulk ingest uses the GPU where present; on CPU-only hosts ingest threads are capped.
+- **Owner lock:** `flock` on a lock file (the kernel releases it on death; same pattern as today's `try_lock_watcher`). Every process touching the data dir is the owner or a client (CLI, reindex, the prompt hook #386, backup). An offline tool takes the owner lock and fails if a server holds it.
+- **Lifetime:** the first stdio launch spawns the server detached. It exits after 10 minutes with no connections and an empty queue (a catch-up vault scan runs at start: Part 6). A launchd or systemd service is optional. On a build-version mismatch the forwarder starts the new server once the old one exits; the old one stops accepting connections and exits when its last client leaves.
+- **stdio attach:** the forwarder is a two-way byte copy over a Unix socket (named pipe on Windows). The server serves each connection with rmcp's `transport-async-rw`. Before the copy the forwarder sends one preamble line: build version, agent identity, session id, tool profile. Local identity is attribution, not isolation (all local processes share one Unix user); isolation exists only over HTTP with distinct tokens.
+- **Known gap:** per-principal fairness (concurrency caps) is not built.
+
+**Layout (per device data directory, one server owns it; the event log lives in the vault, see Write path):**
 
 ```
 catalog.db                SQLite, WAL. namespaces, grants, sources, chunks (content id, span, text, meta),
-                          edges, events (signed memory log), manifest (arena lengths and generations,
-                          model ids, format version), free slots, dirty marks, used confirm tokens
-ns/<id>/vec.b1            binary codes (hot, resident; mlock optional)
+                          edges, events (derived copy of the device log, plus the last applied event),
+                          manifest (arena lengths and generations, model ids, format version),
+                          dead-slot count per namespace, dirty marks, used confirm tokens
+ns/<id>/vec.b1            binary codes (hot, resident)
 ns/<id>/vec.i8            int8 rows (mmap, prefetched at open: part of the working set)
 ns/<id>/vec.f32           f32 rows (cold, mmap)
 ns/<id>/bm25/             tantivy index
 ns/<id>/sparse.post       learned-sparse postings, when enabled
-ns/<id>/graph.csr         persisted CSR snapshot (optional; rebuildable from edges)
+ns/<id>/graph.csr         persisted edge block of this namespace: out and in CSR, edges whose source is here
+                          (optional; rebuildable from edges)
+ns/<id>/tok.q4            optional token arena for MaxSim rerank (cold, off by default; not in the default design)
 audit.jsonl               append-only, fsync per entry (or audit events in the log)
+events/<ns>/...           event log of `private` namespaces (never in a vault)
+
+<vault>/.alaya/events/<device-id>/<segment>.log
+                          signed event log, source of truth (see Write path)
 ```
 
-**Write path (one writer thread; group commit of ≤ 32 writes or ≤ 2 ms):**
-1. The adapter turns a source or memory event into chunks, edges, meta and a source date. Embedding happens here, off the writer, because it is the costly part.
-2. The writer drains the queue and appends rows to the arenas. Slots are local, `arena_len + i`. Then it calls `fdatasync` on the arenas, once per batch.
-3. One catalog transaction:
+**Write path (one writer thread; group commit drains whatever queued during the previous flush, capped at 32; no timer):**
+1. The adapter turns a source or memory event into chunks, edges, meta and a source date. Embedding happens here, off the writer, because it is the costly part. Each accepted write gets a **per-source sequence number before embedding** (review decision). The writer drops a write older than the committed sequence for that source: a slow embed of an older version must not land last, and this also absorbs watcher echoes of the server's own file writes. The queue is bounded; interactive writes go ahead of bulk reindex; a full queue blocks the caller with a timeout.
+2. The writer drains the queue and appends rows to the arenas. Slots are local, `arena_len + i`, and are never reused before compaction. Then it calls `fdatasync` on the arenas, once per batch. Coalescing "last write per path" collapses derived rows only; it never drops event rows.
+3. **Commit point (review decision, revises Parts 1 and 3):** append the batch to the device's event log and fsync (`F_FULLFSYNC` on macOS), once per batch. The log is per-device, append-only, segmented files in the vault the namespace belongs to: `.alaya/events/<device-id>/<segment>.log`. Only that device writes its files, so sync never conflicts, and the set of files is the grow-only set #397 needs. Segments rotate, because sync tools re-upload a whole file on append. Events of `private` namespaces (e.g. agent scratch) never go into a vault; their log lives in the device data dir. Then one catalog transaction applies the batch:
    - replace chunks, edges and meta for each source;
-   - free the old slots;
+   - bump each old slot's namespace dead-slot count;
    - set the dirty marks;
-   - append the event rows;
+   - append the derived event rows and the last applied event;
    - set each namespace's `arena_len`.
 
-   **The commit is the commit point.**
+   The catalog and everything else in the data dir are derived and deletable, so it returns to `synchronous=NORMAL`. This replaces the earlier decision (catalog `synchronous=FULL` with the events table inside it). Group commit makes the log flush one per batch, not per note.
 4. Publish:
    - update the resident binary codes, the slot table and the graph deltas (RCU swap);
    - add tantivy documents;
-   - commit tantivy every 64 writes or 1 s, then clear the dirty marks.
+   - commit tantivy every 64 writes or 1 s, then clear the dirty marks;
+   - until that commit, keep the new chunks in a small in-memory **recent buffer** that every BM25 query also scans (brute force over at most a few hundred chunks, µs). **Read-your-writes is a requirement:** an agent that writes a memory and recalls it in the next call must find it by keyword as well as by vector. BM25 hits are also checked against the catalog's current chunk ids, so text from an edited or deleted source that tantivy has not yet dropped is never returned.
+5. **Ack after publish (step 4)** (review decision), so read-your-writes holds for dense as well as BM25.
+
+**Read-modify-write tools** check that the file is unchanged since the read (content hash) before writing, because external editors do not honor locks.
 
 **Recovery at open:**
+- replay event-log entries past the catalog's last applied event (a deleted or missing catalog replays from the start; re-embed only what the arenas lack);
 - truncate each arena to its manifest length;
 - if an arena is shorter than its manifest, rebuild that namespace (re-embed only the sources whose slots are missing);
 - re-feed tantivy every dirty source from the catalog's chunk text.
@@ -397,12 +481,22 @@ The vault is not re-read on recovery.
 
 **Read path:**
 1. Resolve the principal to its readable namespaces.
-2. Per namespace, run binary Hamming (sharded above ~500k vectors) → int8 top-1,000 → f32 top-50, and tantivy BM25 top-50, in parallel.
-3. Fuse with today's per-model fusion (linear 0.7 for embeddinggemma), then PPR when the query is gated.
+2. Per namespace, run the binary stage (pool P1, calibrated; sharded above ~500k vectors) → int8 top-100 → f32 top-50, and tantivy BM25 top-50, in parallel.
+3. Merge dense hits across namespaces by raw score (same model, so scores compare), then fuse dense with BM25 by today's per-model fusion (linear 0.7 for embeddinggemma), then additive graph expansion on every query (top 7 fixed, 3 reserved slots, threshold 1.5×). The expansion gets the readable namespace set from step 1 and opens only those edge blocks (review decision).
 4. Fetch hit metadata with one indexed catalog query.
+5. **Output stage (review decision),** on every query, after ranking:
+   - drop or label superseded chunks using the `supersedes` edges;
+   - remove near-duplicate chunks;
+   - pack results into the reader's token budget, counted in the reader's tokenizer;
+   - carry the `degraded` flag.
+6. **Optional rerank (review decision):** "precision mode": MaxSim over embeddinggemma's own token states (a namespace with a `tok.q4` arena; the chosen form is 3.5 KB per chunk, 256-d 1-bit pooled to 50%). Off by default; see §6 and the Search pipeline row for the numbers.
+7. **First recall while the model loads:** wait up to ~1.5 s for the model; if it is not ready, run BM25 alone and mark the response `degraded`.
+
+There is no date index (review decision): only 29 of 127 temporal questions parse by rules and the gain is within noise (+0.024 ±0.034). `source_date` stays a column.
 
 **Maintenance:**
-- Compact a namespace's arenas when dead slots pass 25%: write new arena files, then switch the manifest generation in one transaction.
+- Slots are never reused before compaction. A per-namespace dead-slot count (a catalog row) triggers compaction at 25%.
+- Compact a namespace's arenas when dead slots pass 25%: write new arena files, then switch the manifest generation in one transaction. Each query holds a reference-counted snapshot of the generation it started on, and the old files are unmapped and unlinked when the last reference drops. One process owns the directory, so no cross-process epoch is needed. At open, delete arena files from generations the manifest no longer names (left by a crash mid-compaction).
 - tantivy merges its segments itself.
 - Nothing runs on a timer that a query has to wait for; the compaction stalls measured on LanceDB do not exist in this design.
 
@@ -411,13 +505,15 @@ The vault is not re-read on recovery.
 - mmap the arenas;
 - read the binary codes (192 MB at 2M, ~50 ms) and the slot table, then prefetch the int8 arena in the background (queries can start meanwhile; they are slower until it is warm);
 - open tantivy;
-- load the CSR snapshot.
+- load the edge blocks of the namespaces in use.
 
 Native estimate: tens of ms at 50k notes, with no model load until the first query.
 
+**Catch-up (review decision):** the server exits when idle, so at each start it serves queries from the existing index while a background scan finds notes changed while it was down. #388 gate: time to scan 50k files (number to set in the port).
+
 ## Sources are adapters, not Markdown
 
-Markdown is the first source. One adapter per source type turns an item into chunks, edges, metadata and a source date. The store never parses Markdown.
+Markdown is the first source. Source order (review decision): Markdown vault → agent memory writes → agent session logs → code (later). One adapter per source type turns an item into chunks, edges, metadata and a source date. The store never parses Markdown.
 
 | field | meaning | Markdown | code (later) | chat log (later) |
 |---|---|---|---|---|
@@ -426,29 +522,39 @@ Markdown is the first source. One adapter per source type turns an item into chu
 | `source_date` | when the content happened | frontmatter date, else mtime | commit date | session date |
 | `version` | change detector | content hash | blob sha | last turn id |
 | `chunks[]` | text, span, `chunk_kind`, content id (BLAKE3) | sections / turn chunks | tree-sitter function or class | one per round |
-| `edges[]` | `(dst_ref, rel, weight, valid_from, valid_to)` | wikilinks, tags, relations, supersedes | imports, calls | reply-to, mentions |
+| `edges[]` | `(dst_ref, rel, weight, valid_from, valid_to)`; validity is event-clock (HLC) values. Agent memory: declared by the writing agent in the write call (`supersedes`, `relates_to`, `about`); no extraction, no LLM at write time (review decision) | wikilinks, tags, relations, supersedes | imports, calls | reply-to, mentions |
 | `meta{}` | typed fields for ranking and filters | type, confidence, ttl, superseded_by | language, symbol | speaker, agent |
 
-The Markdown adapter owns wikilink resolution, including today's zk title links against Obsidian filename links. The graph only sees resolved refs. The per-hit metadata that today costs ~10 ms of YAML parsing per recall (#387) becomes `meta{}` columns, read with the hit.
+The Markdown adapter owns wikilink resolution, including today's zk title links against Obsidian filename links. **No dependency on the external `zk` binary (review decision):** alaya reads zk vault conventions (`.zk/config.toml`, title links) itself. **Nothing is written into `.obsidian/`.** The graph only sees resolved refs. The per-hit metadata that today costs ~10 ms of YAML parsing per recall (#387) becomes `meta{}` columns, read with the hit.
 
 ## Namespaces, scoping and auth
 
 - Every row and arena belongs to a `namespace` (u32): a user's vault, a team vault, or an agent's scratch space. Each namespace carries a replication policy: `private`, `shared:<team>` or `public`.
-- A client token maps to a principal, and a principal to `(namespace, read|write)` grants, resolved once per request. A query names its namespaces, and the server rejects any it may not read. There is no "all".
-- **Isolation is physical.** Each namespace has its own vector arena, its own tantivy index and its own graph partition, so a query only touches arenas it may read. A forgotten filter cannot leak rows, and scoped search is exact and faster.
-- Cross-namespace recall (a user plus their team) scans each granted namespace and fuses the results with RRF.
+- A client token maps to a principal, and a principal to `(namespace, read|write)` grants, resolved once per request. **v1 (review decision):** a tokens file maps token → principal + grants. No OAuth in v1. A query names its namespaces, and the server rejects any it may not read. There is no "all".
+- **Isolation is physical** for vectors, BM25 and edge blocks. Each namespace has its own vector arena, its own tantivy index and its own edge block, so a query only touches what it may read. A forgotten filter cannot leak rows, and scoped search is exact and faster. **The one checked filter (review decision):** a graph traversal drops any edge whose destination namespace is not in the caller's readable set, because edges may cross namespaces. The set is a required argument of the traversal.
+- Cross-namespace recall (a user plus their team) scans each granted namespace and **merges dense hits by raw score**: one model, so the scores compare, and the merge is exactly the global top-k. RRF across two namespaces (80/20 split, 50k) kept only 0.70 of the true top-50 (`bench_cascade --merge`). BM25 scores depend on each index's statistics, so BM25 merges by RRF or after normalisation.
+- **Local identity is attribution, not isolation** (review decision): all local processes share one Unix user, so the preamble's agent identity labels rows but does not fence them. Isolation exists only over HTTP with distinct tokens. Per-principal fairness (concurrency caps) is a known gap, not built.
+- Events of `private` namespaces, such as agent scratch, never go into a vault; their log lives in the device data dir. Events of vault namespaces go in that vault's `.alaya/events/<device-id>/`.
 - Writes to a shared namespace go through the single writer with group commit. The writing agent and session are recorded in `meta{}` and in the event's author key.
+
+### Agent memory (review decision)
+
+- **One namespace per agent identity** (`coder`, `researcher`, ...), not per run. A run is a `session` id on its rows. Scratch rows decay by TTL inside the namespace, so nothing is torn down and the namespace count stays in the tens. A namespace per run would pay for an arena, a tantivy index and a graph partition every run, and buy nothing the session id doesn't.
+- **Grants:** an agent reads its own namespace plus the user's (by grant) and writes only its own. The user reads agent namespaces when they choose.
+- **Consolidation stays a queue (review decision).** Alaya runs no model itself: it queues what needs consolidating and an agent pulls from the queue.
+- **Promotion splits by reversibility, with no confidence threshold.** Dream promotes additive insights and relations into the user's namespace automatically, as events with provenance (agent, session, source events). A supersession of a hand-written note is destructive, so it lands as a *pending* event and waits for the user's review, like `guard()`. Model-reported confidence is not used as a gate, because the model reports it itself and it defaults to 0.9.
+- **Audit covers reads too.** Writes and promotions are already events. Each recall also appends a record (agent, session, query, hit ids) to the **local audit log**: it is not part of the signed, replicated memory log, so reads never become replicated writes. A user can then answer "what did this agent see, write and promote" for any session.
 
 ## Constraints from p2p memory (#397)
 
 Decentralized memory is not built here, but the design must not block it. These are constraints on the port:
 
-1. **Memory writes are an append-only signed event log.** Each event (capture, checkpoint, supersede, dream card, relation) carries the author key, namespace, hybrid logical clock and content hash, plus a signature. Notes and every index materialize from the vault plus the log, so dream relations stop being state that only lives in `graph.db`. The `events` table sits in the catalog and commits in the same transaction as the rows it produces.
+1. **Memory writes are an append-only signed event log.** Each event (capture, checkpoint, supersede, dream card, relation) carries the author key, namespace, hybrid logical clock and content hash, plus a signature. Notes and every index materialize from the vault plus the log, so dream relations stop being state that only lives in `graph.db`. The log's source of truth is per-device segment files in the vault (`.alaya/events/<device-id>/`, or the data dir for `private` namespaces), so the set of files is a grow-only set. **Sync transport (review decision):** the segments live in the vault, so whatever already syncs the vault files (Syncthing, iCloud, git) carries them. There is no p2p transport in v1; iroh is a later option. **Trust:** a list of trusted device public keys lives in the vault; a segment signed by an unknown key is held as pending review and not applied. **Forget:** a forget is a tombstone event; the device that owns the original segment then redacts the payload in its own segment. Other devices never rewrite a segment they don't own. The catalog's `events` table is a derived copy (review decision: this revises the earlier "events table in the catalog" decision).
 2. **Content-addressed ids (BLAKE3)** for chunks and blobs. Arena slots are a local physical address, mapped from the content id in the catalog. Slots never leave the peer.
 3. **A namespace on every row, with a replication policy.** `private` never leaves the device or agent; `shared:<team>` replicates to its members; `public` is a read-only feed. Per-namespace arenas and indexes make selective subscription a matter of files, not filters.
-4. **Indexes are per-peer, derived, and never synced.** What replicates is sources and events. Each peer builds its own arenas, tantivy, sparse postings and graph. Embeddings may be shared only between identical model ids, keyed by `(content id, model id)`, with spot-check recompute on receipt. Otherwise the peer re-embeds locally.
+4. **Indexes are per-peer, derived, and never synced.** What replicates is sources and events. Each peer builds its own arenas, tantivy, sparse postings and graph. Embeddings may be shared only between identical model ids, keyed by `(content id, model id)`, with spot-check recompute on receipt. The model id includes precision and the model file hash (review decision): many public GGUFs of the same name lack the projection head and give unrelated vectors. Otherwise the peer re-embeds locally.
 
-None of these changes a measured cost. Hashing a chunk with BLAKE3 is negligible next to its 28 ms embedding, and an event row is one more insert in the same transaction.
+None of these changes a measured cost. Hashing a chunk with BLAKE3 is negligible next to its 28 ms embedding, and an event is one more append in the batch's log write.
 
 ## Rejected options
 
@@ -469,21 +575,28 @@ None of these changes a measured cost. Hashing a chunk with BLAKE3 is negligible
 | ScaNN, DiskANN (not run) | ScaNN: Linux-only wheels, TF-centric. DiskANN: built for data larger than RAM; alaya's hot tier is 192 MB at 2M | – |
 | Cross-encoder rerank by default | CPU cost | 213-308 ms per query for the top-50 |
 | Learned sparse by default | Write-time cost; quality is #391 | SPLADE / opensearch: 29-35 ms per chunk, as much as the dense embedding |
-| One process per stdio client on shared files | Duplicate resident tiers, cross-process refresh, and reader processes slow the writer | Hybrid writer: 512 notes/s alone, 337 / 160 / 47 with 1 / 8 / 32 reader processes |
+| One process per stdio client on shared files | Duplicate resident tiers and cross-process invalidation. The writer slowdown is supporting evidence only (cause not isolated). | Hybrid writer: 512 notes/s alone, 337 / 160 / 47 with 1 / 8 / 32 reader processes |
 
 ## Open questions
 
 1. **Answer-accuracy parity, not run.** #389 asks for LongMemEval `evidence_hit_all` and a LoCoMo holdout check. The three-stage scan has recall@10 0.998-0.999 against exact f32 at alaya's scale, and resident PPR matches today's ranking exactly, so parity is expected. It still has to be shown in #388's conformance run, together with the 256-d question if anyone wants truncation.
 2. **2M recall on real data.** Synthetic children are pessimistic for binary codes and HNSW. Re-measure on a real multi-million-chunk corpus once #381 turn chunks exist.
 3. **Cold-tier I/O.** 50 serial `pread`s add 3.4 ms. Measure parallel reads and `F_RDADVISE` in Rust.
-4. **Late-interaction cache size.** 17-46 KB per chunk in f16 means 4.5-12 GB at 262k chunks. Options: token pooling, int8 or binary residuals, or caching only a hot subset.
+4. **Token rerank cache size (review decision).** Settled at about 3.5 KB per chunk (§6), about 350 MB per 100k chunks on disk. The 17-46 KB per chunk of separate late-interaction models is rejected.
 5. **Learned-sparse postings.** tantivy with custom term weights, or a small postings arena of our own. #391 decides whether it ships at all.
-6. **PPR at team scale.** Power iteration at 100k notes is 22 ms. Is local push at eps 1e-6 (overlap 0.96) acceptable there, or should power iteration be restricted to the seeds' k-hop subgraph?
-7. **Group-commit window.** 2 ms or 32 writes is a guess. Tune it once arenas fsync per batch. Also isolate why reader processes slowed the hybrid writer (512 → 337 writes/s with one reader), and check that in-process reader threads do not do the same.
-8. **Arena fsync cost on macOS** (`F_FULLFSYNC`) once per batch, against detect-and-rebuild only.
-9. **Event-log compaction and tombstones** for p2p deletion (#397): what "forget" means for events already replicated.
+6. **Graph scale (review decision).** Power iteration is 2 ms at 10k notes and 22 ms at 100k, over the 15 ms budget at 100k. Personal vaults (≤ 10k notes) are the target; team-scale graphs are out of scope for now. Revisit (local push at eps 1e-6 with overlap 0.96, or power iteration on the seeds' k-hop subgraph) only if team scale becomes a goal.
+7. **Reader-process slowdown.** Isolate why reader processes slowed the hybrid writer (512 → 337 writes/s with one reader). The #388 gate in §3 (writer with 8 and 32 reader threads ≥ 80% of the writer alone) covers the in-process case.
+8. **Event-log and arena fsync cost on macOS** (`F_FULLFSYNC` on the event-log append and the arenas) once per batch. The crash test used `kill -9`, which never exercises fsync, and the benchmarks ran the catalog at `synchronous=NORMAL` with no log fsync, so the write numbers above do not include it. Re-measure in the port, including segment rotation size.
+9. **Event-log compaction** (#397). Forget is decided (tombstone event, then the owning device redacts its own segment, Part 8); compaction of old segments and the redaction mechanics are not.
 10. **BM25 parity.** Today's BM25 is LanceDB's native FTS. The prototype's tantivy used the `en_stem` tokenizer. The port must pick a tokenizer and analyzer that reproduce today's BM25 ranking, or show in the conformance run that the change does not cost `evidence_hit_all`.
 11. Windows: mmap and fsync semantics were not tested.
+12. **Graph benefit on a real vault (review decision).** Measured on closed benchmark corpora (§4): additive expansion helps multi-hop and is flat on single-hop controls. Closed corpora inflate the gain, pooling shrank it by 13-20%, and answer accuracy is not measured. Re-check on a real vault's link structure.
+13. **Reader-side effect of supersession (review decision).** Retrieval barely moves (current@10 +0.042 ±0.046); whether dropping or labelling the stale chunk raises answer accuracy is not measured.
+14. **Token rerank speed (review decision).** The 3.5 KB form is chosen (§6). Not measured: native popcount MaxSim speed and real SSD read latency on 50 cold pages per query; the 15 ms median gate still has to be met in the Rust build.
+15. **Memory target (review decision).** Settled at ~1 GB with Q4_K_M (§5). Still unmeasured: the per-thread embedding context and the tantivy readers. The 621 MB RSS was taken under outside load; re-measure idle.
+16. **Native latencies after the three-stage decision (review decision).** The §5 latencies used 1,000 int8 and 50 f32 rescores; re-measure with int8 100 and f32 50. Also the ~12 ms budget, which mixes Python, numpy and native timings.
+18. **Catch-up scan time** for 50k files at start (#388 gate; number to set in the port).
+
 
 ## Reproduce
 
@@ -498,6 +611,7 @@ $R.bench_store crash --store hybrid --trials 10
 $R.bench_store batch --store sqlite
 $R.bench_store concurrency --store hybrid        # threads in one process (GIL-bound)
 $R.bench_store procs --store hybrid              # reader processes + 1 writer
+uv run --no-sync --with faiss-cpu python -m tests.eval.design.bench_cascade --n 50000 --hnsw --merge  # top-50 recall; also --n 500000 / 2000000
 $R.bench_graph --sizes 1000,10000,100000
 $R.bench_tiering --n 2000000
 $R.bench_pipeline --notes 50000                  # downloads the sparse, rerank and late-interaction models
