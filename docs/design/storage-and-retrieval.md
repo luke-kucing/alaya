@@ -20,11 +20,11 @@ The rule was "best", not "good enough". The requirements come from three use cas
 | Vector index | **Exact, no ANN index.** Per namespace: a 1-bit sign-code scan keeps a pool of P1 (calibrated per model, 1,000-4,000), int8 keeps 100, f32 picks the dense top-50 for fusion. See "Top-50 output" in §1. | 768-d, one thread: **0.68 ms at 50k (real data, recall@10 0.999), 1.85 ms at 500k (0.998), 4.96 ms at 2M (0.992).** The best HNSW (faiss M=32) gets 0.51 ms at 2M with recall 0.967, but costs 6.7 GB, a 138 s build, 3.8 ms per insert and no delete. |
 | Quantization and dims | Score at 768-d. Never truncate to 256-d for the final score. | 256-d Matryoshka keeps 0.68 / 0.60 / 0.50 of the 768-d top-10 at 50k / 500k / 2M. Binary 768-d codes (96 B) are smaller than int8 256-d (256 B) and far more faithful. |
 | Tiering | **Resident:** binary codes plus the int8 arena (mmap'd and prefetched at open), the slot table, graph CSR, tantivy dictionaries. **Cold** (mmap, at most 50 rows read per query): f32 rows. Chunk text stays in SQLite, or in the source. | 2M vectors: the working set is ~1.7 GB (binary + int8), against 5.9 GB for f32 resident, at 5.4 ms per query against 56 ms. A cold int8 tier would cost ~100 ms per query, so it is prefetched. The cold f32 stage adds 3.4 ms with serial SSD reads (8.8 ms against 5.4 ms warm). |
-| Graph | A resident CSR (out and in) plus per-node deltas, updated per write. **PPR by power iteration on the resident CSR** (identical results to today). Local push PPR only for team-size graphs. Immutable snapshots serve offline analytics (#395). | Per multi-hop query at 1k / 10k / 100k notes: today 20 / 208 / 2,705 ms; resident CSR plus power iteration **0.21 / 2.0 / 22 ms with overlap@10 = 1.0**. Local push needs eps ≤ 1e-6 to reach 0.96-0.99 overlap; that is 551k edge visits at 100k (pure Python 125 ms; native estimate ~2-5 ms). |
+| Graph | Two jobs (review decision). **Ranking:** a resident CSR (out and in) plus per-node deltas, updated per write; **PPR by power iteration** (identical results to today), only for gated multi-hop queries. Its benefit to answers is unmeasured, so it needs a #388 gate before it is in the default path. **State:** `supersedes` and edge validity, applied to every query at output time. Each namespace owns its edge block; a traversal opens only the caller's readable blocks. Immutable snapshots serve offline analytics (#395). | Per multi-hop query at 1k / 10k / 100k notes: today 20 / 208 / 2,705 ms; resident CSR plus power iteration **0.21 / 2.0 / 22 ms with overlap@10 = 1.0**. Local push needs eps ≤ 1e-6 to reach 0.96-0.99 overlap; that is 551k edge visits at 100k (pure Python 125 ms; native estimate ~2-5 ms). Power iteration is over the 15 ms budget at 100k (22 ms), so personal vaults (≤ 10k notes, 2 ms) are the target. **State, measured** (`tests/eval/results/2026-12-27-design-tests.md`, branch `eval/399-design-tests`): on 70 LongMemEval-M knowledge-update questions a stale fact outranks the current one in 56%. |
 | Concurrency | **One server process per device data directory**, outside any vault, serving all vaults and agent namespaces with one model load. One writer thread with group commit. Reader threads read the writer's in-memory snapshot without locks (unmeasured; #388 gate in §3). stdio clients attach to the server, never to the files. | The reason for one server is duplicated resident tiers and cross-process invalidation. Supporting evidence only: with 1 / 8 / 32 reader processes plus 1 writer, the hybrid's writer falls from 512 writes/s alone to 337 / 160 / 47 (cause not isolated). The 165 / 1,108 / 3,280 reads/s used precomputed query vectors, so they are scan rates; real recall is bounded by the 7.3 ms query embed. Group commit: SQLite 2,943 → 5,915 notes/s (batch 1 → 32), LanceDB 133 → 713. LanceDB reader processes crashed after the writer's compaction with `cleanup_older_than=0`. |
 | Scoping | A namespace (u32) on every row, each with a replication policy (`private` / `shared` / `public`). Per-namespace arenas and BM25 indexes. Tokens map to principals; principals map to namespace grants. | One namespace holding 1% of 2M vectors: an exact scan of its own arena takes 0.54 ms with recall 1.0. A global HNSW with a filter takes 1.35 ms with recall 0.85. |
 | Ids | Content-addressed (BLAKE3) chunk and blob ids. Arena slots are local and never leave the peer. | Needed for p2p (#397) and for dedup. It changes no measured cost. |
-| Search pipeline | Default: dense + BM25 → **today's per-model fusion** (linear, vector weight 0.7 for embeddinggemma, from `models.py`; RRF only where a model sets no weight) → top-50, then graph expansion when the query is gated. Late-interaction rerank runs only with cached document vectors. A cross-encoder runs only on request. | Embed 7.3 ms, BM25 3.2 ms, dense ~1-2 ms, RRF 4 µs, PPR 2-22 ms. Cross-encoder over the top-50: 213-308 ms. Late interaction with cached vectors: 1.8-8.6 ms. |
+| Search pipeline | Default: dense + BM25 → **today's per-model fusion** (linear, vector weight 0.7 for embeddinggemma, from `models.py`; RRF only where a model sets no weight) → top-50, then graph expansion when the query is gated, then superseded chunks dropped or labelled. Late-interaction rerank runs only with cached document vectors. A cross-encoder runs only on request. No date index (review decision). | Embed 7.3 ms, BM25 3.2 ms, dense ~1-2 ms, RRF 4 µs, PPR 2-22 ms. Cross-encoder over the top-50: 213-308 ms. Late interaction with cached vectors: 1.8-8.6 ms. **Token-level rerank** (MaxSim on embeddinggemma's own token states, no second model), 268 questions: all-evidence-in-top-10 0.720 → 0.806 (+0.086 ±0.042) at 4-bit, +0.067 ±0.041 pooled to 20%, 575 ±209 fewer tokens to cover all evidence. It costs 84.6 KB per chunk at 4-bit (27.6× the f32 vector, ~8.5 GB per 100k chunks), so it is an optional per-namespace arena, off by default. **Time channel:** only 29 of 127 temporal questions parse by rules; the gain is within noise (+0.024 ±0.034). |
 
 **Per-query budget at 50k notes (~260k chunks), native estimate:**
 - query embedding 7.3 ms;
@@ -315,23 +315,28 @@ Local push only pays at team scale, and only at small eps. At eps 1e-6 it touche
 
 Recursive CTEs give reach, not ranking. They are useful for `graph_query`'s bounded k-hop, not for PPR.
 
+**The graph has two jobs (review decision).** They are judged separately.
+1. **Ranking.** PPR expansion by power iteration on the resident CSR, run only for multi-hop (gated) queries. This section measures its cost only; **its benefit to answers is unmeasured.** Research (2025-26) finds graphs help multi-hop questions and hurt plain fact lookup, and no study covers hand-written note links. **#388 gate (planned, not run):** report with-graph against without-graph on a standard multi-hop benchmark (HotpotQA, 2WikiMultiHopQA or MuSiQue, with hyperlinks as edges) before graph expansion ships in the default path.
+2. **State.** Which fact replaced which (`supersedes`) and edge validity. This is a cheap lookup applied to every query at output time: a superseded chunk is dropped or labelled before results are returned. **Measured** (`tests/eval/results/2026-12-27-design-tests.md`, branch `eval/399-design-tests`): on 70 LongMemEval-M knowledge-update questions a stale fact outranks the current one in 56%. A perfect supersession marker changes retrieval little (current@10 +0.042 ±0.046) and a recency boost does not help (+0.057 ±0.055), so the value is in what the reader is shown, not in ranking. The reader-side effect is not yet measured.
+
+**Scale (review decision):** power iteration is 2 ms at 10k notes and 22 ms at 100k, over the 15 ms budget at 100k. Personal vaults (≤ 10k notes) are the target; team-scale graphs are out of scope for now, so local push is not part of the design.
+
 ### Graph structure for more than PPR (#395)
 
-- **Nodes:** dense `u32` ids, a kind byte (source, chunk, entity, tag), the namespace, and the content id of the source.
-- **Edges:** two CSRs, out and in. Each entry holds `(dst u32, rel u16, weight f32, valid_from, valid_to)`, with the dates as u32 day numbers, about 16 B per directed edge. At 100k notes and 750k edges that is ~24 MB.
+- **Nodes:** dense `u32` ids, device-global (not per namespace), a kind byte (source, chunk, entity, tag), the namespace, and the content id of the source.
+- **Edges:** two CSRs, out and in. Each entry holds `(dst u32, rel u16, weight f32, valid_from, valid_to)`. **Validity is ordered by the event log's hybrid logical clock, not by day numbers** (review decision): an agent can replace a fact several times in an hour. The two validity fields are u64 event-clock values (`valid_to` = max when open), so an entry is 26 B, padded to 32 B. At 100k notes and 750k edges, in both CSRs, that is ~48 MB (an estimate, not measured; it was ~24 MB with u32 days).
+- **Per-namespace edge blocks (review decision):** each namespace owns its own edge block (out and in CSR plus deltas) holding the edges whose source is in that namespace. A traversal takes the caller's readable namespace set as a **required argument**, opens only those blocks, and drops any edge whose destination namespace is not in the set. Edges may cross namespaces (an agent's memory linking to the user's note). Why: traversal cost and memory scale with what the caller can read, a namespace can be dropped or rebuilt alone, and an unreadable namespace's edges are never loaded into the traversal.
+- **Edges from the writer (review decision):** for agent memory the write call takes optional relations (`supersedes`, `relates_to`, `about`), and the writing agent declares them. Alaya does no entity extraction and no LLM call at write time.
 - **Writes:** each write lands in a per-node delta, a small vector of added edges plus a tombstone bitset. A source write touches its own out-delta and its targets' in-deltas, which is O(degree): 1-3 µs in Python.
 - **Merges:** a background merge folds the deltas into new CSR arrays once they exceed ~5% of edges, then swaps them in with an atomic pointer (RCU). Readers never take a lock. A full rebuild takes 272 ms at 100k in Python.
-- **PPR** (power iteration, or push) reads the CSR plus the deltas. Bitemporal gates (`as_of`, `max_chapter`) are edge filters inside the loop, so a time-travel query never reloads the graph.
+- **PPR** (power iteration) reads the CSR plus the deltas. Bitemporal gates (`as_of`, `max_chapter`) are edge filters inside the loop, so a time-travel query never reloads the graph.
 - **Offline analytics** run on the immutable snapshot taken at the last merge:
   - community detection (Leiden or Louvain);
   - PageRank and approximate betweenness;
   - bidirectional BFS and Dijkstra paths;
   - link prediction (common neighbours, Adamic-Adar, PPR).
 
-  Incremental refresh:
-  - recompute only the communities whose members changed;
-  - warm-start PageRank from the last vector;
-  - invalidate the cached link scores of touched nodes.
+  Each run is a full recompute on the snapshot. Leiden runs in-process through the MIT-licensed Rust core of graspologic-native (`network_partitions`); igraph is GPL and stays out. **Cut from the spec until #395 needs them (review decision):** incremental community refresh, warm-started PageRank, cached link-score invalidation, and any GNN sidecar.
 
   The results are stored as derived node and edge attributes in the catalog, tagged with their snapshot generation.
 - Edges arrive from adapters as refs (`source:<id>`, `entity:<label>`, `tag:<label>`), so code import and call edges and chat reply-to edges fit without a schema change.
@@ -413,7 +418,9 @@ ns/<id>/vec.i8            int8 rows (mmap, prefetched at open: part of the worki
 ns/<id>/vec.f32           f32 rows (cold, mmap)
 ns/<id>/bm25/             tantivy index
 ns/<id>/sparse.post       learned-sparse postings, when enabled
-ns/<id>/graph.csr         persisted CSR snapshot (optional; rebuildable from edges)
+ns/<id>/graph.csr         persisted edge block of this namespace: out and in CSR, edges whose source is here
+                          (optional; rebuildable from edges)
+ns/<id>/tok.q4            optional token arena for MaxSim rerank (cold, off by default; not in the default design)
 audit.jsonl               append-only, fsync per entry (or audit events in the log)
 events/<ns>/...           event log of `private` namespaces (never in a vault)
 
@@ -452,8 +459,12 @@ The vault is not re-read on recovery.
 **Read path:**
 1. Resolve the principal to its readable namespaces.
 2. Per namespace, run the binary stage (pool P1, calibrated; sharded above ~500k vectors) → int8 top-100 → f32 top-50, and tantivy BM25 top-50, in parallel.
-3. Merge dense hits across namespaces by raw score (same model, so scores compare), then fuse dense with BM25 by today's per-model fusion (linear 0.7 for embeddinggemma), then PPR when the query is gated.
+3. Merge dense hits across namespaces by raw score (same model, so scores compare), then fuse dense with BM25 by today's per-model fusion (linear 0.7 for embeddinggemma), then PPR when the query is gated. PPR gets the readable namespace set from step 1 and opens only those edge blocks (review decision).
 4. Fetch hit metadata with one indexed catalog query.
+5. **Drop or label superseded chunks** using the `supersedes` edges (review decision). This runs on every query, after ranking.
+6. **Optional token rerank (review decision):** only for a namespace that has a `tok.q4` arena: MaxSim over the top candidates' token states. Off by default; see the Search pipeline row for the numbers.
+
+There is no date index (review decision): only 29 of 127 temporal questions parse by rules and the gain is within noise (+0.024 ±0.034). `source_date` stays a column.
 
 **Maintenance:**
 - Slots are never reused before compaction. A per-namespace dead-slot count (a catalog row) triggers compaction at 25%.
@@ -481,7 +492,7 @@ Markdown is the first source. One adapter per source type turns an item into chu
 | `source_date` | when the content happened | frontmatter date, else mtime | commit date | session date |
 | `version` | change detector | content hash | blob sha | last turn id |
 | `chunks[]` | text, span, `chunk_kind`, content id (BLAKE3) | sections / turn chunks | tree-sitter function or class | one per round |
-| `edges[]` | `(dst_ref, rel, weight, valid_from, valid_to)` | wikilinks, tags, relations, supersedes | imports, calls | reply-to, mentions |
+| `edges[]` | `(dst_ref, rel, weight, valid_from, valid_to)`; validity is event-clock (HLC) values. Agent memory: declared by the writing agent in the write call (`supersedes`, `relates_to`, `about`); no extraction, no LLM at write time (review decision) | wikilinks, tags, relations, supersedes | imports, calls | reply-to, mentions |
 | `meta{}` | typed fields for ranking and filters | type, confidence, ttl, superseded_by | language, symbol | speaker, agent |
 
 The Markdown adapter owns wikilink resolution, including today's zk title links against Obsidian filename links. The graph only sees resolved refs. The per-hit metadata that today costs ~10 ms of YAML parsing per recall (#387) becomes `meta{}` columns, read with the hit.
@@ -490,7 +501,7 @@ The Markdown adapter owns wikilink resolution, including today's zk title links 
 
 - Every row and arena belongs to a `namespace` (u32): a user's vault, a team vault, or an agent's scratch space. Each namespace carries a replication policy: `private`, `shared:<team>` or `public`.
 - A client token maps to a principal, and a principal to `(namespace, read|write)` grants, resolved once per request. A query names its namespaces, and the server rejects any it may not read. There is no "all".
-- **Isolation is physical.** Each namespace has its own vector arena, its own tantivy index and its own graph partition, so a query only touches arenas it may read. A forgotten filter cannot leak rows, and scoped search is exact and faster.
+- **Isolation is physical** for vectors, BM25 and edge blocks. Each namespace has its own vector arena, its own tantivy index and its own edge block, so a query only touches what it may read. A forgotten filter cannot leak rows, and scoped search is exact and faster. **The one checked filter (review decision):** a graph traversal drops any edge whose destination namespace is not in the caller's readable set, because edges may cross namespaces. The set is a required argument of the traversal.
 - Cross-namespace recall (a user plus their team) scans each granted namespace and **merges dense hits by raw score**: one model, so the scores compare, and the merge is exactly the global top-k. RRF across two namespaces (80/20 split, 50k) kept only 0.70 of the true top-50 (`bench_cascade --merge`). BM25 scores depend on each index's statistics, so BM25 merges by RRF or after normalisation.
 - **Local identity is attribution, not isolation** (review decision): all local processes share one Unix user, so the preamble's agent identity labels rows but does not fence them. Isolation exists only over HTTP with distinct tokens. Per-principal fairness (concurrency caps) is a known gap, not built.
 - Events of `private` namespaces, such as agent scratch, never go into a vault; their log lives in the device data dir. Events of vault namespaces go in that vault's `.alaya/events/<device-id>/`.
@@ -542,12 +553,15 @@ None of these changes a measured cost. Hashing a chunk with BLAKE3 is negligible
 3. **Cold-tier I/O.** 50 serial `pread`s add 3.4 ms. Measure parallel reads and `F_RDADVISE` in Rust.
 4. **Late-interaction cache size.** 17-46 KB per chunk in f16 means 4.5-12 GB at 262k chunks. Options: token pooling, int8 or binary residuals, or caching only a hot subset.
 5. **Learned-sparse postings.** tantivy with custom term weights, or a small postings arena of our own. #391 decides whether it ships at all.
-6. **PPR at team scale.** Power iteration at 100k notes is 22 ms. Is local push at eps 1e-6 (overlap 0.96) acceptable there, or should power iteration be restricted to the seeds' k-hop subgraph?
+6. **Graph scale (review decision).** Power iteration is 2 ms at 10k notes and 22 ms at 100k, over the 15 ms budget at 100k. Personal vaults (≤ 10k notes) are the target; team-scale graphs are out of scope for now. Revisit (local push at eps 1e-6 with overlap 0.96, or power iteration on the seeds' k-hop subgraph) only if team scale becomes a goal.
 7. **Reader-process slowdown.** Isolate why reader processes slowed the hybrid writer (512 → 337 writes/s with one reader). The #388 gate in §3 (writer with 8 and 32 reader threads ≥ 80% of the writer alone) covers the in-process case.
 8. **Event-log and arena fsync cost on macOS** (`F_FULLFSYNC` on the event-log append and the arenas) once per batch. The crash test used `kill -9`, which never exercises fsync, and the benchmarks ran the catalog at `synchronous=NORMAL` with no log fsync, so the write numbers above do not include it. Re-measure in the port, including segment rotation size.
 9. **Event-log compaction and tombstones** for p2p deletion (#397): what "forget" means for events already replicated.
 10. **BM25 parity.** Today's BM25 is LanceDB's native FTS. The prototype's tantivy used the `en_stem` tokenizer. The port must pick a tokenizer and analyzer that reproduce today's BM25 ranking, or show in the conformance run that the change does not cost `evidence_hit_all`.
 11. Windows: mmap and fsync semantics were not tested.
+12. **Graph benefit, not measured (review decision).** The #388 gate: with-graph against without-graph on HotpotQA, 2WikiMultiHopQA or MuSiQue (hyperlinks as edges). Planned, not run. Until then graph expansion is not in the default path.
+13. **Reader-side effect of supersession (review decision).** Retrieval barely moves (current@10 +0.042 ±0.046); whether dropping or labelling the stale chunk raises answer accuracy is not measured.
+14. **Cheaper token rerank (review decision).** 84.6 KB per chunk at 4-bit is too much for the default. Try 4-bit plus pooling plus fewer dims, a hot subset only, or re-encoding the top candidates at query time. Native CPU cost of MaxSim is also unmeasured.
 
 ## Reproduce
 
