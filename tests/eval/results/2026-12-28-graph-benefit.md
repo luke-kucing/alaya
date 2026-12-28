@@ -64,8 +64,8 @@ Lookup is any@k: is at least one returned.
 - The gated arm's mean cost is the fire rate x the per-run cost.
 
 **What this was not able to check.**
-- Expansion over a corpus where every link resolves (a full-Wikipedia dilution run), so the closed-corpus upper
-  bound is stated, not measured.
+- Expansion over a corpus where every link resolves (a full-Wikipedia run). A 4.7x pooled dilution check is in
+  the follow-up below.
 - Hyperlinks for MuSiQue, PopQA and NQ, which ship none.
 - Answer accuracy (no LLM).
 - A gate tuned for this. The finding is only that `_ASKS_VIA` is not one.
@@ -332,6 +332,8 @@ Retrieval only, no LLM calls.
   - Picks are shown as "t picked A/B" (the two folds).
 - **Edges.** `[mention]` is mention edges everywhere. `[best]` is hyperlinks on HotpotQA and 2Wiki, `mention-one`
   on MuSiQue and NQ, and `mention` on PopQA.
+- **1-hop ties.** `expand_with_graph` cuts tied candidates in set order, which depends on the hash seed. The same
+  1-hop arm can therefore differ by a question or two between sections (MuSiQue 0.423 vs 0.422, NQ 0.754 vs 0.755).
 - **Tokens and timing.** Tokens count each returned passage's full text, including PopQA's long ones. PPR's own
   excerpt is capped at 1,600 chars, so PPR-always tokens here run higher than in the first tables. Added ms is
   the expansion call (Python); the fill itself is negligible.
@@ -343,18 +345,25 @@ Retrieval only, no LLM calls.
 
 Each dataset's own metric (paired 95% vs hybrid):
 
-| dataset | metric | hybrid | PPR always | PPR r=3 t=1.5 | 1-hop always | 1-hop r=3 t=0.75/1 |
-|---|---|---|---|---|---|---|
-| HotpotQA | all@10 | 0.879 | +0.087 ±0.020 | +0.088 ±0.019 | +0.095 ±0.019 | +0.097 ±0.019 |
-| 2Wiki | all@10 | 0.485 | +0.428 ±0.031 | +0.399 ±0.031 | +0.437 ±0.031 | +0.438 ±0.031 |
-| MuSiQue | all@10 | 0.350 | +0.028 ±0.026 | +0.054 ±0.021 | +0.072 ±0.020 | +0.065 ±0.021 |
-| PopQA | subject@10 | 0.999 | -0.001 ±0.002 | +0.000 ±0.000 | +0.000 ±0.000 | +0.000 ±0.000 |
-| NQ | any@10 | 0.983 | -0.007 ±0.006 | -0.002 ±0.003 | -0.002 ±0.003 | -0.003 ±0.003 |
+| dataset | metric | hybrid | PPR always | PPR r=3 t=1.5 | 1-hop always | 1-hop r=3 t=0.75/1 | tokens: hybrid / PPR always / PPR r=3 t=1.5 | PPR ms p50 |
+|---|---|---|---|---|---|---|---|---|
+| HotpotQA | all@10 | 0.879 | +0.087 ±0.020 | +0.088 ±0.019 | +0.095 ±0.019 | +0.097 ±0.019 | 1,242 / 1,238 / 1,238 | 0.39 |
+| 2Wiki | all@10 | 0.485 | +0.428 ±0.031 | +0.399 ±0.031 | +0.437 ±0.031 | +0.438 ±0.031 | 1,322 / 1,373 / 1,351 | 0.21 |
+| MuSiQue | all@10 | 0.350 | +0.028 ±0.026 | +0.054 ±0.021 | +0.072 ±0.020 | +0.065 ±0.021 | 1,264 / 1,479 / 1,357 | 1.01 |
+| PopQA | subject@10 | 0.999 | -0.001 ±0.002 | +0.000 ±0.000 | +0.000 ±0.000 | +0.000 ±0.000 | 1,341 / 2,562 / 2,116 | 0.71 |
+| NQ | any@10 | 0.983 | -0.007 ±0.006 | -0.002 ±0.003 | -0.002 ±0.003 | -0.003 ±0.003 | 1,399 / 1,390 / 1,396 | 1.07 |
+
+- **How it was chosen.** t is cross-fitted. PPR, r = 3 and `[best]` were chosen after seeing all questions, out of
+  12 (method, r, edges) settings, so treat the pick as mildly optimistic. The thresholded r = 2 and r = 5 rows
+  are within noise of it, so the conclusion does not hang on the pick.
+- **Tokens.** These count full passage text; production caps an added note's excerpt at 1,600 chars. The chosen
+  setting costs +58% on PopQA, whose added passages are long, and +7% on MuSiQue. It is flat elsewhere.
 
 - **Multi-hop gain kept.** It keeps all of always-on PPR's HotpotQA gain, 93% of 2Wiki's, and doubles MuSiQue's
   (+0.054 against +0.028).
-- **No significant single-hop loss.** NQ any@10 is -0.002 ±0.003 and PopQA subject@10 is +0.000; R@5 is unchanged by
-  construction.
+- **No significant single-hop loss.** NQ any@10 is -0.002 ±0.003, a net 2 of 1,000 questions, and PopQA
+  subject@10 is +0.000. Only the top 7 is kept by construction (so R@5 cannot move), so these any@10 results are
+  measured, not guaranteed.
 - **What NQ still loses.** NQ all@10 is still -0.072 ±0.018, against -0.172 always-on. These are redundant
   answer-bearing copies pushed out of slots 8-10, not lookups that fail.
 - **Pure reserve slots hurt as r grows.** At r = 5 (no threshold) NQ any@10 drops -0.047 ±0.015. The score
@@ -367,21 +376,29 @@ Each dataset's own metric (paired 95% vs hybrid):
 - **The gain is an edge gain.** With `[mention]` edges the same PPR setting gives HotpotQA +0.057, 2Wiki +0.363 and
   MuSiQue +0.050, with NQ any@10 -0.002 ±0.003.
 
-**Closed-corpus artefact: about a fifth of the gain at 4.7x the corpus, probably more in a real vault.**
-- *Setup.* Pooling all five corpora (45,895 passages, cached vectors) and rebuilding the edges over the pool gives
-  each question about 36k extra distractors. Hyperlinks resolving inside the pool rise from 7,226 to 19,639, and
-  `mention-one` reaches mean degree 4.1 with hubs up to 4,169.
-- *Gains under dilution* (PPR r=3 t=1.5, t fixed from the undiluted pick):
-  - HotpotQA +0.088 -> +0.065 ±0.022;
-  - 2Wiki +0.399 -> +0.334 ±0.032;
-  - MuSiQue +0.054 -> +0.042 ±0.020;
-  - NQ any@10 -0.003 ±0.003, PopQA +0.000.
-- So 15-25% of the gain goes when the pool grows 4.7x. Even pooled, only 18% of the hyperlinks leaving HotpotQA
-  and 2Wiki passages resolve. In a vault where every link resolves, each gold note has 7-8 neighbours, so expect a
-  further shrink.
-- *My estimate.* Roughly a third to a half of the measured multi-hop gain is closed-corpus artefact, and a solid
-  positive effect remains. Measuring it properly needs the full 5.2M-article abstracts dump as the corpus, which
-  was not run.
+**Closed-corpus artefact: 13-20% of the chosen setting's gain goes at 4.7x the corpus. Only 2Wiki's shrink is
+significant.**
+- *Setup.*
+  - All five corpora are pooled (45,895 passages, cached vectors), and each question searches the pool, about 36k
+    extra distractors.
+  - Edges are rebuilt over the pool, with a title resolving to its own corpus first. Every undiluted `[best]` edge
+    survives, and the gold-pair-linked counts are unchanged (812, 690, 252, 308, 339).
+  - Hyperlinks resolving in the pool rise from 7,226 to 19,639 (still only 18% of those leaving HotpotQA and 2Wiki
+    passages). `mention-one` reaches mean degree 4.1, with hubs up to 2,311.
+  - An exact copy of a gold passage counts as that passage: 12 questions have a copy in another corpus.
+  - t stays fixed at the undiluted pick.
+- *Gain change, paired per question (pooled gain - undiluted gain), PPR r=3 t=1.5:*
+  - HotpotQA +0.088 -> +0.070 (-0.018 ±0.018);
+  - 2Wiki +0.399 -> +0.344 (-0.055 ±0.021);
+  - MuSiQue +0.054 -> +0.047 (-0.007 ±0.018);
+  - NQ any@10 -0.003 ±0.003 pooled, PopQA +0.000.
+- *Other arms.* Always-on PPR loses -0.014 ±0.019, -0.038 ±0.018 and -0.027 ±0.021 (MuSiQue's gain falls to +0.001),
+  and its PopQA subject@10 cost grows to -0.008 ±0.006. 1-hop does not shrink measurably (+0.013 ±0.017, -0.003
+  ±0.016, -0.011 ±0.015).
+- *Extrapolation, not measured.* The pool is still closed: 82% of hyperlinks still dangle. In a vault where every
+  link resolves, each gold note has 7-8 neighbours instead of about one. My guess is that a third to a half of the
+  measured multi-hop gain would go there, leaving a clear positive effect. Measuring it needs the full 5.2M-article
+  abstracts dump as the corpus, which was not run.
 
 **Not checked.** Answer accuracy (no LLM). A full-Wikipedia corpus. Production `memory_recall` changes: the fill
 is harness code wrapped around production's expansion output.
@@ -572,15 +589,35 @@ is harness code wrapped around production's expansion output.
 
 | edges | directed edges | isolated % | mean deg | p50 | p90 | p99 | max |
 |---|---|---|---|---|---|---|---|
-| hyperlink | 19639 | 71.1 | 0.827 | 0 | 2 | 8 | 618 |
-| mention-one | 94641 | 17.8 | 4.08 | 2 | 6 | 30 | 4169 |
+| hyperlink | 19639 | 71.3 | 0.825 | 0 | 2 | 8 | 618 |
+| mention-one | 94641 | 17.7 | 4.08 | 2 | 6 | 34 | 2311 |
 
 ### Dilution: each dataset's own metric, paired delta vs pooled hybrid ([best] edges, t from the undiluted fold-A pick)
 
 | dataset | metric | edges | hybrid | PPR always | PPR reserve r=2 | PPR r=2 t=1.5 | PPR reserve r=3 | PPR r=3 t=1.5 | PPR reserve r=5 | PPR r=5 t=1.5 | PPR ms p50 | 1-hop always | 1-hop reserve r=2 | 1-hop r=2 t=0.75 | 1-hop reserve r=3 | 1-hop r=3 t=0.75 | 1-hop reserve r=5 | 1-hop r=5 t=1 | 1-hop ms p50 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| hotpotqa | all@10 | hyperlink | 0.825 | +0.057 ±0.026 | +0.054 ±0.021 | +0.057 ±0.020 | +0.057 ±0.024 | +0.065 ±0.022 | +0.009 ±0.030 | +0.049 ±0.025 | 1.8 | +0.100 ±0.023 | +0.090 ±0.024 | +0.098 ±0.023 | +0.080 ±0.026 | +0.100 ±0.024 | +0.031 ±0.031 | +0.100 ±0.023 | 54.3 |
-| 2wikimultihopqa | all@10 | hyperlink | 0.462 | +0.379 ±0.034 | +0.289 ±0.030 | +0.290 ±0.029 | +0.336 ±0.032 | +0.334 ±0.032 | +0.362 ±0.035 | +0.365 ±0.033 | 1.8 | +0.415 ±0.032 | +0.355 ±0.032 | +0.359 ±0.031 | +0.394 ±0.034 | +0.407 ±0.032 | +0.395 ±0.036 | +0.415 ±0.032 | 55.8 |
-| musique | all@10 | mention-one | 0.285 | -0.008 ±0.026 | +0.024 ±0.019 | +0.031 ±0.018 | +0.026 ±0.022 | +0.042 ±0.020 | -0.001 ±0.026 | +0.043 ±0.021 | 7.5 | +0.055 ±0.020 | +0.042 ±0.021 | +0.042 ±0.020 | +0.035 ±0.023 | +0.042 ±0.022 | +0.007 ±0.026 | +0.055 ±0.020 | 78.8 |
-| popqa | subject@10 | mention-one | 0.999 | -0.008 ±0.006 | +0.000 ±0.000 | +0.000 ±0.000 | -0.002 ±0.003 | +0.000 ±0.000 | -0.013 ±0.007 | +0.000 ±0.000 | 7.4 | +0.000 ±0.000 | +0.000 ±0.000 | +0.000 ±0.000 | -0.002 ±0.003 | -0.001 ±0.002 | -0.014 ±0.007 | +0.000 ±0.000 | 80.6 |
-| nq_rear | any@10 | mention-one | 0.979 | -0.010 ±0.007 | -0.009 ±0.006 | -0.002 ±0.003 | -0.016 ±0.008 | -0.003 ±0.003 | -0.052 ±0.014 | -0.003 ±0.003 | 7.5 | -0.002 ±0.003 | -0.009 ±0.006 | -0.005 ±0.004 | -0.017 ±0.008 | -0.008 ±0.006 | -0.052 ±0.014 | -0.002 ±0.003 | 81.1 |
+| hotpotqa | all@10 | hyperlink | 0.825 | +0.073 ±0.026 | +0.059 ±0.021 | +0.060 ±0.020 | +0.063 ±0.024 | +0.070 ±0.022 | +0.016 ±0.030 | +0.057 ±0.025 | 1.8 | +0.108 ±0.024 | +0.099 ±0.024 | +0.107 ±0.023 | +0.091 ±0.027 | +0.112 ±0.024 | +0.045 ±0.031 | +0.108 ±0.024 | 58.1 |
+| 2wikimultihopqa | all@10 | hyperlink | 0.462 | +0.390 ±0.034 | +0.298 ±0.030 | +0.298 ±0.030 | +0.347 ±0.032 | +0.344 ±0.032 | +0.373 ±0.035 | +0.376 ±0.033 | 1.8 | +0.434 ±0.032 | +0.352 ±0.032 | +0.357 ±0.031 | +0.399 ±0.034 | +0.413 ±0.032 | +0.411 ±0.036 | +0.434 ±0.032 | 59.7 |
+| musique | all@10 | mention-one | 0.285 | +0.001 ±0.026 | +0.028 ±0.020 | +0.035 ±0.018 | +0.031 ±0.022 | +0.047 ±0.020 | +0.004 ±0.026 | +0.049 ±0.022 | 7.6 | +0.061 ±0.021 | +0.052 ±0.022 | +0.051 ±0.021 | +0.040 ±0.023 | +0.047 ±0.022 | +0.014 ±0.027 | +0.061 ±0.021 | 85.4 |
+| popqa | subject@10 | mention-one | 0.999 | -0.008 ±0.006 | +0.000 ±0.000 | +0.000 ±0.000 | -0.002 ±0.003 | +0.000 ±0.000 | -0.013 ±0.007 | +0.000 ±0.000 | 7.5 | +0.000 ±0.000 | +0.000 ±0.000 | +0.000 ±0.000 | -0.002 ±0.003 | -0.001 ±0.002 | -0.014 ±0.007 | +0.000 ±0.000 | 90.2 |
+| nq_rear | any@10 | mention-one | 0.979 | -0.011 ±0.007 | -0.009 ±0.006 | -0.002 ±0.003 | -0.016 ±0.008 | -0.003 ±0.003 | -0.053 ±0.014 | -0.003 ±0.003 | 7.5 | -0.002 ±0.003 | -0.009 ±0.006 | -0.005 ±0.004 | -0.017 ±0.008 | -0.008 ±0.006 | -0.052 ±0.014 | -0.002 ±0.003 | 91.7 |
+
+### Dilution: undiluted links kept in the pool (titles resolve to their own corpus first)
+
+| dataset | undiluted [best] edges | surviving in the pool | gold pair linked, undiluted | gold pair linked, pooled |
+|---|---|---|---|---|
+| hotpotqa | hyperlink 5,026 | 5026 | 812 | 812 |
+| 2wikimultihopqa | hyperlink 2,200 | 2200 | 690 | 690 |
+| musique | mention-one 11,875 | 11875 | 252 | 252 |
+| popqa | mention 8,148 | 8148 | 308 | 308 |
+| nq_rear | mention-one 14,862 | 14862 | 339 | 339 |
+
+### Dilution: gain shrink, paired per question (pooled gain - undiluted gain)
+
+| dataset | metric | hybrid undiluted | hybrid pooled | PPR always (best): gain undiluted | PPR always (best): gain pooled | PPR always (best): pooled - undiluted | PPR r=3 t=1.5 (best): gain undiluted | PPR r=3 t=1.5 (best): gain pooled | PPR r=3 t=1.5 (best): pooled - undiluted | 1-hop always (best): gain undiluted | 1-hop always (best): gain pooled | 1-hop always (best): pooled - undiluted |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| hotpotqa | all@10 | 0.879 | 0.825 | +0.087 | +0.073 | -0.014 ±0.019 | +0.088 | +0.070 | -0.018 ±0.018 | +0.095 | +0.108 | +0.013 ±0.017 |
+| 2wikimultihopqa | all@10 | 0.485 | 0.462 | +0.428 | +0.390 | -0.038 ±0.018 | +0.399 | +0.344 | -0.055 ±0.021 | +0.437 | +0.434 | -0.003 ±0.016 |
+| musique | all@10 | 0.35 | 0.285 | +0.028 | +0.001 | -0.027 ±0.021 | +0.054 | +0.047 | -0.007 ±0.018 | +0.072 | +0.061 | -0.011 ±0.015 |
+| popqa | subject@10 | 0.999 | 0.999 | -0.001 | -0.008 | -0.007 ±0.005 | +0.000 | +0.000 | +0.000 ±0.000 | +0.000 | +0.000 | +0.000 ±0.000 |
+| nq_rear | any@10 | 0.983 | 0.979 | -0.007 | -0.011 | -0.004 ±0.006 | -0.002 | -0.003 | -0.001 ±0.003 | -0.002 | -0.002 | +0.000 ±0.003 |

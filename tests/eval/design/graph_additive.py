@@ -82,17 +82,19 @@ def evaluate(ds, titles, texts, cv, qv, qrows, edges: dict[str, list], enc) -> t
     res: dict[str, dict[str, list]] = {}
     ms: dict[str, list[float]] = {}
 
-    def record(arm: str, ids: list[int], gold: set[int], subj: set[int]) -> None:
+    def record(arm: str, ids: list[int], gold: list[set[int]], subj: set[int]) -> None:
+        """``gold``: one set per gold passage, holding its exact copies (any copy counts)."""
         r = res.setdefault(arm, {m: [] for m in METRICS})
-        top = set(ids[:10])
-        r["all@10"].append(float(gold <= top))
-        r["any@10"].append(float(bool(gold & top)))
-        r["r@5"].append(len(gold & set(ids[:5])) / len(gold))
+        top, top5 = set(ids[:10]), set(ids[:5])
+        r["all@10"].append(float(all(g & top for g in gold)))
+        r["any@10"].append(float(any(g & top for g in gold)))
+        r["r@5"].append(sum(bool(g & top5) for g in gold) / len(gold))
         r["subject@10"].append(float(bool(subj & top)))
         r["tokens"].append(sum(ntok[j] for j in ids[:10]))
 
     for i, qr in enumerate(qrows):
-        gold, subj = set(qr["gold"]), set(qr.get("subject") or ())
+        gold = [set(g) for g in qr["groups"]] if "groups" in qr else [{g} for g in qr["gold"]]
+        subj = set(qr.get("subject") or ())
         ids, s = hybrid(dense_all[i], bm_all[i])
         record("hybrid", ids, gold, subj)
         pool = [{"path": f"p/{j}.md", "title": titles[j], "directory": "p", "score": s[j], "text": texts[j]}
@@ -225,26 +227,33 @@ def pooled() -> tuple[dict, np.ndarray, dict[str, np.ndarray], dict[str, list]]:
         same.setdefault(t, []).append(i)
     for qs in qsets.values():  # an exact copy of a gold passage from another corpus is as good as the gold one
         for q in qs:
-            q["gold"] = sorted({j for g in q["gold"] for j in same[texts[g]]})
+            q["groups"] = [same[texts[g]] for g in q["gold"]]
             q["subject"] = sorted({j for g in q["subject"] for j in same[texts[g]]})
     bodies = [t.split("\n", 1)[1] if "\n" in t else "" for t in texts]
     mention, _ = mention_edges(titles, bodies)
-    last: dict[str, int] = {}
+    # a title resolves to the source's own corpus first (as it did undiluted), else to the last passage in the pool
+    last: dict = {}
     for i, t in enumerate(titles):
-        last[t] = i
-    one = sorted({(a, last[titles[b]]) for a, b in mention})
-    by_key: dict[str, int] = {}
+        last[t] = last[(src[i], t)] = i
+    one = sorted({(a, last.get((src[a], titles[b]), last[titles[b]])) for a, b in mention})
+    by_key: dict = {}
     for i, t in enumerate(titles):
-        by_key[wiki_key(t)] = i
+        by_key[wiki_key(t)] = by_key[(src[i], wiki_key(t))] = i
     hyper = set()
     for ds in ("hotpotqa", "2wikimultihopqa"):
         links = json.loads((OUT / f"{ds}_links.json").read_text())
         for a in (i for i, s in enumerate(src) if s == ds):
             for x in links.get(wiki_key(titles[a]), []):
-                if (b := by_key.get(wiki_key(x.split("#")[0]))) is not None and wiki_key(titles[b]) != wiki_key(titles[a]):
+                key = wiki_key(x.split("#")[0])
+                if (b := by_key.get((ds, key), by_key.get(key))) is not None and wiki_key(titles[b]) != wiki_key(titles[a]):
                     hyper.add((a, b))
     edges = {"hyperlink": sorted(hyper), "mention-one": one}
     return {"titles": titles, "texts": texts, "questions": qsets}, np.concatenate(vecs), qvs, edges
+
+
+def _linked(golds: list[list[int]], edges: set) -> int:
+    und = {(min(a, b), max(a, b)) for a, b in edges}
+    return sum(any((min(x, y), max(x, y)) in und for x in g for y in g if x < y) for g in golds)
 
 
 def dilute(args) -> int:
@@ -259,11 +268,30 @@ def dilute(args) -> int:
     out = [f"\n### Dilution: the five corpora pooled ({n:,} passages), edges rebuilt over the pool\n\n"
            + table([{"edges": e, **degree_row(n, lst)} for e, lst in edges.items()])]
     print(out[-1], flush=True)
-    summary = []
+    summary, kept, shrink = [], [], []
+    off = 0
     for ds in DATASETS:
         e = BEST[ds] if BEST[ds] in edges else "mention-one"
+        base, bcv, bqv = load(ds)
+        ue = edge_name(ds, "best", set(base["edges"]))
+        und = {(a + off, b + off) for a, b in base["edges"][ue]}
+        pe = set(map(tuple, edges[e]))
+        golds = [[g + off for g in q["gold"]] for q in base["questions"]]
+        kept.append({"dataset": ds, "undiluted [best] edges": f"{ue} {len(und):,}", "surviving in the pool": len(und & pe),
+                     "gold pair linked, undiluted": _linked(golds, und), "gold pair linked, pooled": _linked(golds, pe)})
+        off += len(base["titles"])
+        ures, _ = evaluate(ds, base["titles"], base["texts"], bcv, bqv, base["questions"], {"best": base["edges"][ue]}, enc)
         res, ms = evaluate(ds, data["titles"], data["texts"], cv, qvs[ds], data["questions"][ds], {"best": edges[e]}, enc)
         hy, k = res["hybrid"], KEY[ds]
+        t3 = picks["PPR r=3 (best)"][0]
+        srow = {"dataset": ds, "metric": k, "hybrid undiluted": float(ures["hybrid"][k].mean()),
+                "hybrid pooled": float(hy[k].mean())}
+        for a in ("PPR always (best)", f"PPR r=3 t={t3} (best)", "1-hop always (best)"):
+            ug, dg = ures[a][k] - ures["hybrid"][k], res[a][k] - hy[k]
+            srow[f"{a}: gain undiluted"] = f"{ug.mean():+.3f}"
+            srow[f"{a}: gain pooled"] = f"{dg.mean():+.3f}"
+            srow[f"{a}: pooled - undiluted"] = ci(dg, ug)
+        shrink.append(srow)
         row = {"dataset": ds, "metric": k, "edges": e, "hybrid": float(hy[k].mean())}
         for method in ("PPR", "1-hop"):
             row[f"{method} always"] = ci(res[f"{method} always (best)"][k], hy[k])
@@ -275,7 +303,10 @@ def dilute(args) -> int:
         summary.append(row)
     out.append(f"\n### Dilution: each dataset's own metric, paired delta vs pooled hybrid ([best] edges, t from the "
                f"undiluted fold-A pick)\n\n{table(summary)}")
-    print(out[-1], flush=True)
+    out.append(f"\n### Dilution: undiluted links kept in the pool (titles resolve to their own corpus first)\n\n"
+               f"{table(kept)}")
+    out.append(f"\n### Dilution: gain shrink, paired per question (pooled gain - undiluted gain)\n\n{table(shrink)}")
+    print("\n".join(out[-3:]), flush=True)
     (DER / "dilute.md").write_text("\n".join(out) + "\n")
     return 0
 
