@@ -41,6 +41,7 @@ class TestVaultEventHandler:
         event = MagicMock()
         event.is_directory = False
         event.src_path = str(vault / "projects/second-brain.md")
+        (vault / "projects/second-brain.md").unlink()
 
         with patch("alaya.watcher.emit") as mock_emit:
             handler.on_deleted(event)
@@ -48,6 +49,18 @@ class TestVaultEventHandler:
             ev = mock_emit.call_args.args[0]
             assert ev.event_type == EventType.DELETED
             assert ev.path == "projects/second-brain.md"
+
+    def test_deleted_event_for_a_file_that_still_exists_is_not_a_delete(self, vault: Path) -> None:
+        # macOS FSEvents: an atomic save (tmp -> note.md) reports the replaced note as deleted (#412)
+        handler = self._make_handler(vault)
+        event = MagicMock()
+        event.is_directory = False
+        event.src_path = str(vault / "projects/second-brain.md")
+
+        with patch("alaya.watcher.emit") as mock_emit, patch.object(handler, "_debounced_upsert") as upsert:
+            handler.on_deleted(event)
+            mock_emit.assert_not_called()
+            upsert.assert_called_once_with(event.src_path)
 
     def test_md_file_moved_emits_moved_event(self, vault: Path) -> None:
         handler = self._make_handler(vault)
