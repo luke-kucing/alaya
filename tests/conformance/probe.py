@@ -17,7 +17,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from tests.conformance.conftest import SERVER_CMD, Server, confirmed
+from tests.conformance.conftest import SERVER_CMD, Server, confirmed, is_error
 from tests.eval.ops.run import N_QUERIES, percentile
 from tests.eval.vault.generate import generate
 
@@ -32,9 +32,11 @@ def probe(n: int, seed: int) -> dict:
         queries = [q["query"] for q in generate(vault, n, seed, "obsidian")][:N_QUERIES]
         indexer = Server(vault).start()
         t = time.perf_counter()
-        confirmed(indexer, "reindex_vault")
+        out = confirmed(indexer, "reindex_vault")
         index_s = time.perf_counter() - t
         indexer.close()
+        if is_error(out) or "failed" in out.lower():
+            raise RuntimeError(f"reindex failed: {out[:300]}")
 
         server = Server(vault, transport="http")
         t0 = time.perf_counter()

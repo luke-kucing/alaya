@@ -50,8 +50,9 @@ def create(srv, title: str, body: str) -> str:
     return re.search(r"conf/search/[\w.-]+\.md", out).group(0)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="module", autouse=True)
 def indexed(srv):
+    """Index the vault first: without an index the Python server answers recall differently."""
     assert not is_error(out := confirmed(srv, "reindex_vault")), out
     return srv
 
@@ -69,9 +70,10 @@ def test_unique_marker_is_found_by_search_and_recall(srv):
     assert eventually(lambda: rel in recall(srv, "zqkeywordmarker"))
 
 
-@pytest.mark.xfail(strict=False, reason="Python bug: after append_to_note the note drops out of the index "
-                   "until the next reindex (seen on macOS)")
-def test_appended_marker_becomes_searchable(srv):
+def test_appended_marker_becomes_searchable(srv, request):
+    if srv.kind == "obsidian":
+        request.applymarker(pytest.mark.xfail(strict=False, reason="Python bug: on the Obsidian backend the note "
+                                              "drops out of the index after append_to_note, until the next reindex"))
     rel = create(srv, f"append target {srv.kind}", "Original text only.")
     assert not is_error(srv.call("append_to_note", path=rel, text="Now it mentions zqappendmarker too."))
     assert eventually(lambda: rel in search(srv, "zqappendmarker"))

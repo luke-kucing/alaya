@@ -14,7 +14,7 @@ import statistics
 import tempfile
 from pathlib import Path
 
-from tests.conformance.conftest import SERVER_CMD, Server, confirmed
+from tests.conformance.conftest import SERVER_CMD, Server, confirmed, is_error
 from tests.eval.longmemeval.run import DATA, _answer_turns, evidence_hit, evidence_hit_all, note_name, sample, \
     session_note
 
@@ -30,7 +30,9 @@ def run_question(entry: dict, budgets: list[int]) -> list[dict]:
             (vault / "sessions" / f"{note_name(sid)}.md").write_text(session_note(sid, when, session))
         server = Server(vault).start()
         try:
-            confirmed(server, "reindex_vault")
+            out = confirmed(server, "reindex_vault")
+            if is_error(out) or "failed" in out.lower():
+                raise RuntimeError(f"reindex failed: {out[:300]}")
             rows = []
             for b in budgets:
                 out = server.call("memory_recall", query=entry["question"], budget_tokens=b)

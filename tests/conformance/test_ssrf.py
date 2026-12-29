@@ -53,6 +53,14 @@ def test_batch_ingest_refuses_non_global_urls(srv):
     assert is_error(out) or ("100.64.0.1" in out and "169.254.169.254" in out), out  # both reported failed
 
 
+@pytest.mark.parametrize("url", ["http://100.64.0.1/group/project/-/issues/1",
+                                 "http://169.254.169.254/github.com/o/r/issues/1"])
+def test_pull_external_refuses_non_global_url(srv, url):
+    before = _notes(srv)
+    assert is_error(srv.call("pull_external", source=url))
+    assert _notes(srv) == before
+
+
 class _Counter(http.server.BaseHTTPRequestHandler):
     hits = 0
 
