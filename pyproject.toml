@@ -66,6 +66,8 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 markers = [
     "integration: marks tests as integration tests (require real zk binary and vault)",
+    "parity: conformance test the Python server and the port must both pass (tests/conformance)",
+    "port_only: conformance test for behaviour only the port has; skipped on the Python server",
 ]
 
 [project.urls]
