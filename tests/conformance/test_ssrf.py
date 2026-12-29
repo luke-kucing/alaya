@@ -39,7 +39,7 @@ def test_ingest_never_fetches_other_schemes(srv, url):
     assert _notes(srv) == before and "root:" not in out
 
 
-@pytest.mark.xfail(strict=False, reason="Python bug: ingest answers a non-http(s) URL with a success-shaped "
+@pytest.mark.xfail(strict=False, reason="Python bug (#414): ingest answers a non-http(s) URL with a success-shaped "
                                         "'Unsupported file type' result, not an ERROR")
 @pytest.mark.parametrize("url", OTHER_SCHEMES[:2])
 def test_ingest_reports_other_schemes_as_errors(srv, url):
