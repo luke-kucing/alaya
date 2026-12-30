@@ -193,6 +193,10 @@ class VaultEventHandler(FileSystemEventHandler):
         if self._is_ignored(src):
             return
         if Path(src).suffix.lower() == ".md":
+            if Path(src).exists():
+                # macOS FSEvents reports the file an atomic save replaced as deleted (#412)
+                self._debounced_upsert(src)
+                return
             rel = self._relative(src)
             if self._cache:
                 self._cache.remove(rel)
