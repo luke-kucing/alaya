@@ -70,10 +70,7 @@ def test_unique_marker_is_found_by_search_and_recall(srv):
     assert eventually(lambda: rel in recall(srv, "zqkeywordmarker"))
 
 
-def test_appended_marker_becomes_searchable(srv, request):
-    if srv.kind == "obsidian":
-        request.applymarker(pytest.mark.xfail(strict=False, reason="Python bug (#412, macOS watcher): the note "
-                                              "drops out of the index after append_to_note, until the next reindex"))
+def test_appended_marker_becomes_searchable(srv):
     rel = create(srv, f"append target {srv.kind}", "Original text only.")
     assert not is_error(srv.call("append_to_note", path=rel, text="Now it mentions zqappendmarker too."))
     assert eventually(lambda: rel in search(srv, "zqappendmarker"))
@@ -89,8 +86,7 @@ def test_no_hit_from_a_deleted_note(srv):
 
 @pytest.mark.parametrize("directory", [
     "conf",
-    pytest.param("conf/search", marks=pytest.mark.xfail(
-        strict=False, reason="Python bug (#413): search_notes directory= matches only top-level folders")),
+    "conf/search",
 ])
 def test_directory_filter_scopes_results(srv, directory):
     rel = create(srv, f"scoped note {directory} {srv.kind}", "zqscopedmarker inside conf/search.")
