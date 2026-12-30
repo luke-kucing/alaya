@@ -6,6 +6,7 @@ import ipaddress
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+import re
 from urllib.parse import urlparse
 
 from fastmcp import FastMCP
@@ -317,6 +318,8 @@ def ingest(
 
     # --- file path ---
     else:
+        if re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*://", source):
+            raise ValueError(f"Unsupported URL scheme: only http/https are allowed ({source.split('://')[0]}://)")
         path = Path(source)
         if not path.is_absolute():
             # nosemgrep: semgrep.alaya-path-traversal — checked by the relative_to(vault) guard just below
@@ -327,12 +330,7 @@ def ingest(
         try:
             path.resolve().relative_to(vault.resolve())
         except ValueError:
-            return IngestResult(
-                title=source.split("/")[-1],
-                source=source,
-                raw_text=f"Path escapes vault root: {source}",
-                chunks_indexed=0,
-            )
+            raise ValueError(f"Path escapes vault root: {source}")
 
         suffix = path.suffix.lower()
         resolved_title = title or path.stem
@@ -341,32 +339,17 @@ def ingest(
             raw_text = _extract_pdf(str(path))
             extracted_chars = len(raw_text.strip())
             if extracted_chars < _SCANNED_PDF_MIN_CHARS:
-                return IngestResult(
-                    title=resolved_title,
-                    source=source,
-                    raw_text=(
-                        f"This PDF appears to be scanned ({extracted_chars} chars extracted). "
-                        "OCR is not supported — consider copy-pasting the text manually."
-                    ),
-                    chunks_indexed=0,
+                raise ValueError(
+                    f"This PDF appears to be scanned ({extracted_chars} chars extracted). "
+                    "OCR is not supported — consider copy-pasting the text manually."
                 )
         elif suffix in {".md", ".txt"}:
             raw_text = path.read_text()
         else:
-            return IngestResult(
-                title=resolved_title,
-                source=source,
-                raw_text=f"Unsupported file type: {suffix}",
-                chunks_indexed=0,
-            )
+            raise ValueError(f"Unsupported file type: {suffix}")
 
     if not raw_text.strip():
-        return IngestResult(
-            title=resolved_title,
-            source=source,
-            raw_text="No content could be extracted from this source.",
-            chunks_indexed=0,
-        )
+        raise ValueError("No content could be extracted from this source.")
 
     chunks_indexed = _index_content(source, resolved_title, tags, raw_text, vault)
     suggested_links = _find_suggested_links(raw_text, vault)

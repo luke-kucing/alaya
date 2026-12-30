@@ -503,7 +503,8 @@ def _build_filter(
     """Build a SQL WHERE clause from optional metadata filters."""
     filters = []
     if directory:
-        filters.append(f"directory = '{_sq(directory)}'")
+        # path prefix, not the `directory` column: that holds only the top-level folder (#413)
+        filters.append(f"path LIKE '{_sq_like(directory.strip('/'))}/%' ESCAPE '\\'")
     if tags:
         for tag in tags:
             filters.append(f"tags LIKE '%,{_sq_like(tag)},%' ESCAPE '\\'")

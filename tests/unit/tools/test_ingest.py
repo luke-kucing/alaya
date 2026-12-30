@@ -96,18 +96,17 @@ class TestIngestPDF:
         pdf_path.parent.mkdir(exist_ok=True)
         pdf_path.write_bytes(b"%PDF-1.4 fake")
 
-        with patch("alaya.tools.ingest._extract_pdf", return_value=""):
-            result = ingest(str(pdf_path), vault=vault)
-        assert "scanned" in result.raw_text.lower() or result.chunks_indexed == 0
+        with patch("alaya.tools.ingest._extract_pdf", return_value=""), pytest.raises(ValueError, match="scanned"):
+            ingest(str(pdf_path), vault=vault)
 
     def test_scanned_pdf_message_includes_char_count(self, vault: Path) -> None:
         pdf_path = vault / "raw" / "sparse.pdf"
         pdf_path.parent.mkdir(exist_ok=True)
         pdf_path.write_bytes(b"%PDF-1.4 fake")
 
-        with patch("alaya.tools.ingest._extract_pdf", return_value="short"):
-            result = ingest(str(pdf_path), vault=vault)
-        assert "5 chars extracted" in result.raw_text
+        with patch("alaya.tools.ingest._extract_pdf", return_value="short"), \
+             pytest.raises(ValueError, match="5 chars extracted"):
+            ingest(str(pdf_path), vault=vault)
 
     def test_pdf_with_sufficient_text_is_not_flagged_as_scanned(self, vault: Path) -> None:
         pdf_path = vault / "raw" / "real.pdf"
@@ -393,14 +392,18 @@ class TestIngestPathTraversal:
     """ingest() must reject file paths that escape the vault root."""
 
     def test_absolute_path_outside_vault_blocked(self, vault: Path) -> None:
-        result = ingest("/etc/passwd", vault=vault)
-        assert result.chunks_indexed == 0
-        assert "escapes vault root" in result.raw_text
+        with pytest.raises(ValueError, match="escapes vault root"):
+            ingest("/etc/passwd", vault=vault)
 
     def test_relative_traversal_outside_vault_blocked(self, vault: Path) -> None:
-        result = ingest("../../etc/passwd", vault=vault)
-        assert result.chunks_indexed == 0
-        assert "escapes vault root" in result.raw_text
+        with pytest.raises(ValueError, match="escapes vault root"):
+            ingest("../../etc/passwd", vault=vault)
+
+    @pytest.mark.parametrize("source", ["file:///etc/passwd", "gopher://example.com/x", "notes.docx"])
+    def test_unsupported_source_is_an_error(self, vault: Path, source: str) -> None:
+        # a success-shaped result hides the failure from the caller (#414)
+        with pytest.raises(ValueError, match="Unsupported"):
+            ingest(source, vault=vault)
 
     def test_absolute_path_inside_vault_allowed(self, vault: Path) -> None:
         abs_path = str(vault / "projects/second-brain.md")
@@ -419,9 +422,8 @@ class TestIngestPathTraversal:
         # simulate an absolute path clearly outside the vault
         outside = tmp_path / "id_rsa"
         outside.write_text("PRIVATE KEY DATA")
-        result = ingest(str(outside), vault=vault)
-        assert result.chunks_indexed == 0
-        assert "escapes vault root" in result.raw_text
+        with pytest.raises(ValueError, match="escapes vault root"):
+            ingest(str(outside), vault=vault)
 
 
 class TestIngestDate:
