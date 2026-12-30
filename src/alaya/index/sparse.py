@@ -241,7 +241,7 @@ class SparseIndex:
             if row is None:
                 continue
             _, path, chunk_index, title, row_dir, row_tags, mod_date, note_type, text = row
-            if directory and row_dir != directory:
+            if directory and not path.startswith(directory.strip("/") + "/"):
                 continue
             if since and mod_date < since:
                 continue

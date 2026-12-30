@@ -75,6 +75,7 @@ class TestSparseIndexAndTriModalFusion:
 
         filtered = idx.search({10: 1.0}, directory="projects")
         assert [h["path"] for h in filtered] == ["projects/b.md"]
+        assert idx.search({10: 1.0}, directory="projects/sub") == []  # nested prefix, not the top-level column (#413)
 
         idx.delete_note("ideas/a.md")
         after = idx.search({10: 1.0, 20: 1.0})

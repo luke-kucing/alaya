@@ -159,7 +159,8 @@ class QdrantLocalStore:
         must = []
         must_not = []
         if directory:
-            must.append(FieldCondition(key="directory", match=MatchValue(value=directory)))
+            # the payload holds only the top-level folder; hybrid_search narrows nested ones (#413)
+            must.append(FieldCondition(key="directory", match=MatchValue(value=directory.strip("/").split("/")[0])))
         if tags:
             for tag in tags:
                 must.append(FieldCondition(key="tags", match=MatchValue(value=tag)))
@@ -228,6 +229,10 @@ class QdrantLocalStore:
             {**(pt.payload or {}), "_relevance_score": float(pt.score)}
             for pt in resp.points
         ]
+        if directory and "/" in directory.strip("/"):
+            # shortcut: nested folders are filtered after the query, so fewer than `limit` hits can
+            # come back; store ancestor folders in the payload if that matters
+            raw = [r for r in raw if str(r.get("path", "")).startswith(directory.strip("/") + "/")]
         dedup_limit = min(max(limit, 40), 60) if rerank else candidate_limit
         results = _dedup_by_path(raw, dedup_limit, max_chunks_per_note=max_chunks_per_note)
         if rerank and results:

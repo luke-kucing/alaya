@@ -168,6 +168,19 @@ class TestHybridSearch:
         for r in results:
             assert r["directory"] == "resources"
 
+    def test_nested_directory_filter_matches_the_subtree(self, tmp_path: Path) -> None:
+        # the directory column holds only the top-level folder (#413)
+        store = VaultStore(tmp_path / "lance")
+        for path in ["conf/search/deep.md", "conf/top.md", "conf/search_other/x.md", "other/search/y.md"]:
+            chunks = _make_chunks(path, "content")
+            upsert_note(path, chunks, _fake_embeddings(chunks), store)
+
+        query_embedding = np.random.rand(768).astype(np.float32)
+        nested = hybrid_search("content", query_embedding, store, directory="conf/search", limit=5)
+        assert [r["path"] for r in nested] == ["conf/search/deep.md"]
+        top = hybrid_search("content", query_embedding, store, directory="conf/", limit=5)
+        assert {r["path"] for r in top} == {"conf/search/deep.md", "conf/top.md", "conf/search_other/x.md"}
+
     def test_tags_filter_excludes_non_matching(self, tmp_path: Path) -> None:
         store = VaultStore(tmp_path / "lance")
         # kubernetes note has tag 'kubernetes'; project note has tag 'project'
