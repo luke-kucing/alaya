@@ -681,19 +681,19 @@ wheels = [
 
 [[package]]
 name = "fastmcp"
-version = "4.2.10"
+version = "4.2.11"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fastmcp-slim", extra = ["client", "server"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/92/2d/1e6ea9af02f1dd532dab2afb5ecb9725248081f3f972c814a6fefbcbd359/fastmcp-4.2.10.tar.gz", hash = "sha256:3bf4e2e8efdd6ea96a84bbc091249edb575dd9ac6566eed3bcd748d6247f9943", size = 42278665, upload-time = "2026-12-15T18:00:09.149Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/bb/f7/b554f5a347bad7e96aa6b0d40211273314fc5e239d61c6f8d6a48d44a88e/fastmcp-4.2.11.tar.gz", hash = "sha256:85f89f73cc5fd942c7f7eb5f36716fc4addbe20d740c1e23886453eff46ec0b9", size = 42357453, upload-time = "2026-12-22T05:11:44.373Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/77/b5/95a84488e6190a1f99f46d3c22e221014aa99206b00ff92017dd5116a134/fastmcp-4.2.10-py3-none-any.whl", hash = "sha256:1a1d4388480eb09ea4597a414cf3400b89bd06d12d9d47d4ac70fc072964deb6", size = 8273, upload-time = "2026-12-15T18:00:06.906Z" },
+    { url = "https://files.pythonhosted.org/packages/58/72/30445a4b1c1b5e57b3e4953d6d90e01a14f0aa489db17cd32f83565b2026/fastmcp-4.2.11-py3-none-any.whl", hash = "sha256:e27edb678f0c30f586ba97f504e84bbb4726e2ca0e20ae5f75e82579e17f7a3f", size = 8274, upload-time = "2026-12-22T05:11:42.295Z" },
 ]
 
 [[package]]
 name = "fastmcp-slim"
-version = "4.2.10"
+version = "4.2.11"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "mcp-types" },
@@ -704,9 +704,9 @@ dependencies = [
     { name = "rich" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1a/04/603dd3060c002fbb5eb4a82aba64932397e40cda6f6dd9877adf35707a9c/fastmcp_slim-4.2.10.tar.gz", hash = "sha256:dc0513078d42a5f4382c827ea137fa72a7e437040d2233881a36be7c3e22d4cd", size = 872263, upload-time = "2026-12-15T17:59:39.025Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/39/2b/7b369d779441ad654bb09792aeb0aabccc36bff23401413fc9cc51fb6429/fastmcp_slim-4.2.11.tar.gz", hash = "sha256:0fd9cd6a10602eafe78359dc35d07d22fd11f6238d9fe837d8adf77370ddbfb2", size = 890574, upload-time = "2026-12-22T05:10:44.92Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ef/1b/79540a36ae7a96785e2dab0967fc3462abb9f58cf268b37c56fd16b8c57d/fastmcp_slim-4.2.10-py3-none-any.whl", hash = "sha256:9f766c00705f6922cd005a5d177439dc7957538ef4870457b9ca7b85b918b2d5", size = 1065980, upload-time = "2026-12-15T17:59:37.579Z" },
+    { url = "https://files.pythonhosted.org/packages/24/9a/136f034a821ce1382911ebae93a5a5f27407a36da4b5760db5824afdacc7/fastmcp_slim-4.2.11-py3-none-any.whl", hash = "sha256:a7ca6d08c609a645ffb8931c37b4a5c7efbabdc8a965871f9ae3885c658e3649", size = 1086183, upload-time = "2026-12-22T05:10:43.417Z" },
 ]
 
 [package.optional-dependencies]
@@ -721,6 +721,7 @@ client = [
     { name = "py-key-value-aio", extra = ["filetree", "memory"] },
     { name = "pyyaml" },
     { name = "starlette" },
+    { name = "truststore", marker = "sys_platform != 'emscripten'" },
 ]
 server = [
     { name = "beartype", marker = "python_full_version >= '3.15'" },
@@ -742,6 +743,7 @@ server = [
     { name = "python-multipart" },
     { name = "pyyaml" },
     { name = "starlette" },
+    { name = "truststore", marker = "sys_platform != 'emscripten'" },
     { name = "uncalled-for" },
     { name = "uvicorn" },
     { name = "watchfiles" },
@@ -2624,9 +2626,10 @@ wheels = [
 
 [[package]]
 name = "qdrant-client"
-version = "1.20.1"
+version = "1.21.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
+    { name = "certifi" },
     { name = "grpcio" },
     { name = "httpx", extra = ["http2"] },
     { name = "numpy" },
@@ -2635,9 +2638,9 @@ dependencies = [
     { name = "pydantic" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d6/fe/b22f10b815c72765b146885ca669810ba093c8a9dff2affd7b45a59e1cd8/qdrant_client-1.20.1.tar.gz", hash = "sha256:086bdc16b0421e79ed947bce905359e75730ef3c6cff13c92adbbf0bb7bbf445", size = 417960, upload-time = "2026-12-11T11:13:23.714Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/05/60/aeeafb6b49821354232615e8d7aabd6aa48abdfa7fc42817ed9caeb28b42/qdrant_client-1.21.0.tar.gz", hash = "sha256:c840b198551a32cc74dcb59392b30c6d5436cf3abce2938e55ff033e4570188d", size = 446300, upload-time = "2026-12-21T16:46:24.274Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ed/c2/ed3a97ea0fd01191cd37713d2ce0e3ba1b530c392fc250f590b69bc1e6fc/qdrant_client-1.20.1-py3-none-any.whl", hash = "sha256:23f0fd869d8a489d5b991aa4bb78d38c43daf6c1175a67a817b9f94422fd4fe4", size = 472031, upload-time = "2026-12-11T11:13:21.975Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/8b/d8bb96b890a39b041f4ca5f3d463e1daa6160605b6a82a6b58ac3edd7e5c/qdrant_client-1.21.0-py3-none-any.whl", hash = "sha256:d3230b84d9fbee48fe11f66d57d2d6188182dda4e4f3db7c8e9fea3293a42cc3", size = 500864, upload-time = "2026-12-21T16:46:22.54Z" },
 ]
 
 [[package]]
