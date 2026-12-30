@@ -98,3 +98,16 @@ def test_directory_filter_scopes_results(srv, directory):
 def test_unrelated_query_does_not_error(srv):
     assert isinstance(search(srv, "qqq zzz nonexistent gibberish"), list)
     assert isinstance(recall(srv, "qqq zzz nonexistent gibberish"), list)
+
+
+def test_edits_made_outside_the_server_reach_the_index(srv):
+    """A note created, changed and deleted by an editor (not a tool) is picked up by the server."""
+    rel = f"conf/search/external-{srv.kind}.md"
+    note = srv.vault / rel
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text("---\ntitle: External edit\n---\nWritten by hand with zqexternalone.\n")
+    assert eventually(lambda: rel in search(srv, "zqexternalone")), "new file never indexed"
+    note.write_text("---\ntitle: External edit\n---\nRewritten by hand with zqexternaltwo.\n")
+    assert eventually(lambda: rel in search(srv, "zqexternaltwo")), "edit never indexed"
+    note.unlink()
+    assert eventually(lambda: rel not in search(srv, "zqexternaltwo")), "deleted file still returned by search"

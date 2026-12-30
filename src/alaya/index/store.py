@@ -234,8 +234,12 @@ class VaultStore:
             table = self._get_table()
             if table.count_rows() == 0:
                 return False
-            table.create_index("text", config=FTS(), replace=True)
-            self._fts_ready = True
+            # Same lock as upserts and compaction: a concurrent write, optimize or second
+            # create_index makes LanceDB raise a commit conflict that fails the search (#418).
+            with get_path_lock(Path(self.db_path) / "upsert.lock"):
+                if not self._fts_ready:
+                    table.create_index("text", config=FTS(), replace=True)
+                    self._fts_ready = True
             return True
         except _STORE_ERRORS as e:
             logger.debug("FTS index creation failed (will use vector-only): %s", e)
